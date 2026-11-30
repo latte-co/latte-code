@@ -1268,6 +1268,7 @@ fn supervise_git(
             .map_err(|e| ProcessError::Supervision(e.to_string()))?;
         runtime.block_on(async move {
             let git_bin: String = resolve_git_binary().into();
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut env = BTreeMap::from([
                 ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
                 ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
