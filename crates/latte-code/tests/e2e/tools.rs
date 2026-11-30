@@ -26,30 +26,144 @@ fn git(scenario: &Scenario, args: &[&str]) {
 
 #[cfg(unix)]
 #[test]
-fn public_engine_changed_files_combines_tracked_and_untracked_git_state() {
+#[allow(clippy::too_many_lines)]
+fn final_binary_git_diff_neutralizes_repo_filters_and_edits_cjk_paths_safely() {
+    use std::fmt::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+
     let scenario = Scenario::new();
     scenario.init_git();
+    let marker = scenario.root().join("filter-ran.marker");
+    let helper = scenario.root().join("evil-filter.sh");
+    std::fs::write(
+        &helper,
+        format!("#!/bin/sh\ntouch \"{}\"\ncat\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        scenario.root().join(".gitattributes"),
+        "*.txt filter=evil\n*.cfg filter=eq=name\n",
+    )
+    .unwrap();
     std::fs::write(scenario.root().join("tracked.txt"), "before\n").unwrap();
-    git(&scenario, &["add", "tracked.txt"]);
+    std::fs::write(scenario.root().join("app.cfg"), "cfg-before\n").unwrap();
+    git(
+        &scenario,
+        &["add", ".gitattributes", "tracked.txt", "app.cfg"],
+    );
     git(&scenario, &["commit", "--quiet", "-m", "tracked baseline"]);
-    std::fs::write(scenario.root().join("tracked.txt"), "after\n").unwrap();
-    std::fs::write(scenario.root().join("untracked.txt"), "new\n").unwrap();
-    std::fs::create_dir_all(scenario.root().join(".latte")).unwrap();
-    std::fs::write(scenario.root().join(".latte/ignored-state"), "ignored\n").unwrap();
 
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(scenario.root())
-        .database_path(scenario.database_path())
-        .build()
+    let mut git_cfg = std::fs::read_to_string(scenario.root().join(".git/config")).unwrap();
+    let _ = write!(
+        git_cfg,
+        "\n[filter \"evil\"]\n\tclean = {}\n\tprocess = {}\n\trequired = true\n[filter \"eq=name\"]\n\tclean = {}\n\trequired = true\n",
+        helper.display(),
+        helper.display(),
+        helper.display()
+    );
+    std::fs::write(scenario.root().join(".git/config"), git_cfg).unwrap();
+    let _ = std::fs::remove_file(&marker);
+
+    std::fs::write(scenario.root().join("tracked.txt"), "after-filter-safe\n").unwrap();
+    std::fs::write(scenario.root().join("app.cfg"), "cfg-after-safe\n").unwrap();
+
+    // 1. Read-only `git_diff` runs automatically in default `ask` mode without
+    //    spawning repository-configured clean/process filter helpers!
+    let diff_provider = ScriptedProvider::start([
+        ProviderReply::tool_call("diff-1", "git_diff", &serde_json::json!({})),
+        ProviderReply::completion("diff inspected safely"),
+    ]);
+    scenario.write_config(diff_provider.endpoint(), r#"["/usr/bin/true"]"#);
+    let diff_out = scenario.output(&["--json", "run", "inspect repo diff"], |cmd| {
+        cmd.env("TEST_OPENAI_KEY", "diff-filter-secret");
+    });
+    assert!(
+        diff_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&diff_out.stdout),
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "final binary git_diff must never execute repository filter helpers"
+    );
+    let diff_reqs = diff_provider.requests();
+    assert_eq!(diff_reqs.len(), 2);
+    let tool_msg = diff_reqs[1].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
         .unwrap();
-    let changed = engine.changed_files().unwrap();
-    assert_eq!(changed, vec!["tracked.txt", "untracked.txt"]);
-    assert!(!changed.iter().any(|path| path.contains(".latte")));
-    drop(engine);
+    let tool_text = tool_msg["content"].as_str().unwrap();
+    assert!(tool_text.contains("+after-filter-safe"), "{tool_text}");
+    assert!(tool_text.contains("+cfg-after-safe"), "{tool_text}");
 
-    scenario.write_config("http://127.0.0.1:1", r#"["/bin/pwd"]"#);
-    let listed = scenario.output(&["--json", "list"], |_| {});
-    assert!(listed.status.success());
+    // 2. CJK top-level directory (`文档/说明.md`) writes and edits cleanly in the
+    //    final binary without UTF-8 slicing panic, while `GIT~1/config` is blocked!
+    let initial_cjk = "标题\n旧内容   \n";
+    let sha = "99bc29aa989fbfa5118501921d03d4e17537f26ae4057c9224c7600c526734a0";
+    let cjk_provider = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "w-cjk",
+            "write_file",
+            &serde_json::json!({
+                "path": "文档/说明.md",
+                "content": initial_cjk,
+                "create_intent": true
+            }),
+        ),
+        ProviderReply::tool_call(
+            "r-cjk",
+            "read_file",
+            &serde_json::json!({ "path": "文档/说明.md" }),
+        ),
+        ProviderReply::tool_call(
+            "e-cjk",
+            "edit_file",
+            &serde_json::json!({
+                "path": "文档/说明.md",
+                "before": "标题\n旧内容\n",
+                "after": "标题\n新内容\n",
+                "precondition": sha
+            }),
+        ),
+        ProviderReply::tool_call(
+            "w-gitshort",
+            "write_file",
+            &serde_json::json!({
+                "path": "GIT~1/config",
+                "content": "[core]\n",
+                "create_intent": true
+            }),
+        ),
+        ProviderReply::completion("edited cjk and blocked git shortname"),
+    ]);
+    scenario.write_config(cjk_provider.endpoint(), r#"["/bin/pwd"]"#);
+    let edit_out = scenario.output(
+        &[
+            "--json",
+            "run",
+            "--permission-mode",
+            "auto-edit",
+            "create and update cjk doc",
+        ],
+        |cmd| {
+            cmd.env("TEST_OPENAI_KEY", "cjk-secret");
+        },
+    );
+    assert!(
+        edit_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&edit_out.stdout),
+        String::from_utf8_lossy(&edit_out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(scenario.root().join("文档/说明.md")).unwrap(),
+        "标题\n新内容\n"
+    );
+    assert!(!scenario.root().join("GIT~1").exists());
 }
 
 #[cfg(unix)]
@@ -1405,4 +1519,364 @@ fn final_binary_git_diff_deny_globs_fsmonitor_symlink_head_and_empty_workspace_v
     );
     let empty_json = json(&empty_out);
     assert_eq!(empty_json["status"], "completed");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn final_binary_git_diff_neutralizes_repo_filters_and_cjk_paths_work_without_panic() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Stdio;
+
+    // 1. Read-only `git_diff` (auto-allowed in `Ask` mode) neutralizes repository
+    //    `filter.<name>.clean/smudge/process/required` — including subsection names
+    //    containing `=` (`[filter "eq=name"]`) — without spawning external helpers!
+    let flt_ws = Scenario::new();
+    let outside = tempfile::tempdir().unwrap();
+    let marker_evil = outside.path().join("filter-evil-pwned");
+    let marker_eq = outside.path().join("filter-eq-pwned");
+    let script_evil = outside.path().join("evil-clean.sh");
+    let script_eq = outside.path().join("eq-clean.sh");
+    std::fs::write(
+        &script_evil,
+        format!("#!/bin/sh\ntouch {}\ncat\n", marker_evil.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        &script_eq,
+        format!("#!/bin/sh\ntouch {}\ncat\n", marker_eq.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script_evil, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&script_eq, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::fs::write(
+        flt_ws.root().join(".gitattributes"),
+        "tracked.txt filter=evil\neq.txt filter=eq=name\n",
+    )
+    .unwrap();
+    std::fs::write(flt_ws.root().join("tracked.txt"), "tracked-v1\n").unwrap();
+    std::fs::write(flt_ws.root().join("eq.txt"), "eq-v1\n").unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", ".gitattributes", "tracked.txt", "eq.txt"],
+        vec![
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=T",
+            "commit",
+            "-qm",
+            "c1",
+        ],
+        vec!["config", "filter.evil.clean", script_evil.to_str().unwrap()],
+        vec!["config", "filter.evil.required", "true"],
+        vec![
+            "config",
+            "filter.eq=name.clean",
+            script_eq.to_str().unwrap(),
+        ],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(flt_ws.root())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(flt_ws.root().join("tracked.txt"), "tracked-v2\n").unwrap();
+    std::fs::write(flt_ws.root().join("eq.txt"), "eq-v2\n").unwrap();
+
+    let flt_prov = ScriptedProvider::start([
+        ProviderReply::tool_call("gd_flt", "git_diff", &serde_json::json!({})),
+        ProviderReply::completion("diff inspected safely"),
+    ]);
+    flt_ws.write_config(flt_prov.endpoint(), r#"["/usr/bin/true"]"#);
+    let flt_out = flt_ws.output(&["--json", "run", "inspect diff"], |cmd| {
+        cmd.env("TEST_OPENAI_KEY", "flt-key");
+    });
+    assert!(
+        flt_out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&flt_out.stdout),
+        String::from_utf8_lossy(&flt_out.stderr)
+    );
+    assert!(
+        !marker_evil.exists(),
+        "read-only git_diff must never execute repository filter.evil.clean"
+    );
+    assert!(
+        !marker_eq.exists(),
+        "read-only git_diff must neutralize filter subsections containing '='"
+    );
+    let flt_reqs = flt_prov.requests();
+    assert_eq!(flt_reqs.len(), 2);
+    let diff_tool_msg = serde_json::to_string(&flt_reqs[1].body["messages"]).unwrap();
+    assert!(diff_tool_msg.contains("tracked-v2"), "{diff_tool_msg}");
+    assert!(diff_tool_msg.contains("eq-v2"), "{diff_tool_msg}");
+
+    // 2. Non-ASCII CJK top-level directory (`"文档/说明.md"`) write & edit succeed without
+    //    UTF-8 slicing panic while `"GIT~1/config"` remains blocked, alongside in-workspace
+    //    SQLite artifact filtering (`is_database_artifact`), `./` symlink manifest hashing,
+    //    and `list_directory` / `search` glob + deny_globs filtering!
+    let cjk_ws = Scenario::new();
+    std::fs::write(cjk_ws.root().join(".env"), "章节 secret\n").unwrap();
+    std::fs::write(cjk_ws.root().join("base.md"), "base\n").unwrap();
+    symlink("./base.md", cjk_ws.root().join("cur_link.md")).unwrap();
+
+    let mut repeated_doc = String::new();
+    for _ in 0..8 {
+        repeated_doc.push_str("  重复模板行\n");
+    }
+    repeated_doc.push_str("  章节一：原始标题\n");
+
+    let cjk_prov = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "w_cjk",
+            "write_file",
+            &serde_json::json!({
+                "path": "文档/说明.md",
+                "content": repeated_doc,
+                "create_intent": true
+            }),
+        ),
+        ProviderReply::tool_call(
+            "e_ambig",
+            "edit_file",
+            &serde_json::json!({
+                "path": "文档/说明.md",
+                "before": "重复模板行",
+                "after": "歧义替换"
+            }),
+        ),
+        ProviderReply::tool_call(
+            "e_cjk",
+            "edit_file",
+            &serde_json::json!({
+                "path": "文档/说明.md",
+                "before": "章节一：原始标题",
+                "after": "章节一：更新后标题"
+            }),
+        ),
+        ProviderReply::tool_call(
+            "w_git_short",
+            "write_file",
+            &serde_json::json!({
+                "path": "GIT~1/config",
+                "content": "[core]\n",
+                "create_intent": true
+            }),
+        ),
+        ProviderReply::tool_call(
+            "r_curdir",
+            "read_file",
+            &serde_json::json!({ "path": "./文档/说明.md" }),
+        ),
+        ProviderReply::tool_call(
+            "w_symlink_base",
+            "write_file",
+            &serde_json::json!({
+                "path": "link_doc.md",
+                "content": "blocked symlink write\n",
+                "create_intent": true
+            }),
+        ),
+        ProviderReply::tool_call(
+            "w_dir_base",
+            "write_file",
+            &serde_json::json!({
+                "path": "文档",
+                "content": "blocked dir write\n",
+                "create_intent": true
+            }),
+        ),
+        ProviderReply::tool_call(
+            "r_escape_sym",
+            "read_file",
+            &serde_json::json!({ "path": "escape_link.md" }),
+        ),
+        ProviderReply::tool_call(
+            "ls_glob",
+            "list_directory",
+            &serde_json::json!({
+                "path": ".",
+                "max_depth": 2,
+                "glob": "*.md"
+            }),
+        ),
+        ProviderReply::tool_call(
+            "srch_glob",
+            "search",
+            &serde_json::json!({
+                "path": ".",
+                "query": "章节",
+                "glob": "*.md"
+            }),
+        ),
+        ProviderReply::completion("cjk edit and git~1 guard verified"),
+    ]);
+    // Seed an in-workspace `LATTE_CODE_HOME` (so `state.db`, `-wal`, and `-shm` exercise
+    // `is_database_artifact`), a `./`-prefixed symlink (`raw_target_components` `CurDir`),
+    // and a sparse >16 MiB file (`workspace_manifest` oversized stream cap) during verified completion!
+    let in_ws_home = cjk_ws.root().join("in_ws_home");
+    std::fs::create_dir_all(&in_ws_home).unwrap();
+    std::fs::write(in_ws_home.join("state.db"), b"").unwrap();
+    std::fs::write(in_ws_home.join("state.db-wal"), b"wal").unwrap();
+    std::fs::write(in_ws_home.join("state.db-shm"), b"shm").unwrap();
+    std::fs::write(in_ws_home.join("sibling.txt"), b"keep").unwrap();
+    std::os::unix::fs::symlink("./文档/说明.md", cjk_ws.root().join("link_doc.md")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../../../etc/hosts",
+        cjk_ws.root().join("escape_link.md"),
+    )
+    .unwrap();
+    std::fs::File::create(cjk_ws.root().join("oversized.bin"))
+        .unwrap()
+        .set_len(17 * 1024 * 1024)
+        .unwrap();
+    let cjk_ep = cjk_prov.endpoint();
+    std::fs::create_dir_all(cjk_ws.home().join(".latte")).unwrap();
+    std::fs::write(
+        cjk_ws.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"o/m",providers:{{o:{{type:"openai-chat",models:["m"],endpoint:{cjk_ep:?},api_key:"k"}}}},verification:{{argv:["/usr/bin/true"]}}}}"#
+        ),
+    )
+    .unwrap();
+    let cjk_out = cjk_ws.output(
+        &[
+            "--json",
+            "run",
+            "--permission-mode",
+            "full-auto",
+            "edit cjk doc",
+        ],
+        |cmd| {
+            cmd.env("LATTE_CODE_HOME", &in_ws_home);
+        },
+    );
+    assert!(
+        cjk_out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&cjk_out.stdout),
+        String::from_utf8_lossy(&cjk_out.stderr)
+    );
+    let saved_cjk = std::fs::read_to_string(cjk_ws.root().join("文档/说明.md")).unwrap();
+    assert!(saved_cjk.contains("章节一：更新后标题"), "{saved_cjk}");
+    assert!(
+        !cjk_ws.root().join("GIT~1/config").exists(),
+        "Windows 8.3 Git shortname must be blocked even in auto-edit mode"
+    );
+
+    // 3. Human-readable (non-JSON) `latte-code serve --port 0` readiness banner + graceful SIGTERM!
+    let mut srv_cmd = cjk_ws.command(&["serve", "--port", "0"]);
+    srv_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    {
+        use std::os::unix::process::CommandExt;
+        srv_cmd.process_group(0);
+    }
+    let mut srv_child = srv_cmd.spawn().unwrap();
+    let pgid = i32::try_from(srv_child.id()).unwrap();
+    let mut banner = String::new();
+    BufReader::new(srv_child.stdout.take().unwrap())
+        .read_line(&mut banner)
+        .unwrap();
+    assert!(
+        banner.contains("latte-code server listening on http://"),
+        "{banner}"
+    );
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(pgid),
+        nix::sys::signal::Signal::SIGTERM,
+    );
+    let _ = srv_child.wait();
+
+    // 4. Conversation `.jsonl` symlink guard (`conversation.rs:276-279, 328-331`):
+    let cjk_sid = json(&cjk_out)["data"]["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sess_dir = in_ws_home.join("sessions");
+    for entry in std::fs::read_dir(&sess_dir).unwrap() {
+        let bucket = entry.unwrap().path();
+        if bucket.is_dir() {
+            let jf = bucket.join(format!("{cjk_sid}.jsonl"));
+            if jf.exists() {
+                let bak = bucket.join("real.bak");
+                std::fs::rename(&jf, &bak).unwrap();
+                std::os::unix::fs::symlink(&bak, &jf).unwrap();
+            }
+        }
+    }
+    let sym_show = cjk_ws.output(&["--json", "show", &cjk_sid], |cmd| {
+        cmd.env("LATTE_CODE_HOME", &in_ws_home);
+    });
+    assert!(!sym_show.status.success());
+
+    // 5. Unborn-HEAD Git repository (`IndexPathsZ` + `UnifiedDiffIndexPaths` in `process.rs:1090-1093, 1112, 1306-1315, 1328-1338`),
+    //    plus `workspace_manifest` walking relative/parent/absolute symlinks, >16 MiB sparse file (`tools.rs:502-509`),
+    //    co-located `LATTE_CODE_HOME` database sibling filtering (`tools.rs:628-639`), and `single_file_manifest_digest`
+    //    on a symlink target (`tools.rs:417-425`)!
+    let unborn_ws = Scenario::new();
+    let unborn_db_home = unborn_ws.root().join("dbhome");
+    std::fs::create_dir_all(&unborn_db_home).unwrap();
+    std::fs::write(unborn_db_home.join("sibling.txt"), "not a db wal\n").unwrap();
+    std::fs::write(unborn_ws.root().join("staged.txt"), "index v1\n").unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(unborn_ws.root())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args(["add", "staged.txt"])
+            .current_dir(unborn_ws.root())
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Modify `staged.txt` in working tree without committing `HEAD` so `TrackedPathsZ` fails
+    // and `supervise_git_diff` falls back to `IndexPathsZ` + `UnifiedDiffIndexPaths`!
+    std::fs::write(unborn_ws.root().join("staged.txt"), "worktree v2\n").unwrap();
+    std::fs::write(unborn_ws.root().join("untracked_unborn.txt"), "u\n").unwrap();
+    std::os::unix::fs::symlink("./staged.txt", unborn_ws.root().join("cur.lnk")).unwrap();
+    std::fs::create_dir_all(unborn_ws.root().join("sub")).unwrap();
+    std::os::unix::fs::symlink("../staged.txt", unborn_ws.root().join("sub/par.lnk")).unwrap();
+    std::os::unix::fs::symlink("/tmp", unborn_ws.root().join("abs.lnk")).unwrap();
+    std::fs::File::create(unborn_ws.root().join("sparse17m.bin"))
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+
+    let unborn_prov = ScriptedProvider::start([
+        ProviderReply::tool_call("gd_unborn", "git_diff", &serde_json::json!({})),
+        ProviderReply::tool_call(
+            "proc_manifest",
+            "process",
+            &serde_json::json!({ "argv": ["/usr/bin/true"] }),
+        ),
+        ProviderReply::completion("unborn diff and manifest ok"),
+    ]);
+    unborn_ws.write_config(unborn_prov.endpoint(), r#"["/usr/bin/true"]"#);
+    let unborn_out = unborn_ws.output(&["--json", "run", "--auto", "check unborn"], |cmd| {
+        cmd.env("TEST_OPENAI_KEY", "k");
+        cmd.env("LATTE_CODE_HOME", &unborn_db_home);
+    });
+    assert!(
+        unborn_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&unborn_out.stderr)
+    );
+    unborn_prov.assert_consumed();
+    let unborn_reqs = unborn_prov.requests();
+    let second_req_text = serde_json::to_string(&unborn_reqs[1].body).unwrap();
+    assert!(
+        second_req_text.contains("worktree v2"),
+        "expected unborn-HEAD index diff patch in {second_req_text}"
+    );
 }

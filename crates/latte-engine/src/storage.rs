@@ -332,6 +332,13 @@ pub(crate) struct MaterializingPrepared {
     pub command_digest: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObservedLease {
+    pub owner: String,
+    pub fencing_token: u64,
+    pub expires_at_ms: u64,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct MaterializingSessionRecord {
     pub session_id: latte_core::SessionId,
@@ -340,6 +347,7 @@ pub(crate) struct MaterializingSessionRecord {
     pub permission_mode: latte_core::PermissionMode,
     pub create_command_id: Option<String>,
     pub create_command_digest: Option<String>,
+    pub observed_lease: Option<ObservedLease>,
 }
 
 #[derive(Clone, Debug)]
@@ -851,13 +859,32 @@ impl Storage {
                            SELECT COUNT(DISTINCT
                                     CASE
                                       WHEN e.effect_id LIKE 'session-effect:%'
-                                       AND instr(substr(e.effect_id, 53), ':') > 0
-                                      THEN substr(e.effect_id, 1, 51 + instr(substr(e.effect_id, 53), ':'))
+                                       AND instr(substr(e.effect_id, 16), ':') > 0
+                                       AND instr(substr(e.effect_id, 16 + instr(substr(e.effect_id, 16), ':')), ':') > 0
+                                      THEN substr(
+                                             e.effect_id,
+                                             16,
+                                             instr(substr(e.effect_id, 16), ':')
+                                               + instr(substr(e.effect_id, 16 + instr(substr(e.effect_id, 16), ':')), ':')
+                                               - 1
+                                           )
+                                      WHEN e.effect_id LIKE 'thread-effect:%'
+                                       AND instr(substr(e.effect_id, 15), ':') > 0
+                                       AND instr(substr(e.effect_id, 15 + instr(substr(e.effect_id, 15), ':')), ':') > 0
+                                      THEN substr(
+                                             e.effect_id,
+                                             15,
+                                             instr(substr(e.effect_id, 15), ':')
+                                               + instr(substr(e.effect_id, 15 + instr(substr(e.effect_id, 15), ':')), ':')
+                                               - 1
+                                           )
                                       ELSE e.effect_id
                                     END
                                   )
                              FROM effects e
                             WHERE e.run_id = session_runs.run_id
+                              AND e.effect_id NOT LIKE 'session-verification:%'
+                              AND e.effect_id NOT LIKE 'thread-verification:%'
                               AND e.effect_id NOT LIKE 'verify:%'
                          )
                        );
@@ -913,13 +940,18 @@ impl Storage {
             tx.commit()?;
             version = 15;
         }
-        if version == 15 {
+        if version == 15 || version == 16 {
             let tx = connection.unchecked_transaction()?;
             for (table, column, ddl) in [
                 (
                     "sessions",
                     "permission_mode",
                     "ALTER TABLE sessions ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'ask';",
+                ),
+                (
+                    "sessions",
+                    "permission_mode_seq",
+                    "ALTER TABLE sessions ADD COLUMN permission_mode_seq INTEGER NOT NULL DEFAULT 0;",
                 ),
                 (
                     "sessions",
@@ -948,9 +980,11 @@ impl Storage {
                     tx.execute_batch(ddl)?;
                 }
             }
-            tx.execute_batch(
-                "INSERT OR REPLACE INTO schema_migrations(version,applied_at_ms) VALUES(16,CAST(strftime('%s','now') AS INTEGER)*1000); PRAGMA user_version=16;",
-            )?;
+            if version == 15 {
+                tx.execute_batch(
+                    "INSERT OR REPLACE INTO schema_migrations(version,applied_at_ms) VALUES(16,CAST(strftime('%s','now') AS INTEGER)*1000); PRAGMA user_version=16;",
+                )?;
+            }
             tx.commit()?;
         }
         let integrity: String =
@@ -1261,13 +1295,32 @@ impl Storage {
                            SELECT COUNT(DISTINCT
                                     CASE
                                       WHEN e.effect_id LIKE 'session-effect:%'
-                                       AND instr(substr(e.effect_id, 53), ':') > 0
-                                      THEN substr(e.effect_id, 1, 51 + instr(substr(e.effect_id, 53), ':'))
+                                       AND instr(substr(e.effect_id, 16), ':') > 0
+                                       AND instr(substr(e.effect_id, 16 + instr(substr(e.effect_id, 16), ':')), ':') > 0
+                                      THEN substr(
+                                             e.effect_id,
+                                             16,
+                                             instr(substr(e.effect_id, 16), ':')
+                                               + instr(substr(e.effect_id, 16 + instr(substr(e.effect_id, 16), ':')), ':')
+                                               - 1
+                                           )
+                                      WHEN e.effect_id LIKE 'thread-effect:%'
+                                       AND instr(substr(e.effect_id, 15), ':') > 0
+                                       AND instr(substr(e.effect_id, 15 + instr(substr(e.effect_id, 15), ':')), ':') > 0
+                                      THEN substr(
+                                             e.effect_id,
+                                             15,
+                                             instr(substr(e.effect_id, 15), ':')
+                                               + instr(substr(e.effect_id, 15 + instr(substr(e.effect_id, 15), ':')), ':')
+                                               - 1
+                                           )
                                       ELSE e.effect_id
                                     END
                                   )
                              FROM effects e
                             WHERE e.turn_id = session_turns.turn_id
+                              AND e.effect_id NOT LIKE 'session-verification:%'
+                              AND e.effect_id NOT LIKE 'thread-verification:%'
                               AND e.effect_id NOT LIKE 'verify:%'
                          )
                        );
@@ -1539,7 +1592,7 @@ impl Storage {
         Ok(Some(snapshot))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn lookup_materializing_create_command(
         &self,
         command_id: &latte_core::SessionCommandId,
@@ -1558,6 +1611,9 @@ impl Storage {
             String,
             Option<String>,
             Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
         );
         let workspace_root = validate_workspace_root(workspace_root)?;
         let digest = create_command_digest_with_mode(
@@ -1591,9 +1647,10 @@ impl Storage {
         let conn = self.connection.lock().expect("storage mutex poisoned");
         let row: Option<MaterializingLookupRow> = conn
             .query_row(
-                "SELECT session_id,workspace_root,binding_json,focus,permission_mode,create_command_id,create_command_digest \
-                 FROM sessions \
-                 WHERE lifecycle='materializing' AND create_command_id=?1",
+                "SELECT s.session_id,s.workspace_root,s.binding_json,s.focus,s.permission_mode,s.create_command_id,s.create_command_digest,l.owner,l.fencing_token,l.expires_at_ms \
+                 FROM sessions s \
+                 LEFT JOIN runtime_lease l ON l.scope = 'session:' || s.session_id \
+                 WHERE s.lifecycle='materializing' AND s.create_command_id=?1",
                 [command_id.to_string()],
                 |row| {
                     Ok((
@@ -1604,6 +1661,9 @@ impl Storage {
                         row.get(4)?,
                         row.get(5)?,
                         row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
                     ))
                 },
             )
@@ -1616,6 +1676,9 @@ impl Storage {
             permission_mode_raw,
             create_command_id,
             create_command_digest,
+            lease_owner,
+            lease_token_raw,
+            lease_expires_raw,
         )) = row
         else {
             return Ok(None);
@@ -1630,6 +1693,14 @@ impl Storage {
         if row_session_id != session_id || row_workspace_root != workspace_root || !digest_matches {
             return Err(StorageError::SessionCommandReplayMismatch);
         }
+        let observed_lease = match (lease_owner, lease_token_raw, lease_expires_raw) {
+            (Some(owner), Some(token), Some(expires)) => Some(ObservedLease {
+                owner,
+                fencing_token: from_i64(token)?,
+                expires_at_ms: from_i64(expires)?,
+            }),
+            _ => None,
+        };
         let parsed_mode = latte_core::PermissionMode::parse_mode(&permission_mode_raw)
             .unwrap_or(latte_core::PermissionMode::Ask);
         Ok(Some(MaterializingSessionRecord {
@@ -1639,6 +1710,7 @@ impl Storage {
             permission_mode: parsed_mode,
             create_command_id,
             create_command_digest,
+            observed_lease,
         }))
     }
 
@@ -1646,6 +1718,8 @@ impl Storage {
         &self,
         session_id: latte_core::SessionId,
         command_id: &latte_core::SessionCommandId,
+        observed_lease: Option<&ObservedLease>,
+        now_ms: u64,
     ) -> Result<bool, StorageError> {
         let mut conn = self.connection.lock().expect("storage mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1657,16 +1731,19 @@ impl Storage {
         if dedup_exists {
             return Ok(false);
         }
+        let still_materializing: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id=?1 AND lifecycle='materializing' AND create_command_id=?2)",
+            params![session_id.to_string(), command_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if !still_materializing {
+            return Ok(false);
+        }
+        verify_and_reclaim_expired_session_lease_in_tx(&tx, session_id, observed_lease, now_ms)?;
         let deleted = tx.execute(
             "DELETE FROM sessions WHERE session_id=?1 AND lifecycle='materializing' AND create_command_id=?2",
             params![session_id.to_string(), command_id.to_string()],
         )?;
-        if deleted > 0 {
-            tx.execute(
-                "DELETE FROM runtime_lease WHERE scope=?1",
-                [session_lease_scope(session_id)],
-            )?;
-        }
         tx.commit()?;
         Ok(deleted > 0)
     }
@@ -2659,16 +2736,41 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn set_session_permission_mode(
+    pub(crate) fn set_session_permission_mode_sequenced(
         &self,
         session_id: latte_core::SessionId,
         mode: latte_core::PermissionMode,
+        sequence: Option<u64>,
     ) -> Result<bool, StorageError> {
-        let conn = self.connection.lock().expect("storage mutex poisoned");
-        let updated = conn.execute(
-            "UPDATE sessions SET permission_mode=?1 WHERE session_id=?2 AND lifecycle <> 'materializing'",
-            params![mode.as_str(), session_id.to_string()],
+        let mut conn = self.connection.lock().expect("storage mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_seq_raw: Option<i64> = tx
+            .query_row(
+                "SELECT permission_mode_seq FROM sessions WHERE session_id=?1 AND lifecycle <> 'materializing'",
+                [session_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current_seq_raw) = current_seq_raw else {
+            return Ok(false);
+        };
+        let current_seq = from_i64(current_seq_raw)?;
+        let next_seq = if let Some(seq) = sequence {
+            if seq <= current_seq {
+                return Err(StorageError::StaleSessionRevision {
+                    expected: seq,
+                    actual: current_seq,
+                });
+            }
+            seq
+        } else {
+            current_seq.saturating_add(1)
+        };
+        let updated = tx.execute(
+            "UPDATE sessions SET permission_mode=?1, permission_mode_seq=?2 WHERE session_id=?3 AND lifecycle <> 'materializing'",
+            params![mode.as_str(), to_i64(next_seq)?, session_id.to_string()],
         )?;
+        tx.commit()?;
         Ok(updated > 0)
     }
 
@@ -2986,16 +3088,54 @@ impl Storage {
         ))
     }
 
-    pub(crate) fn delete_materializing_session(
+    pub(crate) fn abort_materializing_session_for_owner(
         &self,
         session_id: latte_core::SessionId,
+        lease: &Lease,
     ) -> Result<(), StorageError> {
-        let conn = self.connection.lock().expect("storage mutex poisoned");
-        conn.execute(
+        let expected_scope = session_lease_scope(session_id);
+        require_lease_scope(lease, &expected_scope)?;
+        let mut conn = self.connection.lock().expect("storage mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let authoritative: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_lease WHERE scope=?1 AND owner=?2 AND fencing_token=?3)",
+            params![expected_scope, lease.owner, to_i64(lease.fencing_token)?],
+            |row| row.get(0),
+        )?;
+        if !authoritative {
+            return Err(StorageError::LeaseLost);
+        }
+        tx.execute(
             "DELETE FROM sessions WHERE session_id=?1 AND lifecycle='materializing'",
             [session_id.to_string()],
         )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    pub(crate) fn delete_expired_materializing_session(
+        &self,
+        session_id: latte_core::SessionId,
+        observed_lease: Option<&ObservedLease>,
+        now_ms: u64,
+    ) -> Result<bool, StorageError> {
+        let mut conn = self.connection.lock().expect("storage mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let still_materializing: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id=?1 AND lifecycle='materializing')",
+            [session_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if !still_materializing {
+            return Ok(false);
+        }
+        verify_and_reclaim_expired_session_lease_in_tx(&tx, session_id, observed_lease, now_ms)?;
+        let deleted = tx.execute(
+            "DELETE FROM sessions WHERE session_id=?1 AND lifecycle='materializing'",
+            [session_id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(deleted > 0)
     }
 
     pub(crate) fn materializing_sessions_for_workspace(
@@ -3006,13 +3146,11 @@ impl Storage {
         let workspace_root = validate_workspace_root(workspace_root)?;
         let conn = self.connection.lock().expect("storage mutex poisoned");
         let mut statement = conn.prepare(
-            "SELECT s.session_id,s.binding_json,s.focus,s.permission_mode,s.create_command_id,s.create_command_digest \
+            "SELECT s.session_id,s.binding_json,s.focus,s.permission_mode,s.create_command_id,s.create_command_digest,l.owner,l.fencing_token,l.expires_at_ms \
              FROM sessions s \
+             LEFT JOIN runtime_lease l ON l.scope='session:' || s.session_id \
              WHERE s.workspace_root=?1 AND s.lifecycle='materializing' \
-               AND NOT EXISTS( \
-                 SELECT 1 FROM runtime_lease l \
-                 WHERE l.scope='session:' || s.session_id AND l.expires_at_ms>?2 \
-               ) \
+               AND (l.scope IS NULL OR l.expires_at_ms<=?2) \
              ORDER BY s.rowid ASC",
         )?;
         let rows = statement.query_map(params![workspace_root, to_i64(now_ms)?], |row| {
@@ -3023,6 +3161,9 @@ impl Storage {
                 row.get::<_, String>(3)?,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+                row.get::<_, Option<i64>>(8)?,
             ))
         })?;
         rows.map(|row| {
@@ -3033,7 +3174,18 @@ impl Storage {
                 permission_mode_raw,
                 create_command_id,
                 create_command_digest,
+                lease_owner,
+                lease_token_raw,
+                lease_expires_raw,
             ) = row?;
+            let observed_lease = match (lease_owner, lease_token_raw, lease_expires_raw) {
+                (Some(owner), Some(token), Some(expires)) => Some(ObservedLease {
+                    owner,
+                    fencing_token: from_i64(token)?,
+                    expires_at_ms: from_i64(expires)?,
+                }),
+                _ => None,
+            };
             let permission_mode = latte_core::PermissionMode::parse_mode(&permission_mode_raw)
                 .unwrap_or(latte_core::PermissionMode::Ask);
             Ok(MaterializingSessionRecord {
@@ -3043,6 +3195,7 @@ impl Storage {
                 permission_mode,
                 create_command_id,
                 create_command_digest,
+                observed_lease,
             })
         })
         .collect()
@@ -3128,46 +3281,57 @@ impl Storage {
             if doc.entries.is_empty() {
                 continue;
             }
-            let (binding_json, focus, permission_mode, dedup_identity) =
-                if let Some(record) = materializing_overrides.get(&doc.session_id) {
-                    let deleted = tx.execute(
-                        "DELETE FROM sessions WHERE session_id=?1 AND lifecycle='materializing'",
-                        [doc.session_id.to_string()],
-                    )?;
-                    if deleted == 0 {
-                        continue;
-                    }
-                    tx.execute(
-                        "DELETE FROM runtime_lease WHERE scope=?1",
-                        [session_lease_scope(doc.session_id)],
-                    )?;
-                    let dedup = record
-                        .create_command_id
-                        .clone()
-                        .zip(record.create_command_digest.clone());
-                    (
-                        record.binding_json.clone(),
-                        record.focus.clone(),
-                        record.permission_mode,
-                        dedup,
-                    )
-                } else {
-                    let exists: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id=?1)",
+            let (binding_json, focus, permission_mode, dedup_identity) = if let Some(record) =
+                materializing_overrides.get(&doc.session_id)
+            {
+                let still_materializing: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id=?1 AND lifecycle='materializing')",
                         [doc.session_id.to_string()],
                         |row| row.get(0),
                     )?;
-                    if exists {
-                        continue;
-                    }
-                    let binding = recovered_binding_from_entries(&doc.entries);
-                    (
-                        serde_json::to_string(&binding).map_err(invalid_json)?,
-                        None,
-                        latte_core::PermissionMode::Ask,
-                        None,
-                    )
-                };
+                if !still_materializing {
+                    continue;
+                }
+                verify_and_reclaim_expired_session_lease_in_tx(
+                    &tx,
+                    doc.session_id,
+                    record.observed_lease.as_ref(),
+                    now_ms,
+                )?;
+                let deleted = tx.execute(
+                    "DELETE FROM sessions WHERE session_id=?1 AND lifecycle='materializing'",
+                    [doc.session_id.to_string()],
+                )?;
+                if deleted == 0 {
+                    continue;
+                }
+                let dedup = record
+                    .create_command_id
+                    .clone()
+                    .zip(record.create_command_digest.clone());
+                (
+                    record.binding_json.clone(),
+                    record.focus.clone(),
+                    record.permission_mode,
+                    dedup,
+                )
+            } else {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id=?1)",
+                    [doc.session_id.to_string()],
+                    |row| row.get(0),
+                )?;
+                if exists {
+                    continue;
+                }
+                let binding = recovered_binding_from_entries(&doc.entries);
+                (
+                    serde_json::to_string(&binding).map_err(invalid_json)?,
+                    None,
+                    latte_core::PermissionMode::Ask,
+                    None,
+                )
+            };
             let title = doc
                 .entries
                 .iter()
@@ -6938,6 +7102,43 @@ fn session_lease_scope(session_id: latte_core::SessionId) -> String {
     format!("session:{session_id}")
 }
 
+fn verify_and_reclaim_expired_session_lease_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: latte_core::SessionId,
+    observed_lease: Option<&ObservedLease>,
+    now_ms: u64,
+) -> Result<(), StorageError> {
+    let scope = session_lease_scope(session_id);
+    let current: Option<(String, i64, i64)> = tx
+        .query_row(
+            "SELECT owner,fencing_token,expires_at_ms FROM runtime_lease WHERE scope=?1",
+            [&scope],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((cur_owner, cur_token_raw, cur_expires_raw)) = current {
+        let cur_token = from_i64(cur_token_raw)?;
+        let cur_expires = from_i64(cur_expires_raw)?;
+        if cur_expires > now_ms {
+            return Err(StorageError::EngineUnavailable);
+        }
+        let Some(expected) = observed_lease else {
+            return Err(StorageError::EngineUnavailable);
+        };
+        if expected.owner != cur_owner || expected.fencing_token != cur_token {
+            return Err(StorageError::EngineUnavailable);
+        }
+        let reclaimed = tx.execute(
+            "DELETE FROM runtime_lease WHERE scope=?1 AND owner=?2 AND fencing_token=?3 AND expires_at_ms<=?4",
+            params![scope, cur_owner, to_i64(cur_token)?, to_i64(now_ms)?],
+        )?;
+        if reclaimed != 1 {
+            return Err(StorageError::EngineUnavailable);
+        }
+    }
+    Ok(())
+}
+
 fn require_lease_scope(lease: &Lease, expected: &str) -> Result<(), StorageError> {
     if lease.scope == expected {
         Ok(())
@@ -8318,6 +8519,7 @@ fn reconstruct_turn_from_entries(
 const REVERSE_SCHEMA_15: &str = r"
     PRAGMA legacy_alter_table=OFF;
     ALTER TABLE sessions DROP COLUMN permission_mode;
+    ALTER TABLE sessions DROP COLUMN permission_mode_seq;
     ALTER TABLE sessions DROP COLUMN create_command_id;
     ALTER TABLE sessions DROP COLUMN create_command_digest;
     ALTER TABLE turn_baselines DROP COLUMN captured;
@@ -14639,6 +14841,8 @@ mod tests {
         let other_turn = TurnId::from_uuid(ids.next_uuid_v7());
         let drained_session = SessionId::from_uuid(ids.next_uuid_v7());
         let drained_turn = TurnId::from_uuid(ids.next_uuid_v7());
+        let legacy_thread_session = SessionId::from_uuid(ids.next_uuid_v7());
+        let legacy_thread_turn = TurnId::from_uuid(ids.next_uuid_v7());
         {
             let store = Storage::open(&path).unwrap();
             store
@@ -14674,24 +14878,69 @@ mod tests {
                     3,
                 )
                 .unwrap();
+            store
+                .create_session_v2(
+                    legacy_thread_session,
+                    legacy_thread_turn,
+                    &session_binding(),
+                    "/workspace",
+                    "drained legacy thread-effect",
+                    &std::collections::BTreeMap::new(),
+                    4,
+                )
+                .unwrap();
             let conn = store.connection.lock().unwrap();
-            // Simulate a v13 turn whose conversation_outbox was already drained
-            // into JSONL while 2 multi-effect rounds (+ 1 verification effect)
-            // remain in `effects`.
-            conn.execute(
-                "DELETE FROM conversation_outbox WHERE session_id=?1",
-                [drained_session.to_string()],
-            )
-            .unwrap();
+            // Simulate v13 turns whose conversation_outbox was already drained
+            // into JSONL, using real `EffectId::for_tool_call` / `EffectId::for_verification`
+            // and pre-schema-13 `thread-effect:` / `thread-verification:` identifiers.
+            for sid in [drained_session, legacy_thread_session] {
+                conn.execute(
+                    "DELETE FROM conversation_outbox WHERE session_id=?1",
+                    [sid.to_string()],
+                )
+                .unwrap();
+            }
             for effect_id in [
-                format!("session-effect:{drained_turn}:round-alpha:0"),
-                format!("session-effect:{drained_turn}:round-alpha:1"),
-                format!("session-effect:{drained_turn}:round-beta:0"),
-                format!("verify:{drained_turn}:1"),
+                latte_core::EffectId::for_tool_call(
+                    drained_turn,
+                    latte_core::RoundId::from_u64(2),
+                    0,
+                    "call_a",
+                )
+                .unwrap()
+                .to_string(),
+                latte_core::EffectId::for_tool_call(
+                    drained_turn,
+                    latte_core::RoundId::from_u64(2),
+                    1,
+                    "call_b",
+                )
+                .unwrap()
+                .to_string(),
+                latte_core::EffectId::for_tool_call(
+                    drained_turn,
+                    latte_core::RoundId::from_u64(5),
+                    0,
+                    "call_c",
+                )
+                .unwrap()
+                .to_string(),
+                latte_core::EffectId::for_verification(drained_turn).to_string(),
             ] {
                 conn.execute(
                     "INSERT INTO effects(effect_id,turn_id,status,started_at_ms,attempt) VALUES(?1,?2,'observed_success',4,1)",
                     params![effect_id, drained_turn.to_string()],
+                )
+                .unwrap();
+            }
+            for effect_id in [
+                format!("thread-effect:{legacy_thread_turn}:2:0:call_a"),
+                format!("thread-effect:{legacy_thread_turn}:2:1:call_b"),
+                format!("thread-verification:{legacy_thread_turn}"),
+            ] {
+                conn.execute(
+                    "INSERT INTO effects(effect_id,turn_id,status,started_at_ms,attempt) VALUES(?1,?2,'observed_success',4,1)",
+                    params![effect_id, legacy_thread_turn.to_string()],
                 )
                 .unwrap();
             }
@@ -14791,7 +15040,39 @@ mod tests {
         assert_eq!(
             reopened.tool_round_count_for_turn(drained_turn).unwrap(),
             2,
-            "schema 14 migration must backfill tool_round_count from distinct non-verify effect rounds when outbox is empty"
+            "schema 14 migration must backfill tool_round_count from distinct session-effect rounds and ignore session-verification"
+        );
+        assert_eq!(
+            reopened
+                .tool_round_count_for_turn(legacy_thread_turn)
+                .unwrap(),
+            1,
+            "schema 14 migration must group legacy thread-effect calls by round and ignore thread-verification"
+        );
+        // Also verify sequenced permission_mode rejects stale sequences cleanly.
+        assert!(
+            reopened
+                .set_session_permission_mode_sequenced(
+                    session_id,
+                    latte_core::PermissionMode::Ask,
+                    Some(10),
+                )
+                .unwrap()
+        );
+        assert!(matches!(
+            reopened.set_session_permission_mode_sequenced(
+                session_id,
+                latte_core::PermissionMode::FullAuto,
+                Some(5),
+            ),
+            Err(StorageError::StaleSessionRevision {
+                expected: 5,
+                actual: 10
+            })
+        ));
+        assert_eq!(
+            reopened.session_permission_mode(session_id).unwrap(),
+            Some(latte_core::PermissionMode::Ask)
         );
         let version: i64 = reopened
             .connection
@@ -14800,6 +15081,48 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+        drop(reopened);
+
+        // Also verify `import_legacy_database` computes exact `tool_round_count`
+        // from a pre-13 database (`threads_v2` / `thread_runs_v2`) for both
+        // `session-effect:`/`session-verification:` and `thread-effect:`/`thread-verification:`.
+        let (_legacy_src_dir, legacy_src_path) = db();
+        std::fs::copy(&path, &legacy_src_path).unwrap();
+        {
+            let conn = Connection::open(&legacy_src_path).unwrap();
+            conn.execute_batch(&format!(
+                "{REVERSE_SCHEMA_15}\
+                 {REVERSE_SCHEMA_13}\
+                 DELETE FROM schema_migrations WHERE version IN (13,14);\
+                 PRAGMA user_version=12;"
+            ))
+            .unwrap();
+        }
+        let (_import_dir, import_dest_path) = db();
+        let imported_store = Storage::open(&import_dest_path).unwrap();
+        assert!(
+            imported_store
+                .import_legacy_database(
+                    &legacy_src_path,
+                    legacy_src_path.to_str().unwrap(),
+                    "fp-legacy-round-count",
+                    "/workspace",
+                    10_000,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            imported_store
+                .tool_round_count_for_turn(drained_turn)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            imported_store
+                .tool_round_count_for_turn(legacy_thread_turn)
+                .unwrap(),
+            1
+        );
         drop(dir);
     }
 

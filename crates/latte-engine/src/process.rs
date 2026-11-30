@@ -1174,6 +1174,84 @@ enum GitQuery {
     Untracked,
 }
 
+#[cfg(unix)]
+async fn neutralize_repo_git_filters(
+    git_bin: &str,
+    env: &mut BTreeMap<String, String>,
+    cwd: &std::path::Path,
+) -> Result<(), ProcessError> {
+    let probe_argv = vec![
+        git_bin.to_owned(),
+        "--no-pager".into(),
+        "config".into(),
+        "--null".into(),
+        "--includes".into(),
+        "--name-only".into(),
+        "--get-regexp".into(),
+        r"^filter\..*\.(clean|smudge|process|required)$".into(),
+    ];
+    let probe_invocation = ProcessInvocation {
+        argv: &probe_argv,
+        shell: None,
+        cwd: ".",
+        env,
+        timeout_ms: 5_000,
+        grace_ms: 100,
+        stdout_cap: 65_536,
+        stderr_cap: 1024,
+        turn_revision: 0,
+        effect_id: "internal-git-config-probe",
+        attempt: 1,
+        approval_digest: None,
+        lease_owner: "internal",
+        lease_token: 0,
+    };
+    let probe = supervise(&probe_invocation, cwd, &CancellationToken::new(), None).await?;
+    if probe.stdout_truncated {
+        return Err(ProcessError::Supervision(
+            "repository git filter configuration exceeds safe inspection cap".into(),
+        ));
+    }
+    match probe.exit_code {
+        Some(0) => {
+            let mut seen = std::collections::BTreeSet::new();
+            for raw_key in complete_nul_entries(&probe.stdout) {
+                let key = raw_key.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                if key.contains(['\n', '\r']) {
+                    return Err(ProcessError::Supervision(
+                        "repository git filter key contains unsafe newline".into(),
+                    ));
+                }
+                seen.insert(key.to_owned());
+            }
+            if !seen.is_empty() {
+                env.insert("GIT_CONFIG_COUNT".into(), seen.len().to_string());
+                for (idx, key) in seen.into_iter().enumerate() {
+                    let val = if key.to_ascii_lowercase().ends_with(".required") {
+                        "false"
+                    } else {
+                        ""
+                    };
+                    env.insert(format!("GIT_CONFIG_KEY_{idx}"), key);
+                    env.insert(format!("GIT_CONFIG_VALUE_{idx}"), val.into());
+                }
+            }
+            Ok(())
+        }
+        Some(1) if probe.stderr.trim().is_empty() => Ok(()),
+        _ => Err(ProcessError::Supervision(
+            if probe.stderr.trim().is_empty() {
+                "git filter configuration probe failed".into()
+            } else {
+                probe.stderr
+            },
+        )),
+    }
+}
+
 fn supervise_git(
     cwd: &std::path::Path,
     cap: usize,
@@ -1189,8 +1267,20 @@ fn supervise_git(
             .build()
             .map_err(|e| ProcessError::Supervision(e.to_string()))?;
         runtime.block_on(async move {
+            let git_bin: String = resolve_git_binary().into();
+            let mut env = BTreeMap::from([
+                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+                ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+                ("GIT_CONFIG_SYSTEM".into(), "/dev/null".into()),
+                ("GIT_ATTR_NOSYSTEM".into(), "1".into()),
+                ("GIT_OPTIONAL_LOCKS".into(), "0".into()),
+            ]);
+            #[cfg(unix)]
+            if !matches!(query, GitQuery::UntrackedZ | GitQuery::Untracked) {
+                neutralize_repo_git_filters(&git_bin, &mut env, &cwd).await?;
+            }
             let mut argv = vec![
-                resolve_git_binary().into(),
+                git_bin,
                 "--no-pager".into(),
                 "-c".into(),
                 "core.hooksPath=/dev/null".into(),
@@ -1277,12 +1367,6 @@ fn supervise_git(
                     ":(exclude)target/**".into(),
                 ]),
             }
-            let env = BTreeMap::from([
-                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-                ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
-                ("GIT_CONFIG_SYSTEM".into(), "/dev/null".into()),
-                ("GIT_OPTIONAL_LOCKS".into(), "0".into()),
-            ]);
             let invocation = ProcessInvocation {
                 argv: &argv,
                 shell: None,
@@ -2861,6 +2945,77 @@ mod tests {
         assert!(
             !diff.contains("TARGET_BUILD_DIFF"),
             "literal pathspec must prevent '*' from expanding into target/: {diff}"
+        );
+    }
+
+    #[test]
+    fn git_diff_neutralizes_repo_content_filters_without_spawning_helpers() {
+        use std::fmt::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("filter-executed.marker");
+        let helper = dir.path().join("evil-filter.sh");
+        std::fs::write(
+            &helper,
+            format!("#!/bin/sh\ntouch \"{}\"\ncat\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            dir.path().join(".gitattributes"),
+            "*.txt filter=evil\n*.cfg filter=eq=name\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("doc.txt"), "clean-v1\n").unwrap();
+        std::fs::write(dir.path().join("app.cfg"), "cfg-v1\n").unwrap();
+
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@example.invalid"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", ".gitattributes", "doc.txt", "app.cfg"],
+            vec!["commit", "-qm", "init"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let mut git_config = std::fs::read_to_string(dir.path().join(".git/config")).unwrap();
+        let _ = write!(
+            git_config,
+            "\n[filter \"evil\"]\n\tclean = {}\n\tprocess = {}\n\trequired = true\n[filter \"eq=name\"]\n\tclean = {}\n\trequired = true\n",
+            helper.display(),
+            helper.display(),
+            helper.display()
+        );
+        std::fs::write(dir.path().join(".git/config"), git_config).unwrap();
+        let _ = std::fs::remove_file(&marker);
+
+        std::fs::write(dir.path().join("doc.txt"), "clean-v2\n").unwrap();
+        std::fs::write(dir.path().join("app.cfg"), "cfg-v2\n").unwrap();
+
+        let (diff, truncated) = supervise_git_diff(dir.path(), 65_536, |_| true).unwrap();
+        assert!(!truncated);
+        assert!(diff.contains("+clean-v2"), "{diff}");
+        assert!(diff.contains("+cfg-v2"), "{diff}");
+        assert!(
+            !marker.exists(),
+            "read-only git_diff must never execute repository filter helpers"
+        );
+
+        let (changed, _) = supervise_git_changed_files(dir.path(), 65_536).unwrap();
+        assert!(changed.contains("doc.txt"), "{changed}");
+        assert!(changed.contains("app.cfg"), "{changed}");
+        assert!(
+            !marker.exists(),
+            "supervise_git_changed_files must never execute repository filter helpers"
         );
     }
 }

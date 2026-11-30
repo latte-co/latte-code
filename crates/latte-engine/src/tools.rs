@@ -1167,12 +1167,7 @@ impl ToolRegistry {
                         "target identity changed before mutation".into(),
                     ));
                 }
-                self.require_fresh(
-                    &prepared.snapshot_scope,
-                    &prepared.target,
-                    &path,
-                    prepared.expected_hash.as_deref(),
-                )?;
+                Self::require_fresh(&prepared.target, &path, prepared.expected_hash.as_deref())?;
                 let content = fs::read_to_string(&path)?;
                 let next = apply_edit_span(&content, &before, &after, replace_all)?;
                 self.workspace
@@ -1205,8 +1200,7 @@ impl ToolRegistry {
                         ));
                     }
                 } else {
-                    self.require_fresh(
-                        &prepared.snapshot_scope,
+                    Self::require_fresh(
                         &prepared.target,
                         &path,
                         prepared.expected_hash.as_deref(),
@@ -1259,27 +1253,13 @@ impl ToolRegistry {
             && self.policy.decide(EffectClass::Read, &display) == PolicyDecision::Allow
     }
     fn require_fresh(
-        &self,
-        scope: &str,
         target: &str,
         path: &Path,
         expected_hash: Option<&str>,
     ) -> Result<(), ToolError> {
         let actual = WorkspacePath::identity(path)?;
-        if let Some(hash) = expected_hash {
-            if actual.hash != hash {
-                return Err(ToolError::Stale(target.into()));
-            }
-            return Ok(());
-        }
-        let expected = self
-            .snapshots
-            .lock()
-            .unwrap()
-            .get(&(scope.to_owned(), target.to_owned()))
-            .cloned()
-            .ok_or_else(|| ToolError::ReadRequired(target.into()))?;
-        if actual != expected {
+        let hash = expected_hash.ok_or_else(|| ToolError::ReadRequired(target.into()))?;
+        if actual.hash != hash {
             return Err(ToolError::Stale(target.into()));
         }
         Ok(())
@@ -1459,6 +1439,13 @@ fn shift_space_indent(text: &str, delta: isize, use_crlf: bool) -> String {
     joined
 }
 
+#[derive(Clone, Copy)]
+enum FuzzyReplacement {
+    AdaptedAfter,
+    RawAfter,
+    Shifted { delta: isize },
+}
+
 /// Replaces `before` with `after` in `content`.
 ///
 /// Tries exact verbatim matching first. When exact matching finds zero hits,
@@ -1491,11 +1478,13 @@ fn apply_edit_span(
     let needle_spans = split_line_spans(before);
     let cand_spans = split_line_spans(content);
 
-    // Collect candidates across all lenient normalization stages before accepting
-    // a single match so an ambiguous match in a later stage is never masked by an
-    // earlier stage's single hit.
-    let adapted_after = adapt_line_endings(after, use_crlf);
+    // Collect deduplicated `(start, end)` candidate spans in `O(log k)` without
+    // materializing replacement strings per candidate. When `replace_all` is
+    // `false`, stop as soon as a second distinct span is discovered.
+    let mut candidates: std::collections::BTreeMap<(usize, usize), FuzzyReplacement> =
+        std::collections::BTreeMap::new();
     let mut stage1_hits: Vec<(usize, usize)> = Vec::new();
+    let mut stage2_hits: Vec<(usize, usize)> = Vec::new();
 
     // Stage 1: line-trimmed-end & CRLF normalization.
     if !needle_spans.is_empty()
@@ -1519,7 +1508,14 @@ fn apply_edit_span(
                 } else {
                     last.end_body
                 };
-                stage1_hits.push((start, end));
+                candidates
+                    .entry((start, end))
+                    .or_insert(FuzzyReplacement::AdaptedAfter);
+                if replace_all {
+                    stage1_hits.push((start, end));
+                } else if candidates.len() > 1 {
+                    return Err(ToolError::MatchCount(candidates.len()));
+                }
                 idx += if replace_all { win } else { 1 };
             } else {
                 idx += 1;
@@ -1528,18 +1524,21 @@ fn apply_edit_span(
     }
 
     // Stage 2: typographic curly-quote normalization.
-    let mut stage2_hits: Vec<(usize, usize)> = Vec::new();
     let (norm_content, norm_map) = normalize_quotes_with_map(content);
     let (norm_before, _) = normalize_quotes_with_map(before);
     if !norm_before.is_empty() {
-        stage2_hits = norm_content
-            .match_indices(&norm_before)
-            .map(|(start, matched)| (norm_map[start], norm_map[start + matched.len()]))
-            .collect();
+        for (start, matched) in norm_content.match_indices(&norm_before) {
+            let span = (norm_map[start], norm_map[start + matched.len()]);
+            candidates.entry(span).or_insert(FuzzyReplacement::RawAfter);
+            if replace_all {
+                stage2_hits.push(span);
+            } else if candidates.len() > 1 {
+                return Err(ToolError::MatchCount(candidates.len()));
+            }
+        }
     }
 
     // Stage 3: uniform space-indentation shift for multi-line blocks (`!replace_all`).
-    let mut stage3_hits: Vec<(usize, usize, String)> = Vec::new();
     if !replace_all
         && let Some((needle_indent, non_empty)) =
             min_space_indent(needle_spans.iter().map(|s| s.body))
@@ -1587,68 +1586,61 @@ fn apply_edit_span(
                 };
                 let delta = isize::try_from(cand_indent).unwrap_or(0)
                     - isize::try_from(needle_indent).unwrap_or(0);
-                stage3_hits.push((start, end, shift_space_indent(after, delta, use_crlf)));
+                candidates
+                    .entry((start, end))
+                    .or_insert(FuzzyReplacement::Shifted { delta });
+                if candidates.len() > 1 {
+                    return Err(ToolError::MatchCount(candidates.len()));
+                }
             }
         }
     }
 
-    // Deduplicate candidate spans by exact `(start, end)` byte range (preserving
-    // Stage 1 > Stage 2 > Stage 3 replacement precedence when two stages match the
-    // exact same span), while rejecting any distinct multi-span ambiguity.
-    let mut unique_candidates: Vec<(usize, usize, String)> = Vec::new();
-    for &(start, end) in &stage1_hits {
-        if !unique_candidates
-            .iter()
-            .any(|&(s, e, _)| s == start && e == end)
-        {
-            unique_candidates.push((start, end, adapted_after.clone()));
-        }
-    }
-    for &(start, end) in &stage2_hits {
-        if !unique_candidates
-            .iter()
-            .any(|&(s, e, _)| s == start && e == end)
-        {
-            unique_candidates.push((start, end, after.to_owned()));
-        }
-    }
-    for (start, end, shifted) in stage3_hits {
-        if !unique_candidates
-            .iter()
-            .any(|&(s, e, _)| s == start && e == end)
-        {
-            unique_candidates.push((start, end, shifted));
-        }
-    }
-
-    if unique_candidates.is_empty() {
+    if candidates.is_empty() {
         return Err(ToolError::MatchCount(0));
     }
     if !replace_all {
-        if unique_candidates.len() > 1 {
-            return Err(ToolError::MatchCount(unique_candidates.len()));
-        }
-        let (start, end, replacement) = &unique_candidates[0];
+        let ((start, end), kind) = candidates
+            .into_iter()
+            .next()
+            .expect("checked non-empty candidates");
+        let replacement: std::borrow::Cow<'_, str> = match kind {
+            FuzzyReplacement::AdaptedAfter => {
+                std::borrow::Cow::Owned(adapt_line_endings(after, use_crlf))
+            }
+            FuzzyReplacement::RawAfter => std::borrow::Cow::Borrowed(after),
+            FuzzyReplacement::Shifted { delta } => {
+                std::borrow::Cow::Owned(shift_space_indent(after, delta, use_crlf))
+            }
+        };
         let mut out = content.to_owned();
-        out.replace_range(*start..*end, replacement);
+        out.replace_range(start..end, &replacement);
         return Ok(out);
     }
 
     // `replace_all`: if both Stage 1 and Stage 2 matched different span sets, or any
     // spans overlap, fail closed rather than mixing incompatible normalizations.
     if !stage1_hits.is_empty() && !stage2_hits.is_empty() && stage1_hits != stage2_hits {
-        return Err(ToolError::MatchCount(unique_candidates.len()));
+        return Err(ToolError::MatchCount(candidates.len()));
     }
-    unique_candidates.sort_by_key(|&(start, end, _)| (start, end));
-    if unique_candidates
-        .windows(2)
-        .any(|pair| pair[0].1 > pair[1].0)
+    if candidates
+        .keys()
+        .zip(candidates.keys().skip(1))
+        .any(|(left, right)| left.1 > right.0)
     {
-        return Err(ToolError::MatchCount(unique_candidates.len()));
+        return Err(ToolError::MatchCount(candidates.len()));
     }
+    let mut adapted_after: Option<String> = None;
     let mut out = content.to_owned();
-    for (start, end, replacement) in unique_candidates.into_iter().rev() {
-        out.replace_range(start..end, &replacement);
+    for ((start, end), kind) in candidates.into_iter().rev() {
+        let replacement = match kind {
+            FuzzyReplacement::AdaptedAfter => adapted_after
+                .get_or_insert_with(|| adapt_line_endings(after, use_crlf))
+                .as_str(),
+            FuzzyReplacement::RawAfter => after,
+            FuzzyReplacement::Shifted { .. } => unreachable!("stage 3 runs only when !replace_all"),
+        };
+        out.replace_range(start..end, replacement);
     }
     Ok(out)
 }
@@ -2583,6 +2575,87 @@ mod tests {
         )
         .unwrap();
         assert_eq!(edited_same, "if ready {\n    done();\n}\n");
+
+        // Repeated generated-template blocks: `replace_all=false` stops immediately
+        // on the second distinct candidate span (`MatchCount(2)`), while `replace_all=true`
+        // replaces every Stage 1 block cleanly without mixing stages.
+        let repeated_template: String = (0..64)
+            .map(|_| "fn generated() {\n    call_item();   \n}\n")
+            .collect();
+        assert!(matches!(
+            apply_edit_span(
+                &repeated_template,
+                "fn generated() {\n    call_item();\n}\n",
+                "fn generated() {\n    updated_item();\n}\n",
+                false,
+            ),
+            Err(ToolError::MatchCount(2))
+        ));
+        let replaced_all = apply_edit_span(
+            &repeated_template,
+            "fn generated() {\n    call_item();\n}\n",
+            "fn generated() {\n    updated_item();\n}\n",
+            true,
+        )
+        .unwrap();
+        assert_eq!(replaced_all.matches("updated_item();").count(), 64);
+    }
+
+    #[test]
+    fn write_and_edit_file_support_cjk_top_level_directories_while_blocking_git_shortnames() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ToolRegistry::new(dir.path(), None, &[], None).unwrap();
+
+        let write_input = json!({
+            "path": "文档/说明.md",
+            "content": "第一行\n第二行\n",
+            "create_intent": true
+        });
+        let write_digest = match registry.invoke(&call("write_file", &write_input, None)) {
+            Err(ToolError::PermissionRequired { target, digest }) => {
+                assert_eq!(target, "文档/说明.md");
+                digest
+            }
+            other => panic!("expected PermissionRequired, got {other:?}"),
+        };
+        registry
+            .invoke(&call("write_file", &write_input, Some(&write_digest)))
+            .unwrap();
+        let read_out = registry
+            .invoke(&call("read_file", &json!({ "path": "文档/说明.md" }), None))
+            .unwrap();
+        let sha = read_out.value["sha256"].as_str().unwrap().to_owned();
+        let edit_input = json!({
+            "path": "文档/说明.md",
+            "before": "第二行",
+            "after": "已更新的第二行",
+            "precondition": sha
+        });
+        let edit_digest = match registry.invoke(&call("edit_file", &edit_input, None)) {
+            Err(ToolError::PermissionRequired { target, digest }) => {
+                assert_eq!(target, "文档/说明.md");
+                digest
+            }
+            other => panic!("expected PermissionRequired, got {other:?}"),
+        };
+        registry
+            .invoke(&call("edit_file", &edit_input, Some(&edit_digest)))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("文档/说明.md")).unwrap(),
+            "第一行\n已更新的第二行\n"
+        );
+
+        let blocked = registry.invoke(&call(
+            "write_file",
+            &json!({
+                "path": "GIT~1/config",
+                "content": "[core]\n",
+                "create_intent": true
+            }),
+            None,
+        ));
+        assert!(blocked.is_err());
     }
 
     #[cfg(unix)]

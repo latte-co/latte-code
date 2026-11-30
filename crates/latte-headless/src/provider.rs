@@ -829,6 +829,13 @@ where
 }
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    parse_retry_after_at(headers, std::time::SystemTime::now())
+}
+
+fn parse_retry_after_at(
+    headers: &reqwest::header::HeaderMap,
+    now: std::time::SystemTime,
+) -> Option<Duration> {
     if let Some(ms) = headers
         .get("retry-after-ms")
         .and_then(|v| v.to_str().ok())
@@ -836,12 +843,108 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     {
         return Some(Duration::from_millis(ms));
     }
-    headers
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|&secs| secs.is_finite() && secs >= 0.0)
-        .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
+    if let Ok(secs) = raw.parse::<f64>() {
+        return (secs.is_finite() && secs >= 0.0)
+            .then(|| Duration::try_from_secs_f64(secs).ok())
+            .flatten();
+    }
+    let target_secs = parse_http_date_unix_secs(raw)?;
+    let target = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(target_secs))?;
+    Some(target.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let adjusted_year = year - i64::from(month <= 2);
+    let era = adjusted_year.div_euclid(400);
+    let yoe = adjusted_year - era * 400;
+    let shifted_month = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let doy = (153 * shifted_month + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Parses RFC 9110 §5.6.7 HTTP-date formats (`IMF-fixdate`, `rfc850-date`,
+/// and `asctime-date`) into Unix epoch seconds (UTC).
+fn parse_http_date_unix_secs(raw: &str) -> Option<u64> {
+    let parts: Vec<&str> = raw.trim().split_ascii_whitespace().collect();
+    let (year, month_str, day, hms) = match parts.as_slice() {
+        [wkday, day_s, mon_s, year_s, hms, "GMT"]
+            if wkday.ends_with(',') && day_s.len() == 2 && year_s.len() == 4 =>
+        {
+            (
+                year_s.parse::<i64>().ok()?,
+                *mon_s,
+                day_s.parse::<u32>().ok()?,
+                *hms,
+            )
+        }
+        [wkday, dmy, hms, "GMT"] if wkday.ends_with(',') => {
+            let mut segs = dmy.split('-');
+            let (day_s, mon_s, yy_s) = (segs.next()?, segs.next()?, segs.next()?);
+            if segs.next().is_some() || day_s.len() != 2 || yy_s.len() != 2 {
+                return None;
+            }
+            let yy = yy_s.parse::<i64>().ok()?;
+            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            (year, mon_s, day_s.parse::<u32>().ok()?, *hms)
+        }
+        [_wkday, mon_s, day_s, hms, year_s] if year_s.len() == 4 => (
+            year_s.parse::<i64>().ok()?,
+            *mon_s,
+            day_s.parse::<u32>().ok()?,
+            *hms,
+        ),
+        _ => return None,
+    };
+    let month: u32 = match month_str {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    if year < 1970 || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let mut tparts = hms.split(':');
+    let (hh_s, mm_s, ss_s) = (tparts.next()?, tparts.next()?, tparts.next()?);
+    if tparts.next().is_some() || hh_s.len() != 2 || mm_s.len() != 2 || ss_s.len() != 2 {
+        return None;
+    }
+    let (hour, min, sec) = (
+        hh_s.parse::<u64>().ok()?,
+        mm_s.parse::<u64>().ok()?,
+        ss_s.parse::<u64>().ok()?,
+    );
+    if hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = u64::try_from(days_from_civil(year, month, day)).ok()?;
+    days.checked_mul(86_400)?
+        .checked_add(hour * 3_600 + min * 60 + sec.min(59))
 }
 
 async fn send_json_once(
@@ -5431,5 +5534,103 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok_resp.message.as_deref(), Some("recovered!"));
+    }
+
+    #[tokio::test]
+    async fn parse_retry_after_handles_rfc9110_http_dates_past_dates_and_deadline_bounds() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+
+        // RFC 9110 §5.6.7 canonical vector: Sun, 06 Nov 1994 08:49:37 GMT == 784_111_777.
+        let base = std::time::UNIX_EPOCH + Duration::from_secs(784_111_770);
+        for hdr in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+        ] {
+            let mut map = HeaderMap::new();
+            map.insert("retry-after", HeaderValue::from_static(hdr));
+            assert_eq!(
+                parse_retry_after_at(&map, base),
+                Some(Duration::from_secs(7)),
+                "failed for {hdr}"
+            );
+        }
+
+        // 21st-century rfc850 two-digit year + leap-year Feb 29 vs non-leap Feb 29.
+        assert_eq!(
+            parse_http_date_unix_secs("Sunday, 29-Feb-24 12:00:00 GMT"),
+            Some(1_709_208_000)
+        );
+        assert_eq!(
+            parse_http_date_unix_secs("Saturday, 29-Feb-25 12:00:00 GMT"),
+            None
+        );
+
+        // Past HTTP-date resolves to Duration::ZERO; malformed header resolves to None.
+        let mut past_map = HeaderMap::new();
+        past_map.insert(
+            "retry-after",
+            HeaderValue::from_static("Sun, 06 Nov 1994 08:49:30 GMT"),
+        );
+        assert_eq!(parse_retry_after_at(&past_map, base), Some(Duration::ZERO));
+
+        let mut bad_map = HeaderMap::new();
+        bad_map.insert("retry-after", HeaderValue::from_static("not-a-valid-date"));
+        assert_eq!(parse_retry_after_at(&bad_map, base), None);
+
+        // Live HTTP 429 with a future IMF-fixdate `Retry-After` (30s in the future)
+        // exceeds a 1.2s request deadline -> fails immediately with `ProviderError::Timeout`
+        // rather than ignoring the date header and burning retries via short backoff!
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = std::sync::Arc::clone(&hits);
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut sock, _)) = listener.accept() {
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                let body = r#"{"error":{"message":"rate limited"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: Wed, 01 Jan 2098 00:00:00 GMT\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+
+        let prov = OpenAiProvider::new(
+            format!("http://{addr}"),
+            "gpt-test",
+            "secret",
+            Duration::from_secs(2),
+        )
+        .unwrap()
+        .with_max_attempts(3);
+        let err = prov
+            .complete(
+                ProviderRequest {
+                    session_ref: "http-date".into(),
+                    messages: vec![Message::User {
+                        content: "ping".into(),
+                    }],
+                    tools: vec![],
+                },
+                ProviderContext {
+                    deadline: Instant::now() + Duration::from_millis(1200),
+                    cancellation: latte_engine::CancellationToken::new(),
+                    events: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::Timeout), "{err:?}");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "future HTTP-date Retry-After beyond deadline must stop before a 2nd attempt"
+        );
     }
 }

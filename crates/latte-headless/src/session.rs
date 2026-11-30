@@ -339,7 +339,7 @@ struct HistorySegment {
     /// `(message_index, round_id)` for each `Message::Assistant` in `messages`,
     /// kept updated as `Message::Tool` entries are inserted so reused
     /// `tool_call_id`s across distinct rounds in the same turn never collide.
-    assistant_rounds: Vec<(usize, Option<String>)>,
+    assistant_rounds: Vec<(usize, RoundId)>,
 }
 
 /// Byte cap on one transient reminder AFTER redaction and BEFORE framing.
@@ -535,7 +535,7 @@ impl HistorySegment {
         }
     }
 
-    fn push_assistant_message(&mut self, message: Message, round_id: Option<String>) {
+    fn push_assistant_message(&mut self, message: Message, round_id: RoundId) {
         let idx = self.messages.len();
         self.messages.push(message);
         self.assistant_rounds.push((idx, round_id));
@@ -677,22 +677,17 @@ impl SessionRuntimeService {
             .map_err(|error| SessionRuntimeError::ProviderConfiguration(error.to_string()))
     }
 
-    /// Durably updates the permission posture for an existing session and
-    /// returns the updated authoritative snapshot.
-    pub fn set_permission_mode_checked(
+    /// Durably updates the permission posture for an existing session with an
+    /// optional monotonic sequence guard so out-of-order writes fail closed.
+    pub fn set_permission_mode_sequenced(
         &self,
         session_id: SessionId,
         mode: latte_core::PermissionMode,
+        sequence: Option<u64>,
     ) -> Result<SessionSnapshot, SessionRuntimeError> {
         self.engine
-            .set_session_permission_mode_v2(session_id, mode)
+            .set_session_permission_mode_sequenced_v2(session_id, mode, sequence)
             .map_err(SessionRuntimeError::from)
-    }
-
-    /// Reads the active permission posture for `session_id`.
-    #[must_use]
-    pub fn permission_mode(&self, session_id: SessionId) -> latte_core::PermissionMode {
-        self.engine.session_permission_mode(session_id)
     }
 
     /// Read-only projection of how full the next request window is for one
@@ -1193,8 +1188,8 @@ impl SessionRuntimeService {
         focus: Option<&Path>,
         permission_mode: Option<latte_core::PermissionMode>,
     ) -> Result<Option<SessionSnapshot>, SessionRuntimeError> {
-        self.engine
-            .lookup_create_replay_with_mode(
+        let res = if permission_mode.is_some() {
+            self.engine.lookup_create_replay_with_mode(
                 command_id,
                 session_id,
                 prompt,
@@ -1202,7 +1197,16 @@ impl SessionRuntimeService {
                 focus.and_then(|focus| focus.to_str()),
                 permission_mode,
             )
-            .map_err(SessionRuntimeError::from)
+        } else {
+            self.engine.lookup_create_replay(
+                command_id,
+                session_id,
+                prompt,
+                binding,
+                focus.and_then(|focus| focus.to_str()),
+            )
+        };
+        res.map_err(SessionRuntimeError::from)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1490,13 +1494,23 @@ impl SessionRuntimeService {
         // still-unexpired lease, and without failing the revision fence (the
         // client's expected revision predates the accepted follow-up).
         if let Some(command_id) = &command_id {
-            match self.engine.lookup_follow_up_replay_with_mode(
-                command_id,
-                session_id,
-                expected_session_revision,
-                &prompt,
-                permission_mode,
-            ) {
+            let replay = if permission_mode.is_some() {
+                self.engine.lookup_follow_up_replay_with_mode(
+                    command_id,
+                    session_id,
+                    expected_session_revision,
+                    &prompt,
+                    permission_mode,
+                )
+            } else {
+                self.engine.lookup_follow_up_replay(
+                    command_id,
+                    session_id,
+                    expected_session_revision,
+                    &prompt,
+                )
+            };
+            match replay {
                 Ok(Some(snapshot)) => {
                     signal_accept(
                         accept,
@@ -3296,17 +3310,16 @@ impl SessionRuntimeService {
         ) else {
             return;
         };
-        let result_round_id: Option<String> = payload
+        let result_round_id: Option<RoundId> = payload
             .get("round_id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
+            .and_then(parse_round_id_value)
             .or_else(|| {
                 let raw = payload
                     .get("effect_id")
                     .and_then(serde_json::Value::as_str)?;
                 let parsed = EffectId::new(raw).ok()?.parse_session()?;
                 match parsed {
-                    SessionEffectKind::ToolCall { round_id, .. } => Some(round_id.to_string()),
+                    SessionEffectKind::ToolCall { round_id, .. } => Some(round_id),
                     SessionEffectKind::Verification { .. } => None,
                 }
             });
@@ -3341,13 +3354,13 @@ impl SessionRuntimeService {
                 )
             })
         };
-        let matched_by_round_id = result_round_id.as_deref().and_then(|target_rid| {
+        let matched_by_round_id = result_round_id.and_then(|target_rid| {
             segment
                 .assistant_rounds
                 .iter()
                 .rev()
                 .find_map(|(assistant_idx, declared_rid)| {
-                    if declared_rid.as_deref() != Some(target_rid) {
+                    if *declared_rid != target_rid {
                         return None;
                     }
                     let Message::Assistant { tool_calls, .. } =
@@ -3477,8 +3490,8 @@ impl SessionRuntimeService {
                         .payload
                         .as_ref()
                         .and_then(|payload| payload.get("round_id"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned);
+                        .and_then(parse_round_id_value)
+                        .unwrap_or_else(|| RoundId::from_u64(entry.sequence));
                     segment.push_assistant_message(
                         Message::Assistant {
                             content: (!content_absent).then(|| entry.text.clone()),
@@ -5668,6 +5681,13 @@ struct ToolRoundPosition {
 /// Assistant `tool_calls` are provider grammar, not a best-effort display
 /// summary. Keeping them in the transcript gives a restarted coordinator the
 /// same ordered queue it had before the permission pause.
+fn parse_round_id_value(value: &serde_json::Value) -> Option<RoundId> {
+    value
+        .as_u64()
+        .map(RoundId::from_u64)
+        .or_else(|| value.as_str().and_then(|raw| raw.parse::<RoundId>().ok()))
+}
+
 fn tool_round_for_call(
     snapshot: &SessionSnapshot,
     expected_round_id: Option<RoundId>,
@@ -5683,8 +5703,8 @@ fn tool_round_for_call(
             let payload = entry.payload.as_ref()?;
             let round_id = payload
                 .get("round_id")
-                .and_then(serde_json::Value::as_u64)
-                .map_or_else(|| RoundId::from_u64(entry.sequence), RoundId::from_u64);
+                .and_then(parse_round_id_value)
+                .unwrap_or_else(|| RoundId::from_u64(entry.sequence));
             if let Some(expected) = expected_round_id
                 && round_id != expected
             {
@@ -16095,6 +16115,125 @@ mod tests {
             2,
             "user-pasted <repository-context> exceeding max_summary_source_bytes must prevent 4-message warm_prefix reuse: {:?}",
             recorded[0]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tail_repaired_tool_results_with_numeric_round_id_preserve_each_rounds_output() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(root.path())
+            .build()
+            .unwrap();
+        let sid = SessionId::from_uuid(Uuid::now_v7());
+        let tid = TurnId::from_uuid(Uuid::now_v7());
+        let mut snap = engine
+            .create_session_v2(sid, tid, binding(), "reuse dup_call across 2 rounds", 1)
+            .unwrap();
+
+        let eff_r1 = EffectId::for_tool_call(tid, RoundId::from_u64(2), 0, "dup_call").unwrap();
+        let eff_r2 = EffectId::for_tool_call(tid, RoundId::from_u64(4), 0, "dup_call").unwrap();
+        snap.transcript.entries = vec![
+            latte_core::TranscriptEntry {
+                entry_id: latte_core::TranscriptEntryId::from_uuid(Uuid::now_v7()),
+                sequence: 1,
+                turn_id: Some(tid),
+                kind: TranscriptKind::User,
+                text: "reuse dup_call across 2 rounds".into(),
+                payload: None,
+                source_key: "u1".into(),
+                created_at_ms: 1,
+            },
+            // Production assistant payload writes `"round_id": 2` as a JSON number (`u64`)!
+            latte_core::TranscriptEntry {
+                entry_id: latte_core::TranscriptEntryId::from_uuid(Uuid::now_v7()),
+                sequence: 2,
+                turn_id: Some(tid),
+                kind: TranscriptKind::Assistant,
+                text: "round 1 call".into(),
+                payload: Some(serde_json::json!({
+                    "round_id": 2u64,
+                    "tool_calls": [{"id": "dup_call", "name": "read_file", "input": {"path": "a.txt"}}]
+                })),
+                source_key: "a1".into(),
+                created_at_ms: 2,
+            },
+            latte_core::TranscriptEntry {
+                entry_id: latte_core::TranscriptEntryId::from_uuid(Uuid::now_v7()),
+                sequence: 4,
+                turn_id: Some(tid),
+                kind: TranscriptKind::Assistant,
+                text: "round 2 call".into(),
+                payload: Some(serde_json::json!({
+                    "round_id": 4u64,
+                    "tool_calls": [{"id": "dup_call", "name": "read_file", "input": {"path": "b.txt"}}]
+                })),
+                source_key: "a2".into(),
+                created_at_ms: 4,
+            },
+            latte_core::TranscriptEntry {
+                entry_id: latte_core::TranscriptEntryId::from_uuid(Uuid::now_v7()),
+                sequence: 5,
+                turn_id: Some(tid),
+                kind: TranscriptKind::Assistant,
+                text: "done".into(),
+                payload: None,
+                source_key: "a3".into(),
+                created_at_ms: 5,
+            },
+            // Both missing ToolResult cards repaired at the tail in `effects` order:
+            latte_core::TranscriptEntry {
+                entry_id: latte_core::TranscriptEntryId::from_uuid(Uuid::now_v7()),
+                sequence: 6,
+                turn_id: Some(tid),
+                kind: TranscriptKind::ToolResult,
+                text: "round 1 repaired".into(),
+                payload: Some(serde_json::json!({
+                    "effect_id": eff_r1.to_string(),
+                    "tool_call_id": "dup_call",
+                    "name": "read_file",
+                    "provider_content": "ROUND_1_CONTENT"
+                })),
+                source_key: "repair:1".into(),
+                created_at_ms: 6,
+            },
+            latte_core::TranscriptEntry {
+                entry_id: latte_core::TranscriptEntryId::from_uuid(Uuid::now_v7()),
+                sequence: 7,
+                turn_id: Some(tid),
+                kind: TranscriptKind::ToolResult,
+                text: "round 2 repaired".into(),
+                payload: Some(serde_json::json!({
+                    "effect_id": eff_r2.to_string(),
+                    "tool_call_id": "dup_call",
+                    "name": "read_file",
+                    "provider_content": "ROUND_2_CONTENT"
+                })),
+                source_key: "repair:2".into(),
+                created_at_ms: 7,
+            },
+        ];
+
+        let segments = SessionRuntimeService::scan_history_segments(&snap);
+        assert_eq!(segments.len(), 1);
+        let msgs = &segments[0].messages;
+        assert_eq!(
+            msgs.len(),
+            6,
+            "expected User + (Asst1 + Tool1) + (Asst2 + Tool2) + Asst3: {msgs:?}"
+        );
+        assert!(
+            matches!(&msgs[2], Message::Tool { tool_call_id, content, .. }
+                if tool_call_id == "dup_call" && content == "ROUND_1_CONTENT"),
+            "round 1 must receive ROUND_1_CONTENT, got {:?}",
+            msgs[2]
+        );
+        assert!(
+            matches!(&msgs[4], Message::Tool { tool_call_id, content, .. }
+                if tool_call_id == "dup_call" && content == "ROUND_2_CONTENT"),
+            "round 2 must receive ROUND_2_CONTENT, got {:?}",
+            msgs[4]
         );
     }
 }

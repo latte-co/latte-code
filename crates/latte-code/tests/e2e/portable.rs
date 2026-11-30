@@ -8912,1998 +8912,6 @@ fn final_binary_cli_list_follows_pagination_cursor() {
     );
 }
 
-/// Engine-level cursor pagination: creating more sessions than the page limit
-/// forces `encode_session_cursor` to emit a cursor, and following it exercises
-/// `decode_session_cursor` and the keyset WHERE clause.
-#[test]
-fn engine_paged_list_follows_cursor_across_pages() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .build()
-        .unwrap();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-    let ids = latte_core::SystemIdSource::default();
-    for index in 0..3u64 {
-        let session_id = latte_core::SessionId::from_uuid(latte_core::IdSource::next_uuid_v7(&ids));
-        let turn_id = latte_core::TurnId::from_uuid(latte_core::IdSource::next_uuid_v7(&ids));
-        engine
-            .create_session_v2(
-                session_id,
-                turn_id,
-                binding.clone(),
-                &format!("session {index}"),
-                index + 1,
-            )
-            .unwrap();
-    }
-    let workspace = std::fs::canonicalize(dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-
-    // Page 1: limit=1 → 1 item + cursor.
-    let page1 = engine
-        .list_sessions_for_workspace_paged(&workspace, None, 1)
-        .unwrap();
-    assert_eq!(page1.items.len(), 1);
-    assert!(page1.next_cursor.is_some(), "page 1 must carry a cursor");
-
-    // Page 2: follow the cursor → 1 item + cursor.
-    let cursor = page1.next_cursor.unwrap();
-    let page2 = engine
-        .list_sessions_for_workspace_paged(&workspace, Some(&cursor), 1)
-        .unwrap();
-    assert_eq!(page2.items.len(), 1);
-    assert!(page2.next_cursor.is_some(), "page 2 must carry a cursor");
-    assert_ne!(
-        page1.items[0].session_id, page2.items[0].session_id,
-        "pages must not repeat sessions"
-    );
-
-    // Page 3: follow the cursor → 1 item, no cursor (exhausted).
-    let cursor = page2.next_cursor.unwrap();
-    let page3 = engine
-        .list_sessions_for_workspace_paged(&workspace, Some(&cursor), 1)
-        .unwrap();
-    assert_eq!(page3.items.len(), 1);
-    assert!(page3.next_cursor.is_none(), "page 3 must be the last page");
-
-    // Search paged: query matches all 3 sessions, follow the cursor.
-    let search = engine.search_sessions_paged("session", None, 2).unwrap();
-    assert_eq!(search.items.len(), 2);
-    assert!(search.next_cursor.is_some());
-    let search2 = engine
-        .search_sessions_paged("session", search.next_cursor.as_deref(), 2)
-        .unwrap();
-    assert_eq!(search2.items.len(), 1);
-    assert!(search2.next_cursor.is_none());
-
-    // Exact-title paged: unique title → 1 item, no cursor.
-    let exact = engine
-        .find_sessions_by_exact_title_for_workspace_paged(&workspace, "session 1", None, 10)
-        .unwrap();
-    assert_eq!(exact.items.len(), 1);
-    assert!(exact.next_cursor.is_none());
-
-    // Exact-title paged with limit=1 → cursor follows.
-    let exact_paged = engine
-        .find_sessions_by_exact_title_for_workspace_paged(&workspace, "session 1", None, 1)
-        .unwrap();
-    assert_eq!(exact_paged.items.len(), 1);
-    assert!(exact_paged.next_cursor.is_none());
-
-    // limit=0 → empty page, no cursor.
-    let empty = engine
-        .list_sessions_for_workspace_paged(&workspace, None, 0)
-        .unwrap();
-    assert!(empty.items.is_empty());
-    assert!(empty.next_cursor.is_none());
-}
-
-/// Engine-level lifecycle: create runs, apply transitions, rename, fork, and
-/// lease management — covers storage paths that CLI E2E tests can't reach.
-#[test]
-fn engine_lifecycle_covers_run_transition_rename_fork_and_lease() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("sessions");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(&conversations)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-
-    // Create a session and run.
-    let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine
-        .create_session_v2(session_id, turn_id, binding.clone(), "lifecycle test", 1)
-        .unwrap();
-
-    // Create a second session for more coverage.
-    let session2 = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let run2 = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine
-        .create_session_v2(session2, run2, binding.clone(), "second session", 2)
-        .unwrap();
-
-    // Lease management: acquire and renew.
-    let lease = engine.acquire_lease("owner", 2, 10_000).unwrap();
-    engine.renew_lease(&lease, 3, 10_000).unwrap();
-    engine
-        .rename_session_v2(session_id, "renamed session")
-        .unwrap();
-
-    // Fork the session.
-    let fork_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let _fork = engine
-        .fork_session_v2(session_id, fork_id, Some("fork title"), 20)
-        .unwrap();
-
-    // List and search.
-    let all = engine.list_sessions().unwrap();
-    assert!(all.len() >= 2, "should have original + fork");
-    let found = engine.search_sessions("renamed", 10).unwrap();
-    assert!(!found.is_empty(), "search should find renamed session");
-
-    // Workspace-scoped list.
-    let workspace = std::fs::canonicalize(dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    let ws = engine.list_sessions_for_workspace(&workspace).unwrap();
-    assert!(!ws.is_empty());
-}
-
-/// Engine-level snapshot and conversation paths: session snapshots, conversation
-/// outbox, and workspace manifest — covers storage paths CLI E2E can't reach.
-#[test]
-fn engine_snapshot_and_conversation_paths() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("sessions");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(&conversations)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-
-    let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine
-        .create_session_v2(session_id, turn_id, binding, "snapshot test", 1)
-        .unwrap();
-
-    // Session snapshot.
-    let snapshot = engine.session_snapshot_v2(session_id, None, 10).unwrap();
-    assert_eq!(snapshot.session_id, session_id);
-
-    // Session snapshot tail.
-    let tail = engine.session_snapshot_tail_v2(session_id, 10).unwrap();
-    assert_eq!(tail.session_id, session_id);
-
-    // Conversation outbox.
-
-    // Workspace manifest.
-    let _manifest = engine.workspace_manifest().unwrap();
-
-    // List sessions for workspace.
-    let workspace = std::fs::canonicalize(dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    let ws_sessions = engine.list_sessions_for_workspace(&workspace).unwrap();
-    assert!(!ws_sessions.is_empty());
-
-    // Search sessions.
-    let found = engine.search_sessions("snapshot", 10).unwrap();
-    assert!(!found.is_empty());
-
-    // Find by exact title.
-    let exact = engine
-        .find_sessions_by_exact_title_for_workspace(&workspace, "snapshot test", 10)
-        .unwrap();
-    assert!(!exact.is_empty());
-
-    // Session session (summary).
-    let summary = engine.session_v2(session_id).unwrap();
-    assert_eq!(summary.unwrap().session_id, session_id);
-}
-
-/// Engine-level run lifecycle: create session, start a linked run through the
-/// v2 session commit path, append transcript entries, and verify the run state
-/// transitions — covers storage transition paths CLI E2E can't reach.
-#[test]
-#[allow(clippy::too_many_lines)]
-fn engine_run_lifecycle_covers_transitions() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("sessions");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(&conversations)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-
-    let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine
-        .create_session_v2(session_id, turn_id, binding, "lifecycle", 1)
-        .unwrap();
-
-    // The session's initial run should be in Queued state.
-    let state = engine.show(turn_id).unwrap();
-    assert_eq!(state.status, latte_core::TurnStatus::Queued);
-
-    // Linked v2 runs mutate exclusively through session commits, scoped to a
-    // session lease — the legacy run-transition path rejects them by design.
-    let lease = engine.acquire_session_lease(session_id, 2, 10_000).unwrap();
-    let started = engine
-        .commit_session_turn_update(
-            latte_engine::SessionCommitRequest {
-                session_id,
-                turn_id,
-                expected_session_revision: 0,
-                expected_turn_revision: 0,
-                command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                request_id: None,
-                effect_id: None,
-                update: latte_engine::CommitSessionTurnUpdate::Start {
-                    source_key: "start".into(),
-                },
-            },
-            &lease,
-            3,
-        )
-        .unwrap();
-    assert_eq!(started.snapshot.session_id, session_id);
-    assert_eq!(started.snapshot.active_turn_id, Some(turn_id));
-    assert_eq!(
-        engine.show(turn_id).unwrap().status,
-        latte_core::TurnStatus::Running
-    );
-    let mut revision = started.snapshot.session_revision;
-    let mut turn_revision = started
-        .snapshot
-        .turns
-        .iter()
-        .find(|run| run.turn_id == turn_id)
-        .expect("started run appears in snapshot")
-        .turn_revision;
-
-    // Append transcript entries on both sides of the conversation.
-    for (kind, text) in [
-        (latte_core::TranscriptKind::User, "first prompt"),
-        (latte_core::TranscriptKind::Assistant, "first reply"),
-    ] {
-        let committed = engine
-            .commit_session_turn_update(
-                latte_engine::SessionCommitRequest {
-                    session_id,
-                    turn_id,
-                    expected_session_revision: revision,
-                    expected_turn_revision: turn_revision,
-                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                    request_id: None,
-                    effect_id: None,
-                    update: latte_engine::CommitSessionTurnUpdate::AppendTranscript {
-                        source_key: format!("append-{text}"),
-                        kind,
-                        text: text.into(),
-                        payload: None,
-                    },
-                },
-                &lease,
-                4,
-            )
-            .unwrap();
-        revision = committed.snapshot.session_revision;
-        turn_revision = committed
-            .snapshot
-            .turns
-            .iter()
-            .find(|run| run.turn_id == turn_id)
-            .expect("run still appears in snapshot")
-            .turn_revision;
-    }
-    let snapshot = engine.session_snapshot_v2(session_id, None, 10).unwrap();
-    // Start writes its own transcript entry, so the two appends make three.
-    let texts: Vec<&str> = snapshot
-        .transcript
-        .entries
-        .iter()
-        .map(|entry| entry.text.as_str())
-        .collect();
-    assert!(texts.contains(&"first prompt"), "texts={texts:?}");
-    assert!(texts.contains(&"first reply"), "texts={texts:?}");
-
-    // List runs.
-    let runs = engine.list().unwrap();
-    assert!(!runs.is_empty());
-}
-
-/// Engine-level follow-up durable idempotency: a same-command_id retry replays
-/// the original acceptance without appending a duplicate turn, and a
-/// same-command_id different-payload retry is a conflict.
-#[test]
-#[allow(clippy::too_many_lines)]
-fn engine_follow_up_durable_idempotency_replays_and_rejects_mismatch() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("sessions");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(&conversations)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-
-    // Create a session and complete its first run so the session is ready for
-    // follow-up.
-    let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine
-        .create_session_v2(session_id, turn_id, binding.clone(), "dedup", 1)
-        .unwrap();
-    let lease = engine.acquire_session_lease(session_id, 2, 10_000).unwrap();
-    let started = engine
-        .commit_session_turn_update(
-            latte_engine::SessionCommitRequest {
-                session_id,
-                turn_id,
-                expected_session_revision: 0,
-                expected_turn_revision: 0,
-                command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                request_id: None,
-                effect_id: None,
-                update: latte_engine::CommitSessionTurnUpdate::Start {
-                    source_key: "start".into(),
-                },
-            },
-            &lease,
-            3,
-        )
-        .unwrap();
-    let mut revision = started.snapshot.session_revision;
-    let turn_revision = started
-        .snapshot
-        .turns
-        .iter()
-        .find(|run| run.turn_id == turn_id)
-        .unwrap()
-        .turn_revision;
-
-    // Fail the run (retryable) so the session becomes ready for follow-up.
-    let committed = engine
-        .commit_session_turn_update(
-            latte_engine::SessionCommitRequest {
-                session_id,
-                turn_id,
-                expected_session_revision: revision,
-                expected_turn_revision: turn_revision,
-                command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                request_id: None,
-                effect_id: None,
-                update: latte_engine::CommitSessionTurnUpdate::Fail {
-                    source_key: "fail".into(),
-                    failure: latte_core::TurnFailure {
-                        code: latte_core::FailureCode::RuntimeFailed,
-                        message: "test failure".into(),
-                        retryability: latte_core::Retryability::Retryable,
-                    },
-                },
-            },
-            &lease,
-            4,
-        )
-        .unwrap();
-    revision = committed.snapshot.session_revision;
-    engine.release_lease(&lease).unwrap();
-
-    // First follow-up with a stable command_id → Created.
-    let command_id = latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7());
-    let follow_turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    let follow_lease = engine.acquire_session_lease(session_id, 5, 10_000).unwrap();
-    let first = engine
-        .create_started_session_follow_up_v2(
-            Some(&command_id),
-            session_id,
-            follow_turn_id,
-            revision,
-            "follow-up turn",
-            &follow_lease,
-            6,
-        )
-        .unwrap();
-    let first_snapshot = match first {
-        latte_core::CreateOutcome::Created(snapshot) => snapshot,
-        latte_core::CreateOutcome::Replayed(_) => panic!("first follow-up must be Created"),
-    };
-    assert_eq!(first_snapshot.active_turn_id, Some(follow_turn_id));
-
-    // Replay with the same command_id + payload → Replayed, no duplicate turn.
-    let replay_turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    let replay = engine
-        .create_started_session_follow_up_v2(
-            Some(&command_id),
-            session_id,
-            replay_turn_id,
-            revision,
-            "follow-up turn",
-            &follow_lease,
-            7,
-        )
-        .unwrap();
-    let replayed_snapshot = match replay {
-        latte_core::CreateOutcome::Created(_) => panic!("replay must be Replayed"),
-        latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
-    };
-    // The replay returns the original acceptance, not a new turn.
-    assert_eq!(replayed_snapshot.session_id, session_id);
-    assert_eq!(
-        replayed_snapshot.session_revision,
-        first_snapshot.session_revision
-    );
-
-    // Same command_id but different prompt → SessionCommandReplayMismatch.
-    let mismatch_turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    let mismatch = engine.create_started_session_follow_up_v2(
-        Some(&command_id),
-        session_id,
-        mismatch_turn_id,
-        revision,
-        "DIFFERENT prompt",
-        &follow_lease,
-        8,
-    );
-    assert!(matches!(
-        mismatch,
-        Err(latte_engine::StorageError::SessionCommandReplayMismatch)
-    ));
-
-    // Same command_id but different expected revision → mismatch (digest
-    // includes expected_session_revision).
-    let mismatch2 = engine.create_started_session_follow_up_v2(
-        Some(&command_id),
-        session_id,
-        mismatch_turn_id,
-        revision + 1,
-        "follow-up turn",
-        &follow_lease,
-        9,
-    );
-    assert!(matches!(
-        mismatch2,
-        Err(latte_engine::StorageError::SessionCommandReplayMismatch)
-    ));
-
-    // Pre-acquire lookup also finds the record (the headless replay path).
-    let looked_up = engine
-        .lookup_follow_up_replay(&command_id, session_id, revision, "follow-up turn")
-        .unwrap();
-    assert!(
-        looked_up.is_some(),
-        "pre-acquire lookup must find the record"
-    );
-    let looked_up = looked_up.unwrap();
-    assert_eq!(looked_up.session_revision, first_snapshot.session_revision);
-
-    // Pre-acquire lookup with a different prompt → mismatch.
-    let lookup_mismatch =
-        engine.lookup_follow_up_replay(&command_id, session_id, revision, "WRONG");
-    assert!(matches!(
-        lookup_mismatch,
-        Err(latte_engine::StorageError::SessionCommandReplayMismatch)
-    ));
-
-    // Pre-acquire lookup with an unknown command_id → None.
-    let unknown = engine.lookup_follow_up_replay(
-        &latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-        session_id,
-        revision,
-        "follow-up turn",
-    );
-    assert!(unknown.unwrap().is_none());
-}
-
-/// Engine-level session management: switch binding, rename, and fork — covers
-/// storage mutation paths CLI E2E can't reach directly.
-#[test]
-#[allow(clippy::too_many_lines)]
-fn engine_session_management_covers_switch_rename_and_fork() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("sessions");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(&conversations)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-
-    let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine
-        .create_session_v2(session_id, turn_id, binding.clone(), "manage me", 1)
-        .unwrap();
-
-    // Start and fail the run (retryable) so the session becomes ready for
-    // management operations.
-    let lease = engine.acquire_session_lease(session_id, 2, 10_000).unwrap();
-    let started = engine
-        .commit_session_turn_update(
-            latte_engine::SessionCommitRequest {
-                session_id,
-                turn_id,
-                expected_session_revision: 0,
-                expected_turn_revision: 0,
-                command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                request_id: None,
-                effect_id: None,
-                update: latte_engine::CommitSessionTurnUpdate::Start {
-                    source_key: "start".into(),
-                },
-            },
-            &lease,
-            3,
-        )
-        .unwrap();
-    let revision = started.snapshot.session_revision;
-    let turn_revision = started
-        .snapshot
-        .turns
-        .iter()
-        .find(|run| run.turn_id == turn_id)
-        .unwrap()
-        .turn_revision;
-    engine
-        .commit_session_turn_update(
-            latte_engine::SessionCommitRequest {
-                session_id,
-                turn_id,
-                expected_session_revision: revision,
-                expected_turn_revision: turn_revision,
-                command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                request_id: None,
-                effect_id: None,
-                update: latte_engine::CommitSessionTurnUpdate::Fail {
-                    source_key: "fail".into(),
-                    failure: latte_core::TurnFailure {
-                        code: latte_core::FailureCode::RuntimeFailed,
-                        message: "test".into(),
-                        retryability: latte_core::Retryability::Retryable,
-                    },
-                },
-            },
-            &lease,
-            4,
-        )
-        .unwrap();
-    engine.release_lease(&lease).unwrap();
-
-    // Switch the provider binding.
-    let switched_binding = latte_core::SessionProviderBinding {
-        model: "switched-model".into(),
-        ..binding.clone()
-    };
-    let lease = engine.acquire_session_lease(session_id, 5, 10_000).unwrap();
-    engine
-        .switch_session_binding_v2(session_id, 2, &switched_binding, &lease, 6)
-        .unwrap();
-    engine.release_lease(&lease).unwrap();
-
-    // Verify the switch persisted.
-    let snapshot = engine.session_snapshot_v2(session_id, None, 10).unwrap();
-    assert_eq!(snapshot.binding.model, "switched-model");
-
-    // Rename the session.
-    engine
-        .rename_session_v2(session_id, "renamed session")
-        .unwrap();
-    let summary = engine.session_v2(session_id).unwrap().unwrap();
-    assert_eq!(summary.title, "renamed session");
-
-    // Fork the session.
-    let fork_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let fork = engine
-        .fork_session_v2(session_id, fork_id, Some("fork title"), 20)
-        .unwrap();
-    assert_eq!(fork.session_id, fork_id);
-
-    // Both sessions appear in the list.
-    let all = engine.list_sessions().unwrap();
-    assert!(all.len() >= 2, "should have original + fork");
-
-    // Search finds the renamed session.
-    let found = engine.search_sessions("renamed", 10).unwrap();
-    assert!(!found.is_empty(), "search should find renamed session");
-
-    // Workspace-scoped list.
-    let workspace = std::fs::canonicalize(dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    let ws = engine.list_sessions_for_workspace(&workspace).unwrap();
-    assert!(!ws.is_empty());
-
-    // Find by exact title.
-    let exact = engine
-        .find_sessions_by_exact_title_for_workspace(&workspace, "renamed session", 10)
-        .unwrap();
-    assert!(!exact.is_empty());
-}
-
-/// Engine-level paged queries: covers the paged list/search/exact-title
-/// storage paths.
-#[test]
-fn engine_paged_queries_and_changed_files() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("sessions");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(&conversations)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-
-    // Create two sessions.
-    for i in 0..2 {
-        let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-        let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-        engine
-            .create_session_v2(
-                session_id,
-                turn_id,
-                binding.clone(),
-                &format!("paged {i}"),
-                1,
-            )
-            .unwrap();
-    }
-
-    let workspace = std::fs::canonicalize(dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-
-    // Paged list.
-    let page = engine
-        .list_sessions_for_workspace_paged(&workspace, None, 1)
-        .unwrap();
-    assert!(!page.items.is_empty());
-
-    // Paged search.
-    let search = engine.search_sessions_paged("paged", None, 10).unwrap();
-    assert!(!search.items.is_empty());
-
-    // Paged exact-title.
-    let exact = engine
-        .find_sessions_by_exact_title_for_workspace_paged(&workspace, "paged 0", None, 10)
-        .unwrap();
-    assert!(!exact.items.is_empty());
-}
-
-/// Engine-level lease recovery: an expired session lease is reclaimed by the
-/// recovery sweeper, covering the storage recovery path.
-#[test]
-fn engine_lease_recovery_reclaims_expired_session_lease() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("sessions");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(&conversations)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-
-    let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine
-        .create_session_v2(session_id, turn_id, binding, "lease recovery", 1)
-        .unwrap();
-
-    // Acquire a lease with a very short TTL.
-    let _lease = engine.acquire_session_lease(session_id, 2, 100).unwrap();
-
-    // Wait for the lease to expire.
-    std::thread::sleep(std::time::Duration::from_millis(200));
-
-    // The lease should be expired — a new acquisition should succeed (the old
-    // lease is reclaimed by the recovery sweeper).
-    engine.recover_expired_leases().unwrap();
-
-    // After recovery, the session should be recoverable (no active lease).
-    let snapshot = engine.session_snapshot_v2(session_id, None, 10).unwrap();
-    assert_eq!(snapshot.session_id, session_id);
-}
-
-/// Deterministic crash-lease recovery for a *linked* session turn. A running
-/// child whose session lease is already expired against the sweeper's wall
-/// clock is interrupted atomically by `recover_expired_leases` (no RAII guard
-/// involved): its v1 run, effect ledger, and active row are cleared together
-/// and the terminal `Interrupted` lifecycle is committed.
-///
-/// Clock injection (`acquire_session_lease(now_ms, ttl_ms)` + the create
-/// `now_ms`) makes the expiry independent of wall-clock sleeps, so the linked
-/// recovery path in storage is covered on every run instead of only when the
-/// server's background sweeper happens to race a test.
-#[test]
-fn engine_recovery_interrupts_running_linked_turn_with_expired_lease() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("sessions");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(&conversations)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-
-    let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    let command_id = latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7());
-
-    // The lease is valid at the injected create clock (epoch 2ms) but expires
-    // at 1001ms — ancient history against the real wall clock the sweeper
-    // reads, exactly the state left by a runner that crashed mid-turn.
-    let lease = engine.acquire_session_lease(session_id, 1, 1000).unwrap();
-    let started = match engine
-        .create_started_session_v2(
-            &command_id,
-            session_id,
-            turn_id,
-            binding,
-            "crashed mid-run",
-            &lease,
-            2,
-            None,
-        )
-        .unwrap()
-    {
-        latte_core::CreateOutcome::Created(snapshot)
-        | latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
-    };
-    assert_eq!(started.lifecycle, latte_core::SessionLifecycle::Running);
-    assert_eq!(started.active_turn_id, Some(turn_id));
-
-    engine.recover_expired_leases().unwrap();
-
-    // The linked child is terminal: active row gone, session lifecycle and v1
-    // run status both interrupted in the same commit.
-    let recovered = engine.session_snapshot_v2(session_id, None, 100).unwrap();
-    assert_eq!(
-        recovered.lifecycle,
-        latte_core::SessionLifecycle::Interrupted
-    );
-    assert!(recovered.active_turn_id.is_none());
-    assert_eq!(
-        engine.show(turn_id).unwrap().status,
-        latte_core::TurnStatus::Interrupted
-    );
-
-    // A second sweep is a no-op: the turn no longer matches the recovery scan,
-    // so no duplicate terminal event may be appended.
-    engine.recover_expired_leases().unwrap();
-    let swept_again = engine.session_snapshot_v2(session_id, None, 100).unwrap();
-    assert_eq!(swept_again.sequence, recovered.sequence);
-    assert_eq!(swept_again.session_revision, recovered.session_revision);
-}
-
-/// Deterministic crash-lease recovery with effects in flight. The linked
-/// recovery transaction classifies effects by whether they crossed the
-/// external-execution boundary:
-/// - a `started` effect becomes `unknown` and the session lands in
-///   `reconciliation_required` (an external outcome may exist);
-/// - a merely `prepared` effect is terminalized as `observed_failed` /
-///   `not_started`, never labelled unknown, and the session is `interrupted`.
-///
-/// Both branches are exercised through one injected-expired sweep so the
-/// effect-ledger half of `recover_linked_session_turn` is covered on every run.
-#[test]
-#[allow(clippy::too_many_lines)]
-fn engine_recovery_classifies_started_unknown_and_prepared_not_started() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(dir.path().join("sessions"))
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = || latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-    let authority = |name: &str, input: serde_json::Value| latte_engine::EffectAuthority {
-        effect_id: latte_core::EffectId::new(format!("effect-{name}")).unwrap(),
-        tool_call_id: format!("call-{name}"),
-        name: name.into(),
-        input,
-        attempt: 1,
-    };
-    std::fs::write(dir.path().join("a.txt"), b"recover me").unwrap();
-    // --- Session A: a read effect has crossed into `started` ---------------
-    let session_a = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_a = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    let lease_a = engine.acquire_session_lease(session_a, 1, 1000).unwrap();
-    let running_a = match engine
-        .create_started_session_v2(
-            &latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-            session_a,
-            turn_a,
-            binding(),
-            "crashed after effect start",
-            &lease_a,
-            2,
-            None,
-        )
-        .unwrap()
-    {
-        latte_core::CreateOutcome::Created(snapshot)
-        | latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
-    };
-    let prepared_a = engine
-        .prepare_session_effect(
-            latte_engine::SessionEffectRequest {
-                session_id: session_a,
-                turn_id: turn_a,
-                expected_session_revision: running_a.session_revision,
-                expected_turn_revision: running_a.turns[0].turn_revision,
-                command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                source_key: "recovery:prepare".into(),
-                authority: authority("read_file", serde_json::json!({"path":"a.txt"})),
-            },
-            &lease_a,
-            3,
-        )
-        .unwrap();
-    engine
-        .start_session_effect(
-            latte_engine::SessionEffectStartRequest {
-                session_id: session_a,
-                turn_id: turn_a,
-                expected_session_revision: prepared_a.snapshot.session_revision,
-                expected_turn_revision: prepared_a.snapshot.turns[0].turn_revision,
-                command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                source_key: "recovery:start".into(),
-                effect_id: latte_core::EffectId::new("effect-read_file").unwrap(),
-            },
-            prepared_a.operation_digest,
-            &lease_a,
-            4,
-        )
-        .unwrap();
-    // Deliberately never execute/observe: the row stays `started`, exactly as
-    // it would after a crash between start and observation.
-
-    // --- Session B: an effect is only `prepared` ---------------------------
-    let session_b = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_b = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    let lease_b = engine.acquire_session_lease(session_b, 10, 1000).unwrap();
-    let running_b = match engine
-        .create_started_session_v2(
-            &latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-            session_b,
-            turn_b,
-            binding(),
-            "crashed before effect start",
-            &lease_b,
-            11,
-            None,
-        )
-        .unwrap()
-    {
-        latte_core::CreateOutcome::Created(snapshot)
-        | latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
-    };
-    engine
-        .prepare_session_effect(
-            latte_engine::SessionEffectRequest {
-                session_id: session_b,
-                turn_id: turn_b,
-                expected_session_revision: running_b.session_revision,
-                expected_turn_revision: running_b.turns[0].turn_revision,
-                command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                source_key: "recovery:prepare".into(),
-                authority: authority("list_directory", serde_json::json!({"path":"."})),
-            },
-            &lease_b,
-            12,
-        )
-        .unwrap();
-
-    // One wall-clock sweep reclaims both injected-expired crash leases.
-    engine.recover_expired_leases().unwrap();
-
-    let recovered_a = engine.session_snapshot_v2(session_a, None, 100).unwrap();
-    assert_eq!(
-        recovered_a.lifecycle,
-        latte_core::SessionLifecycle::ReconciliationRequired
-    );
-    assert!(recovered_a.active_turn_id.is_none());
-    assert_eq!(
-        engine.show(turn_a).unwrap().status,
-        latte_core::TurnStatus::Interrupted
-    );
-    assert!(matches!(
-        engine.effect_status("effect-read_file").unwrap(),
-        latte_engine::EffectStatus::Unknown
-    ));
-
-    let recovered_b = engine.session_snapshot_v2(session_b, None, 100).unwrap();
-    assert_eq!(
-        recovered_b.lifecycle,
-        latte_core::SessionLifecycle::Interrupted
-    );
-    assert!(recovered_b.active_turn_id.is_none());
-    assert!(matches!(
-        engine.effect_status("effect-list_directory").unwrap(),
-        latte_engine::EffectStatus::ObservedFailed
-    ));
-}
-
-/// Deterministic crash-lease recovery for a *legacy* (v1, unlinked) run.
-/// `recover_at` has a second scan for standalone `turns` rows that have no
-/// `session_turns` link and whose `runtime` lease is expired: it appends one
-/// interrupt event, bumps revision, refreshes the read model, and marks started
-/// effects unknown. Clock injection keeps the expiry wall-clock independent.
-#[test]
-fn engine_recovery_interrupts_legacy_run_with_expired_runtime_lease() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let database = dir.path().join("state.db");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .database_path(&database)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-
-    engine.create_turn(turn_id, 1).unwrap();
-    let lease = engine
-        .acquire_turn_lease(turn_id, "crashed-worker", 2, 1000)
-        .unwrap();
-    engine
-        .apply_transition(turn_id, 0, latte_core::Transition::Start, 3, &lease)
-        .unwrap();
-    assert_eq!(
-        engine.show(turn_id).unwrap().status,
-        latte_core::TurnStatus::Running
-    );
-
-    // A crashed worker leaves its external effect mid-flight: the row is
-    // `started` with no observation. No public engine call can park a legacy
-    // effect in that state (every path finishes it before returning), so
-    // reproduce the crash residue directly in durable storage.
-    rusqlite::Connection::open(&database)
-        .unwrap()
-        .execute(
-            "INSERT INTO effects(effect_id,turn_id,status,started_at_ms) \
-             VALUES('effect-legacy-crash',?1,'started',3)",
-            [turn_id.to_string()],
-        )
-        .unwrap();
-
-    // Lease expires at 1003ms — ancient against the sweeper's wall clock.
-    engine.recover_expired_leases().unwrap();
-    let recovered = engine.show(turn_id).unwrap();
-    assert_eq!(recovered.status, latte_core::TurnStatus::Interrupted);
-    // Start took revision 0→1; the recovery interrupt adds one more.
-    assert_eq!(recovered.revision, 2);
-
-    // The in-flight started effect must be conservatively marked unknown: the
-    // run died under an expired lease, so its external outcome is
-    // uncertifiable. This anchors the legacy-scan effect classification (the
-    // linked-turn scan is a separate SQL path).
-    assert!(matches!(
-        engine.effect_status("effect-legacy-crash").unwrap(),
-        latte_engine::EffectStatus::Unknown
-    ));
-
-    // A second sweep must not append another interrupt event.
-    engine.recover_expired_leases().unwrap();
-    assert_eq!(engine.show(turn_id).unwrap().revision, 2);
-}
-
-/// The explicit fence-after-heartbeat-loss API (`interrupt_after_lease_loss`)
-/// has four outcomes, all driven deterministically through injected clocks:
-/// lease still authoritative → error; token valid but revision stale →
-/// `FencedNoop`; already terminal with matching revision → `AlreadyTerminal`;
-/// genuinely expired authority on a running turn → `Interrupted`.
-#[test]
-fn engine_interrupt_after_lease_loss_covers_all_outcomes() {
-    use latte_core::IdSource;
-    use latte_engine::LeaseLossRecovery;
-    let dir = tempfile::tempdir().unwrap();
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-
-    // --- Turn 1: crashed worker holding an expired runtime lease -----------
-    let turn_1 = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine.create_turn(turn_1, 1).unwrap();
-    let stale = engine
-        .acquire_turn_lease(turn_1, "crashed-worker", 2, 1000)
-        .unwrap();
-    engine
-        .apply_transition(turn_1, 0, latte_core::Transition::Start, 3, &stale)
-        .unwrap();
-
-    // Stale revision guess: the token matches but the run moved on, so the
-    // call must not interrupt — FencedNoop.
-    assert!(matches!(
-        engine
-            .interrupt_after_lease_loss(turn_1, &stale, 99, 1_000_000)
-            .unwrap(),
-        LeaseLossRecovery::FencedNoop
-    ));
-    assert_eq!(
-        engine.show(turn_1).unwrap().status,
-        latte_core::TurnStatus::Running
-    );
-
-    // Correct revision on an expired lease: interrupted.
-    let outcome = engine
-        .interrupt_after_lease_loss(turn_1, &stale, 1, 1_000_000)
-        .unwrap();
-    assert!(matches!(outcome, LeaseLossRecovery::Interrupted(_)));
-    assert_eq!(
-        engine.show(turn_1).unwrap().status,
-        latte_core::TurnStatus::Interrupted
-    );
-
-    // Same stale authority, now-current revision (2 after the bump): the run
-    // is already terminal, so the call returns it instead of rewriting.
-    assert!(matches!(
-        engine
-            .interrupt_after_lease_loss(turn_1, &stale, 2, 1_000_001)
-            .unwrap(),
-        LeaseLossRecovery::AlreadyTerminal(_)
-    ));
-
-    // --- Turn 2: live worker whose lease is still authoritative ------------
-    let turn_2 = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine.create_turn(turn_2, 2_000_000).unwrap();
-    let live = engine
-        .acquire_turn_lease(turn_2, "live-worker", 2_000_001, 10_000)
-        .unwrap();
-    engine
-        .apply_transition(turn_2, 0, latte_core::Transition::Start, 2_000_002, &live)
-        .unwrap();
-    let error = engine
-        .interrupt_after_lease_loss(turn_2, &live, 1, 2_000_003)
-        .unwrap_err();
-    assert!(error.to_string().contains("still authoritative"));
-    assert_eq!(
-        engine.show(turn_2).unwrap().status,
-        latte_core::TurnStatus::Running
-    );
-}
-
-/// Deterministic coverage of the session-coordinator counterpart to
-/// `interrupt_after_lease_loss`: `recover_session_after_lease_loss` fences a
-/// stale v2 coordinator and commits the same conservative recovery state as a
-/// startup sweep. All four outcomes are driven by injected clocks and
-/// revisions: stale revision guess → `FencedNoop`; correct revision on a
-/// running child → `Recovered`; a repeat on the now-terminal child →
-/// `AlreadyTerminal`; a lease that is still authoritative →
-/// `InvalidData`.
-#[test]
-fn engine_recover_session_after_lease_loss_covers_all_outcomes() {
-    use latte_core::IdSource;
-    use latte_engine::SessionLeaseLossRecovery;
-    let dir = tempfile::tempdir().unwrap();
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(dir.path().join("sessions"))
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-
-    // Session S: a coordinator whose heartbeat is long dead against the wall
-    // clock.
-    let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    let stale = engine.acquire_session_lease(session_id, 1, 1000).unwrap();
-    match engine
-        .create_started_session_v2(
-            &latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-            session_id,
-            turn_id,
-            binding.clone(),
-            "crashed coordinator",
-            &stale,
-            2,
-            None,
-        )
-        .unwrap()
-    {
-        latte_core::CreateOutcome::Created(_) | latte_core::CreateOutcome::Replayed(_) => {}
-    }
-
-    // A wrong turn revision guess must fence without touching the child.
-    assert!(matches!(
-        engine
-            .recover_session_after_lease_loss(session_id, turn_id, &stale, 99, 1_000_000)
-            .unwrap(),
-        SessionLeaseLossRecovery::FencedNoop
-    ));
-    assert_eq!(
-        engine.show(turn_id).unwrap().status,
-        latte_core::TurnStatus::Running
-    );
-
-    // Correct revision on the expired lease: the child is recovered.
-    assert!(matches!(
-        engine
-            .recover_session_after_lease_loss(session_id, turn_id, &stale, 1, 1_000_000)
-            .unwrap(),
-        SessionLeaseLossRecovery::Recovered(_)
-    ));
-
-    // A repeat returns the terminal snapshot instead of rewriting it.
-    assert!(matches!(
-        engine
-            .recover_session_after_lease_loss(session_id, turn_id, &stale, 1, 1_000_001)
-            .unwrap(),
-        SessionLeaseLossRecovery::AlreadyTerminal(_)
-    ));
-
-    // A live coordinator must not be fenced by a caller that merely claims a
-    // lost heartbeat.
-    let live_session = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let live_turn = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    let live = engine
-        .acquire_session_lease(live_session, 2_000_000, 10_000)
-        .unwrap();
-    match engine
-        .create_started_session_v2(
-            &latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-            live_session,
-            live_turn,
-            latte_core::SessionProviderBinding {
-                credential_generation: 2,
-                ..binding
-            },
-            "live coordinator",
-            &live,
-            2_000_001,
-            None,
-        )
-        .unwrap()
-    {
-        latte_core::CreateOutcome::Created(_) | latte_core::CreateOutcome::Replayed(_) => {}
-    }
-    let error = engine
-        .recover_session_after_lease_loss(live_session, live_turn, &live, 1, 2_000_002)
-        .unwrap_err();
-    assert!(error.to_string().contains("still authoritative"));
-}
-
-/// Deterministic cancellation/denial outcomes for a legacy run waiting on
-/// input: the fenced `cancel_waiting` storage path atomically fails the run
-/// with `Cancelled` and a terminal repeat is a no-op. The error branches
-/// (stale revision, expired lease, denial of a non-permission wait, cancelling
-/// a run that is not waiting) are covered on the same fixture.
-#[test]
-#[allow(clippy::too_many_lines)]
-fn engine_cancel_waiting_input_covers_commit_and_error_branches() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-
-    // --- Turn A: Running → WaitingInput, then cancelled -------------------
-    let turn_a = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine.create_turn(turn_a, 1).unwrap();
-    let lease_a = engine
-        .acquire_turn_lease(turn_a, "worker-a", 2, 10_000)
-        .unwrap();
-    engine
-        .apply_transition(turn_a, 0, latte_core::Transition::Start, 3, &lease_a)
-        .unwrap();
-    engine
-        .apply_transition(
-            turn_a,
-            1,
-            latte_core::Transition::RequestInput(latte_core::PendingInput {
-                request_id: "input-1".into(),
-                prompt: "value?".into(),
-            }),
-            4,
-            &lease_a,
-        )
-        .unwrap();
-    assert_eq!(
-        engine.show(turn_a).unwrap().status,
-        latte_core::TurnStatus::WaitingInput
-    );
-
-    // A stale revision guess is rejected before any write.
-    assert!(matches!(
-        engine
-            .cancel_waiting_turn(turn_a, 99, &lease_a, 5)
-            .unwrap_err(),
-        latte_engine::StorageError::StaleRevision { .. }
-    ));
-
-    // The correct revision fails the run durably with Cancelled.
-    let cancelled = engine.cancel_waiting_turn(turn_a, 2, &lease_a, 6).unwrap();
-    assert_eq!(cancelled.status, latte_core::TurnStatus::Failed);
-    assert_eq!(
-        cancelled.failure.as_ref().unwrap().code,
-        latte_core::FailureCode::Cancelled
-    );
-
-    // Repeating against the now-terminal run is an eventless no-op; no second
-    // failure event is appended.
-    let again = engine
-        .cancel_waiting_turn(turn_a, cancelled.revision, &lease_a, 7)
-        .unwrap();
-    assert_eq!(again.revision, cancelled.revision);
-
-    // --- Turn B: waiting on input cannot be "permission denied" -----------
-    let turn_b = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine.create_turn(turn_b, 20_000).unwrap();
-    let lease_b = engine
-        .acquire_turn_lease(turn_b, "worker-b", 20_001, 10_000)
-        .unwrap();
-    engine
-        .apply_transition(turn_b, 0, latte_core::Transition::Start, 20_002, &lease_b)
-        .unwrap();
-    engine
-        .apply_transition(
-            turn_b,
-            1,
-            latte_core::Transition::RequestInput(latte_core::PendingInput {
-                request_id: "input-2".into(),
-                prompt: "again?".into(),
-            }),
-            20_003,
-            &lease_b,
-        )
-        .unwrap();
-    let denied_error = engine
-        .deny_waiting_permission(turn_b, 2, &lease_b, 20_004)
-        .unwrap_err();
-    assert!(
-        denied_error
-            .to_string()
-            .contains("not waiting for permission")
-    );
-
-    // --- Turn C: an expired lease rejects cancellation --------------------
-    let turn_c = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine.create_turn(turn_c, 40_000).unwrap();
-    let lease_c = engine
-        .acquire_turn_lease(turn_c, "worker-c", 40_001, 1000)
-        .unwrap();
-    engine
-        .apply_transition(turn_c, 0, latte_core::Transition::Start, 40_002, &lease_c)
-        .unwrap();
-    assert!(matches!(
-        engine
-            .cancel_waiting_turn(turn_c, 1, &lease_c, 1_000_000)
-            .unwrap_err(),
-        latte_engine::StorageError::LeaseLost
-    ));
-
-    // --- Turn D: a Running (non-waiting) run cannot be cancelled ----------
-    let turn_d = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine.create_turn(turn_d, 50_000).unwrap();
-    let lease_d = engine
-        .acquire_turn_lease(turn_d, "worker-d", 50_001, 10_000)
-        .unwrap();
-    engine
-        .apply_transition(turn_d, 0, latte_core::Transition::Start, 50_002, &lease_d)
-        .unwrap();
-    let not_waiting = engine
-        .cancel_waiting_turn(turn_d, 1, &lease_d, 50_003)
-        .unwrap_err();
-    assert!(not_waiting.to_string().contains("not waiting"));
-}
-
-/// Engine-level non-atomic follow-up: covers the legacy `create_session_follow_up_v2`
-/// path that queues a follow-up without acquiring a lease.
-#[test]
-fn engine_non_atomic_follow_up_queues_child() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("sessions");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(&conversations)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-
-    // Create a session and complete its first run.
-    let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine
-        .create_session_v2(session_id, turn_id, binding.clone(), "non-atomic", 1)
-        .unwrap();
-    let lease = engine.acquire_session_lease(session_id, 2, 10_000).unwrap();
-    let started = engine
-        .commit_session_turn_update(
-            latte_engine::SessionCommitRequest {
-                session_id,
-                turn_id,
-                expected_session_revision: 0,
-                expected_turn_revision: 0,
-                command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                request_id: None,
-                effect_id: None,
-                update: latte_engine::CommitSessionTurnUpdate::Start {
-                    source_key: "start".into(),
-                },
-            },
-            &lease,
-            3,
-        )
-        .unwrap();
-    let revision = started.snapshot.session_revision;
-    let turn_revision = started
-        .snapshot
-        .turns
-        .iter()
-        .find(|run| run.turn_id == turn_id)
-        .unwrap()
-        .turn_revision;
-    engine
-        .commit_session_turn_update(
-            latte_engine::SessionCommitRequest {
-                session_id,
-                turn_id,
-                expected_session_revision: revision,
-                expected_turn_revision: turn_revision,
-                command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                request_id: None,
-                effect_id: None,
-                update: latte_engine::CommitSessionTurnUpdate::Fail {
-                    source_key: "fail".into(),
-                    failure: latte_core::TurnFailure {
-                        code: latte_core::FailureCode::RuntimeFailed,
-                        message: "test".into(),
-                        retryability: latte_core::Retryability::Retryable,
-                    },
-                },
-            },
-            &lease,
-            4,
-        )
-        .unwrap();
-    engine.release_lease(&lease).unwrap();
-
-    // Non-atomic follow-up (no lease): queues a child in Queued state.
-    let follow_turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    let snapshot = engine
-        .create_session_follow_up_v2(session_id, follow_turn_id, 2, "queued follow-up", 5)
-        .unwrap();
-    assert_eq!(snapshot.session_id, session_id);
-    // The follow-up child should appear in the snapshot.
-    assert!(
-        snapshot
-            .turns
-            .iter()
-            .any(|run| run.turn_id == follow_turn_id),
-        "follow-up child must appear in snapshot: {:?}",
-        snapshot.turns
-    );
-}
-
-/// Engine-level changed-files and workspace manifest: covers the
-/// `session_turn_changed_files` read path and workspace manifest computation.
-#[test]
-fn engine_changed_files_and_workspace_manifest() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("sessions");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(&conversations)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-
-    let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine
-        .create_session_v2(session_id, turn_id, binding, "changed files", 1)
-        .unwrap();
-
-    // Changed files for a fresh run (covers the read path).
-    let _changed = engine.session_turn_changed_files(turn_id).unwrap();
-
-    // Workspace manifest.
-    let manifest = engine.workspace_manifest().unwrap();
-    let _ = manifest;
-
-    // Tool descriptors.
-    let descriptors = engine.tool_descriptors();
-    assert!(!descriptors.is_empty(), "engine should have built-in tools");
-}
-
-/// Engine-level lease lifecycle and subscriptions: covers acquire/renew/release
-/// and the event subscription paths.
-#[test]
-fn engine_lease_lifecycle_and_subscriptions() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("sessions");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(&conversations)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-
-    let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine
-        .create_session_v2(session_id, turn_id, binding, "lease test", 1)
-        .unwrap();
-
-    // Acquire, renew, and release a session lease.
-    let lease = engine.acquire_session_lease(session_id, 2, 10_000).unwrap();
-    engine.renew_lease(&lease, 3, 20_000).unwrap();
-    engine.release_lease(&lease).unwrap();
-
-    // After release, a new lease can be acquired.
-    let lease2 = engine.acquire_session_lease(session_id, 4, 10_000).unwrap();
-    engine.release_lease(&lease2).unwrap();
-
-    // Subscriptions.
-    let _events = engine.subscribe();
-    let _session_events = engine.subscribe_sessions();
-
-    // Show a run.
-    let state = engine.show(turn_id).unwrap();
-    assert_eq!(state.turn_id, turn_id);
-
-    // List runs.
-    let runs = engine.list().unwrap();
-    assert!(!runs.is_empty());
-}
-
-/// Engine-level cancel and unknown-effect paths: covers the cancel and
-/// `reconcile_unknown_effect` storage paths.
-#[test]
-fn engine_cancel_and_unknown_effect_paths() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("sessions");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(&conversations)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-
-    let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine
-        .create_session_v2(session_id, turn_id, binding.clone(), "cancel test", 1)
-        .unwrap();
-
-    // Start the run.
-    let lease = engine.acquire_session_lease(session_id, 2, 10_000).unwrap();
-    let started = engine
-        .commit_session_turn_update(
-            latte_engine::SessionCommitRequest {
-                session_id,
-                turn_id,
-                expected_session_revision: 0,
-                expected_turn_revision: 0,
-                command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                request_id: None,
-                effect_id: None,
-                update: latte_engine::CommitSessionTurnUpdate::Start {
-                    source_key: "start".into(),
-                },
-            },
-            &lease,
-            3,
-        )
-        .unwrap();
-    let revision = started.snapshot.session_revision;
-    let turn_revision = started
-        .snapshot
-        .turns
-        .iter()
-        .find(|run| run.turn_id == turn_id)
-        .unwrap()
-        .turn_revision;
-
-    // Cancel the run.
-    let _cancelled = engine
-        .commit_session_turn_update(
-            latte_engine::SessionCommitRequest {
-                session_id,
-                turn_id,
-                expected_session_revision: revision,
-                expected_turn_revision: turn_revision,
-                command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                request_id: None,
-                effect_id: None,
-                update: latte_engine::CommitSessionTurnUpdate::Interrupt {
-                    source_key: "cancel".into(),
-                    reconciliation_effect_id: None,
-                },
-            },
-            &lease,
-            4,
-        )
-        .unwrap();
-    engine.release_lease(&lease).unwrap();
-}
-
-/// Engine-level permission request: covers the `RequestPermission` commit path.
-#[test]
-fn engine_permission_and_input_request_paths() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("sessions");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(&conversations)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-
-    let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine
-        .create_session_v2(session_id, turn_id, binding, "perm test", 1)
-        .unwrap();
-
-    // Start the run.
-    let lease = engine.acquire_session_lease(session_id, 2, 10_000).unwrap();
-    let started = engine
-        .commit_session_turn_update(
-            latte_engine::SessionCommitRequest {
-                session_id,
-                turn_id,
-                expected_session_revision: 0,
-                expected_turn_revision: 0,
-                command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                request_id: None,
-                effect_id: None,
-                update: latte_engine::CommitSessionTurnUpdate::Start {
-                    source_key: "start".into(),
-                },
-            },
-            &lease,
-            3,
-        )
-        .unwrap();
-    let revision = started.snapshot.session_revision;
-    let turn_revision = started
-        .snapshot
-        .turns
-        .iter()
-        .find(|run| run.turn_id == turn_id)
-        .unwrap()
-        .turn_revision;
-
-    // Request permission.
-    let permission = latte_core::PendingPermission {
-        request_id: "perm-req-1".into(),
-        operation_digest: "digest-1".into(),
-        description: "write test file".into(),
-    };
-    let _committed = engine
-        .commit_session_turn_update(
-            latte_engine::SessionCommitRequest {
-                session_id,
-                turn_id,
-                expected_session_revision: revision,
-                expected_turn_revision: turn_revision,
-                command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                request_id: Some("perm-req-1".into()),
-                effect_id: None,
-                update: latte_engine::CommitSessionTurnUpdate::RequestPermission {
-                    source_key: "request-perm".into(),
-                    request: permission,
-                },
-            },
-            &lease,
-            4,
-        )
-        .unwrap();
-
-    engine.release_lease(&lease).unwrap();
-}
-
-/// Engine-level rename and fork: covers the `rename_session_v2` and
-/// `fork_session_v2` storage paths.
-#[test]
-fn engine_rename_and_fork_session() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("sessions");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(&conversations)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-
-    let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine
-        .create_session_v2(session_id, turn_id, binding, "original", 1)
-        .unwrap();
-
-    // Rename.
-    engine.rename_session_v2(session_id, "renamed").unwrap();
-    let summary = engine.session_v2(session_id).unwrap().unwrap();
-    assert_eq!(summary.title, "renamed");
-
-    // Fork.
-    let fork_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let fork = engine
-        .fork_session_v2(session_id, fork_id, Some("fork title"), 20)
-        .unwrap();
-    assert_eq!(fork.session_id, fork_id);
-
-    // Both sessions appear in the list.
-    let all = engine.list_sessions().unwrap();
-    assert!(all.len() >= 2, "should have original + fork");
-
-    // Search finds the renamed session.
-    let found = engine.search_sessions("renamed", 10).unwrap();
-    assert!(!found.is_empty(), "search should find renamed session");
-
-    // Workspace-scoped list.
-    let workspace = std::fs::canonicalize(dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    let ws = engine.list_sessions_for_workspace(&workspace).unwrap();
-    assert!(!ws.is_empty());
-
-    // Find by exact title.
-    let exact = engine
-        .find_sessions_by_exact_title_for_workspace(&workspace, "renamed", 10)
-        .unwrap();
-    assert!(!exact.is_empty());
-}
-
-/// Engine-level effect lifecycle: covers the `PrepareEffect` commit path.
-#[test]
-fn engine_effect_lifecycle_covers_prepare() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("sessions");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(&conversations)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-
-    let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine
-        .create_session_v2(session_id, turn_id, binding, "effect test", 1)
-        .unwrap();
-
-    // Start the run.
-    let lease = engine.acquire_session_lease(session_id, 2, 10_000).unwrap();
-    let started = engine
-        .commit_session_turn_update(
-            latte_engine::SessionCommitRequest {
-                session_id,
-                turn_id,
-                expected_session_revision: 0,
-                expected_turn_revision: 0,
-                command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                request_id: None,
-                effect_id: None,
-                update: latte_engine::CommitSessionTurnUpdate::Start {
-                    source_key: "start".into(),
-                },
-            },
-            &lease,
-            3,
-        )
-        .unwrap();
-    let revision = started.snapshot.session_revision;
-    let turn_revision = started
-        .snapshot
-        .turns
-        .iter()
-        .find(|run| run.turn_id == turn_id)
-        .unwrap()
-        .turn_revision;
-
-    // Prepare an effect.
-    let effect_id = latte_core::EffectId::new("effect-1").unwrap();
-    let _ = engine
-        .commit_session_turn_update(
-            latte_engine::SessionCommitRequest {
-                session_id,
-                turn_id,
-                expected_session_revision: revision,
-                expected_turn_revision: turn_revision,
-                command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                request_id: None,
-                effect_id: Some(effect_id.clone()),
-                update: latte_engine::CommitSessionTurnUpdate::PrepareEffect {
-                    source_key: "prepare".into(),
-                    effect_id: effect_id.clone(),
-                    operation_digest: "a".repeat(64),
-                    descriptor_json: serde_json::json!({
-                        "effect_id": effect_id,
-                        "tool_call_id": "call-1",
-                        "name": "read_file",
-                        "input": {"path": "test.txt"},
-                        "attempt": 1
-                    })
-                    .to_string(),
-                    canonical_descriptor_json: serde_json::json!({
-                        "effect_id": effect_id,
-                        "tool_call_id": "call-1",
-                        "name": "read_file",
-                        "input": {"path": "test.txt"},
-                        "attempt": 1
-                    })
-                    .to_string(),
-                    policy: latte_engine::SessionEffectPolicy::Ask,
-                    description: "test effect".into(),
-                    effect_stage_marker_json: "{}".into(),
-                },
-            },
-            &lease,
-            4,
-        )
-        .unwrap();
-
-    engine.release_lease(&lease).unwrap();
-}
-
 /// CLI `run` with a `write_file` tool call (permission granted via HTTP) and a
 /// failing verification command: the run fails after the tool executes,
 /// covering the verification-failure path.
@@ -12877,147 +10885,6 @@ fn final_binary_cli_run_with_multiple_tool_calls_completes() {
     let body = json(&output);
     assert_eq!(body["status"], "completed");
     provider.assert_consumed();
-}
-
-/// Engine-level error paths: covers validation and not-found errors for
-/// session management operations.
-#[test]
-fn engine_session_management_error_paths() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("sessions");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .conversation_root(&conversations)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "test".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test-model".into(),
-        config_fingerprint: "config".into(),
-        tools_fingerprint: "tools".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-
-    let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine
-        .create_session_v2(session_id, turn_id, binding.clone(), "error paths", 1)
-        .unwrap();
-
-    // Rename with empty title should fail.
-    let rename_result = engine.rename_session_v2(session_id, "");
-    assert!(rename_result.is_err());
-
-    // Fork with a duplicate session_id should fail.
-    let fork_result = engine.fork_session_v2(session_id, session_id, Some("dup"), 20);
-    assert!(fork_result.is_err());
-
-    // Switch binding with wrong revision should fail.
-    let lease = engine.acquire_session_lease(session_id, 2, 10_000).unwrap();
-    let switch_result = engine.switch_session_binding_v2(
-        session_id, 999, // wrong revision
-        &binding, &lease, 3,
-    );
-    assert!(switch_result.is_err());
-    engine.release_lease(&lease).unwrap();
-
-    // Operations on a missing session should fail.
-    let missing = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    assert!(engine.session_v2(missing).unwrap().is_none());
-    assert!(engine.session_snapshot_v2(missing, None, 10).is_err());
-}
-
-/// Engine-level run lease and transition paths: covers `acquire_turn_lease`,
-/// `renew_lease`, and `apply_transition` for non-session-linked runs.
-#[test]
-fn engine_run_lease_and_transition_paths() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-
-    // Create a standalone run (not linked to a session).
-    engine.create_turn(turn_id, 1).unwrap();
-
-    // Acquire a run lease.
-    let lease = engine
-        .acquire_turn_lease(turn_id, "owner-1", 2, 10_000)
-        .unwrap();
-    assert_eq!(lease.owner(), "owner-1");
-
-    // Renew the lease.
-    let renewed = engine.renew_lease(&lease, 3, 20_000).unwrap();
-    assert_eq!(renewed.owner(), "owner-1");
-
-    // Apply a transition.
-    let _ = engine
-        .apply_transition(turn_id, 0, latte_core::Transition::Start, 4, &renewed)
-        .unwrap();
-
-    // Show the run.
-    let loaded = engine.show(turn_id).unwrap();
-    assert_eq!(loaded.turn_id, turn_id);
-}
-
-/// Engine-level validation error paths: covers binding validation and
-/// workspace-scoped query errors.
-#[test]
-fn engine_validation_error_paths() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-
-    // Invalid binding (empty provider name) should fail.
-    let invalid_binding = latte_core::SessionProviderBinding {
-        binding_version: 1,
-        provider_name: String::new(),
-        provider_type: "openai-chat".into(),
-        protocol: "chat".into(),
-        model: "test".into(),
-        config_fingerprint: "c".into(),
-        tools_fingerprint: "t".into(),
-        aliases: std::collections::BTreeMap::new(),
-        credential_ref_id: "env:TEST_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    };
-    let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    let result = engine.create_session_v2(session_id, turn_id, invalid_binding, "test", 1);
-    assert!(result.is_err());
-
-    // Workspace-scoped queries on missing workspace should return empty.
-    let missing_ws = dir.path().join("nonexistent");
-    let ws_list = engine
-        .list_sessions_for_workspace(missing_ws.to_str().unwrap())
-        .unwrap();
-    assert!(ws_list.is_empty());
-
-    // Search in missing workspace.
-    let search = engine.search_sessions("nonexistent", 10).unwrap();
-    assert!(search.is_empty());
-
-    // Exact title in missing workspace.
-    let exact = engine
-        .find_sessions_by_exact_title_for_workspace(missing_ws.to_str().unwrap(), "nonexistent", 10)
-        .unwrap();
-    assert!(exact.is_empty());
 }
 
 /// Deleting `state.db` while per-Session `.jsonl` files survive must rebuild
@@ -17187,8 +15054,9 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
     );
     assert_eq!(mismatch_st, 422);
 
-    // 2b. Matching `.jsonl`-backed AND fileless `materializing` retries within 60s lease TTL
-    //     promote (`200 Replayed`) and recreate (`202 Created`) instead of returning `409`!
+    // 2b. Live-leased `materializing` rows MUST NOT be revoked on retry (`409 Conflict`),
+    //     whereas expired `materializing` rows are promoted (`200 Replayed` / sweeper) or
+    //     reclaimed (`202 Created`) with in-transaction lease + fencing-token verification!
     let mat_prov = ScriptedProvider::start([
         ProviderReply::completion("seed-promoted-mat"),
         ProviderReply::completion("seed-fileless-mat"),
@@ -17208,7 +15076,6 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
     let mat_ws_id = mat_ws_body["workspace_id"].as_str().unwrap().to_owned();
     let (_, mat_seed_body) = mat_srv.create_session(&mat_ws_id, "bootstrap binding", &http_binding);
     let _ = mat_seed_body;
-    // Use `latte-code run` to obtain a genuine `mat_scen` binding & session.
     let mat_url = format!("http://127.0.0.1:{}", mat_srv.port);
     let mat_boot = mat_scen.output(
         &[
@@ -17232,7 +15099,6 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
         .unwrap()
         .to_owned();
 
-    // Create a second session via HTTP with explicit `(prom_sid, prom_cid)` so SQLite records its exact digest + `.jsonl`.
     let prom_sid = latte_core::SessionId::from_uuid(uuid::Uuid::now_v7()).to_string();
     let prom_cid = latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()).to_string();
     let (prom_st0, _) = mat_srv.request(
@@ -17242,7 +15108,7 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
         Some(&serde_json::json!({
             "session_id": prom_sid,
             "command_id": prom_cid,
-            "prompt": "promote me within 60s",
+            "prompt": "promote me after lease expiry",
             "binding": mat_binding,
         })),
         &[("Idempotency-Key", &prom_cid)],
@@ -17250,7 +15116,8 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
     assert_eq!(prom_st0, 202);
     let _ = wait_session_idle(&mat_srv, &prom_sid);
 
-    // Convert `prom_sid` back to a crashed `materializing` row with an active 60s lease (keeping its `.jsonl`!).
+    // First, give `prom_sid` a LIVE 60s lease in `materializing` state (with `.jsonl` on disk):
+    // retrying from a second server MUST return `409 Conflict` and preserve the live lease!
     let (real_digest, binding_raw) = {
         let conn = rusqlite::Connection::open(mat_scen.database_path()).unwrap();
         let pair: (String, String) = conn
@@ -17277,7 +15144,7 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
         ))
         .unwrap();
         conn.execute(
-            "INSERT OR REPLACE INTO runtime_lease(scope,owner,fencing_token,expires_at_ms) VALUES(?1,'dead-writer',1,?2)",
+            "INSERT OR REPLACE INTO runtime_lease(scope,owner,fencing_token,expires_at_ms) VALUES(?1,'live-creator',7,?2)",
             rusqlite::params![format!("session:{prom_sid}"), now_ms + 60_000],
         )
         .unwrap();
@@ -17290,10 +15157,14 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
         pair
     };
     drop(mat_srv);
-    // Start a fresh `ServeChild` (no in-memory HTTP `Idempotency-Key` cache, while the 60s
-    // `runtime_lease` keeps startup from auto-promoting `prom_sid`): a mismatched prompt gets
-    // `422`, and the matching retry promotes `.jsonl` via `lookup_create_replay_with_mode` (`200`)!
-    let mat_srv_prom = ServeChild::start_with_env(&mat_scen, &[("TEST_OPENAI_KEY", "k")]);
+    let mat_srv_prom = ServeChild::start_with_env(
+        &mat_scen,
+        &[
+            ("TEST_OPENAI_KEY", "k"),
+            ("LATTE_LEASE_TTL_MS", "200"),
+            ("LATTE_RECOVERY_SWEEP_MS", "80"),
+        ],
+    );
     let (_, prom_ws_body) = mat_srv_prom.request(
         "POST",
         "/v1/workspaces",
@@ -17301,7 +15172,7 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
         Some(&serde_json::json!({ "path": mat_ws_root })),
         &[],
     );
-    let prom_ws_id = prom_ws_body["workspace_id"].as_str().unwrap();
+    let prom_ws_id = prom_ws_body["workspace_id"].as_str().unwrap().to_owned();
     let (prom_mismatch_st, _) = mat_srv_prom.request(
         "POST",
         &format!("/v1/workspaces/{prom_ws_id}/sessions"),
@@ -17315,6 +15186,59 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
         &[("Idempotency-Key", &prom_cid)],
     );
     assert_eq!(prom_mismatch_st, 422);
+    let (prom_live_conflict_st, _) = mat_srv_prom.request(
+        "POST",
+        &format!("/v1/workspaces/{prom_ws_id}/sessions"),
+        Some(&mat_srv_prom.token),
+        Some(&serde_json::json!({
+            "session_id": prom_sid,
+            "command_id": prom_cid,
+            "prompt": "promote me after lease expiry",
+            "binding": mat_binding,
+        })),
+        &[("Idempotency-Key", &prom_cid)],
+    );
+    assert_eq!(
+        prom_live_conflict_st, 409,
+        "retry while creator lease is still live must return 409 Conflict without revoking lease"
+    );
+    {
+        let conn = rusqlite::Connection::open(mat_scen.database_path()).unwrap();
+        let (owner, tok): (String, i64) = conn
+            .query_row(
+                "SELECT owner, fencing_token FROM runtime_lease WHERE scope=?1",
+                [format!("session:{prom_sid}")],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((owner.as_str(), tok), ("live-creator", 7));
+        // Now expire `live-creator`'s lease so the periodic sweeper / retry can promote it!
+        let expired_ms = i64::try_from(latte_core::wall_time_ms()).unwrap() - 1_000;
+        conn.execute(
+            "UPDATE runtime_lease SET expires_at_ms=?1 WHERE scope=?2 AND fencing_token=7",
+            rusqlite::params![expired_ms, format!("session:{prom_sid}")],
+        )
+        .unwrap();
+    }
+    // Wait for periodic `LATTE_RECOVERY_SWEEP_MS=80` to sweep and promote `prom_sid`, then verify `200 OK` replay!
+    let sweep_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let (st, _) = mat_srv_prom.request(
+            "GET",
+            &format!("/v1/sessions/{prom_sid}"),
+            Some(&mat_srv_prom.token),
+            None,
+            &[],
+        );
+        if st == 200 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < sweep_deadline,
+            "periodic recovery sweeper must promote expired materializing row"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
     let (prom_retry_st, _) = mat_srv_prom.request(
         "POST",
         &format!("/v1/workspaces/{prom_ws_id}/sessions"),
@@ -17322,7 +15246,7 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
         Some(&serde_json::json!({
             "session_id": prom_sid,
             "command_id": prom_cid,
-            "prompt": "promote me within 60s",
+            "prompt": "promote me after lease expiry",
             "binding": mat_binding,
         })),
         &[("Idempotency-Key", &prom_cid)],
@@ -17330,9 +15254,8 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
     assert_eq!(prom_retry_st, 200);
     drop(mat_srv_prom);
 
-    // Now convert `prom_sid` (after deleting its `.jsonl` too!) into a FILELESS crashed
-    // `materializing` row with active 60s lease, start a fresh `ServeChild` (whose startup
-    // leaves the live-leased `materializing` row untouched!), and retry -> returns `202 Created`!
+    // Now convert `prom_sid` (after deleting its `.jsonl` too!) into a FILELESS `materializing`
+    // row: while lease is LIVE, retry returns `409`; once lease expires, retry reclaims and returns `202`!
     {
         let conn = rusqlite::Connection::open(mat_scen.database_path()).unwrap();
         let mut dirs = vec![mat_scen.home().clone(), mat_scen.root().to_path_buf()];
@@ -17364,7 +15287,7 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
         ))
         .unwrap();
         conn.execute(
-            "INSERT OR REPLACE INTO runtime_lease(scope,owner,fencing_token,expires_at_ms) VALUES(?1,'dead-writer-2',1,?2)",
+            "INSERT OR REPLACE INTO runtime_lease(scope,owner,fencing_token,expires_at_ms) VALUES(?1,'live-fileless',9,?2)",
             rusqlite::params![format!("session:{prom_sid}"), now_ms + 60_000],
         )
         .unwrap();
@@ -17375,7 +15298,14 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
         )
         .unwrap();
     }
-    let mat_srv2 = ServeChild::start_with_env(&mat_scen, &[("TEST_OPENAI_KEY", "k")]);
+    let mat_srv2 = ServeChild::start_with_env(
+        &mat_scen,
+        &[
+            ("TEST_OPENAI_KEY", "k"),
+            ("LATTE_LEASE_TTL_MS", "200"),
+            ("LATTE_RECOVERY_SWEEP_MS", "60000"),
+        ],
+    );
     let (_, mat_ws_body2) = mat_srv2.request(
         "POST",
         "/v1/workspaces",
@@ -17384,6 +15314,28 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
         &[],
     );
     let mat_ws_id2 = mat_ws_body2["workspace_id"].as_str().unwrap().to_owned();
+    let (fl_live_st, _) = mat_srv2.request(
+        "POST",
+        &format!("/v1/workspaces/{mat_ws_id2}/sessions"),
+        Some(&mat_srv2.token),
+        Some(&serde_json::json!({
+            "session_id": prom_sid,
+            "command_id": prom_cid,
+            "prompt": "promote me after lease expiry",
+            "binding": mat_binding,
+        })),
+        &[("Idempotency-Key", &prom_cid)],
+    );
+    assert_eq!(fl_live_st, 409);
+    {
+        let conn = rusqlite::Connection::open(mat_scen.database_path()).unwrap();
+        let expired_ms = i64::try_from(latte_core::wall_time_ms()).unwrap() - 1_000;
+        conn.execute(
+            "UPDATE runtime_lease SET expires_at_ms=?1 WHERE scope=?2 AND fencing_token=9",
+            rusqlite::params![expired_ms, format!("session:{prom_sid}")],
+        )
+        .unwrap();
+    }
     let (fl_retry_st, _) = mat_srv2.request(
         "POST",
         &format!("/v1/workspaces/{mat_ws_id2}/sessions"),
@@ -17391,13 +15343,94 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
         Some(&serde_json::json!({
             "session_id": prom_sid,
             "command_id": prom_cid,
-            "prompt": "promote me within 60s",
+            "prompt": "promote me after lease expiry",
             "binding": mat_binding,
         })),
         &[("Idempotency-Key", &prom_cid)],
     );
     assert_eq!(fl_retry_st, 202);
     let _ = wait_session_idle(&mat_srv2, &prom_sid);
+
+    // Genuine two-server crash recovery via `CARGO_BIN_EXE_latte-code serve`:
+    // Server 1 (`LATTE_LEASE_TTL_MS=180`) starts a real `Running` linked turn against a
+    // hanging Provider socket and crashes (`drop`), while Server 2 (`LATTE_RECOVERY_SWEEP_MS=60`)
+    // sweeps the expired lease and transitions the orphaned `Running` turn to `interrupted`!
+    let hang_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hang_addr = hang_listener.local_addr().unwrap();
+    let (hang_hit_tx, hang_hit_rx) = std::sync::mpsc::channel();
+    let _hang_thread = std::thread::spawn(move || {
+        if let Ok((sock, _)) = hang_listener.accept() {
+            let _ = hang_hit_tx.send(());
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            drop(sock);
+        }
+    });
+    let sweep_scen = Scenario::new();
+    sweep_scen.write_config(&format!("http://{hang_addr}"), r#"["/bin/true"]"#);
+    let crash_srv = ServeChild::start_with_env(
+        &sweep_scen,
+        &[
+            ("TEST_OPENAI_KEY", "k"),
+            ("LATTE_LEASE_TTL_MS", "180"),
+            ("LATTE_RECOVERY_SWEEP_MS", "60000"),
+        ],
+    );
+    let observer_srv = ServeChild::start_with_env(
+        &sweep_scen,
+        &[("TEST_OPENAI_KEY", "k"), ("LATTE_RECOVERY_SWEEP_MS", "60")],
+    );
+    let sweep_ws_root = sweep_scen.root().to_str().unwrap();
+    let (_, crash_ws_body) = crash_srv.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&crash_srv.token),
+        Some(&serde_json::json!({ "path": sweep_ws_root })),
+        &[],
+    );
+    let crash_ws_id = crash_ws_body["workspace_id"].as_str().unwrap().to_owned();
+    let (_, _obs_ws_body) = observer_srv.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&observer_srv.token),
+        Some(&serde_json::json!({ "path": sweep_ws_root })),
+        &[],
+    );
+    let (_, crash_bindings_body) = crash_srv.request(
+        "GET",
+        &format!("/v1/workspaces/{crash_ws_id}/bindings"),
+        Some(&crash_srv.token),
+        None,
+        &[],
+    );
+    let sweep_binding = crash_bindings_body["bindings"][0]["binding"].clone();
+    let (run_st, run_body) =
+        crash_srv.create_session(&crash_ws_id, "hang then crash", &sweep_binding);
+    assert_eq!(run_st, 202);
+    let stalled_sid = run_body["session_id"].as_str().unwrap().to_owned();
+    hang_hit_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("provider socket must receive in-flight turn request");
+    drop(crash_srv);
+
+    let rec_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let (st, snap) = observer_srv.request(
+            "GET",
+            &format!("/v1/sessions/{stalled_sid}"),
+            Some(&observer_srv.token),
+            None,
+            &[],
+        );
+        if st == 200 && snap["snapshot"]["lifecycle"] == "interrupted" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < rec_deadline,
+            "real ServeChild sweeper must interrupt running linked turn with expired lease"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    drop(observer_srv);
     drop(mat_srv2);
     drop(srv_a);
     drop(srv_b);
@@ -17713,4 +15746,2084 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
             "expected CLI rejection for {bad_cfg}"
         );
     }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn final_binary_sequenced_permission_mode_tail_repaired_rounds_http_date_and_legacy_round_counts() {
+    // 1. Out-of-order sequenced `permission-mode` writes over real `ServeChild`:
+    //    `sequence: 200` (`ask`) arrives BEFORE `sequence: 100` (`full_auto`);
+    //    server rejects `sequence: 100` with `409 Conflict`, SQLite keeps `ask`,
+    //    and the next `write_file` effect parks at `waiting_permission`!
+    let perm_scen = Scenario::new();
+    let perm_prov = ScriptedProvider::start([
+        ProviderReply::completion("ready for mode toggle"),
+        ProviderReply::tool_call(
+            "w-must-ask",
+            "write_file",
+            &serde_json::json!({
+                "path": "must-ask.txt",
+                "content": "gated\n",
+                "create_intent": true
+            }),
+        ),
+    ]);
+    perm_scen.write_config(perm_prov.endpoint(), r#"["/bin/true"]"#);
+    let perm_srv = ServeChild::start_with_env(&perm_scen, &[("TEST_OPENAI_KEY", "perm-seq-key")]);
+    let perm_url = format!("http://127.0.0.1:{}", perm_srv.port);
+    let boot = perm_scen.output(
+        &[
+            "--json",
+            "run",
+            "--server",
+            &perm_url,
+            "--token",
+            &perm_srv.token,
+            "seed session",
+        ],
+        |cmd| {
+            cmd.env("TEST_OPENAI_KEY", "perm-seq-key");
+        },
+    );
+    assert!(boot.status.success());
+    let boot_json = json(&boot);
+    let perm_sid = boot_json["data"]["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let perm_rev = boot_json["data"]["session"]["revision"].as_u64().unwrap();
+
+    let (st_ask, _) = perm_srv.request(
+        "POST",
+        &format!("/v1/sessions/{perm_sid}/permission-mode"),
+        Some(&perm_srv.token),
+        Some(&serde_json::json!({ "permission_mode": "ask", "sequence": 200 })),
+        &[],
+    );
+    assert_eq!(st_ask, 200);
+    let (st_stale_full, stale_body) = perm_srv.request(
+        "POST",
+        &format!("/v1/sessions/{perm_sid}/permission-mode"),
+        Some(&perm_srv.token),
+        Some(&serde_json::json!({ "permission_mode": "full_auto", "sequence": 100 })),
+        &[],
+    );
+    assert_eq!(st_stale_full, 409, "{stale_body}");
+    {
+        let conn = rusqlite::Connection::open(perm_scen.database_path()).unwrap();
+        let stored_mode: String = conn
+            .query_row(
+                "SELECT permission_mode FROM sessions WHERE session_id=?1",
+                [&perm_sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_mode, "ask");
+    }
+    let fup_cmd = latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()).to_string();
+    let (fup_st, _) = perm_srv.request(
+        "POST",
+        &format!("/v1/sessions/{perm_sid}/follow-up"),
+        Some(&perm_srv.token),
+        Some(&serde_json::json!({
+            "command_id": fup_cmd,
+            "prompt": "attempt write after ask won",
+            "expected_session_revision": perm_rev,
+        })),
+        &[("Idempotency-Key", &fup_cmd)],
+    );
+    assert_eq!(fup_st, 202);
+    let ask_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let (st, snap) = perm_srv.request(
+            "GET",
+            &format!("/v1/sessions/{perm_sid}"),
+            Some(&perm_srv.token),
+            None,
+            &[],
+        );
+        if st == 200 && snap["snapshot"]["lifecycle"] == "waiting_permission" {
+            assert_eq!(snap["snapshot"]["permission_mode"], "ask");
+            break;
+        }
+        assert!(std::time::Instant::now() < ask_deadline);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        !perm_scen.root().join("must-ask.txt").exists(),
+        "stale full_auto request must never bypass ask approval"
+    );
+    drop(perm_srv);
+
+    // 2. Two-round reused `tool_call_id` (`dup_call`) where BOTH `ToolResult` cards
+    //    are missing from `.jsonl` and repaired at the tail in `effects` order:
+    //    numeric `RoundId` parsing keeps Round 1 and Round 2 results in their own rounds!
+    let dup_scen = Scenario::new();
+    std::fs::write(dup_scen.root().join("first.txt"), "ALPHA_ROUND_ONE\n").unwrap();
+    std::fs::write(dup_scen.root().join("second.txt"), "BETA_ROUND_TWO\n").unwrap();
+    let dup_prov = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "dup_call",
+            "read_file",
+            &serde_json::json!({ "path": "first.txt" }),
+        ),
+        ProviderReply::tool_call(
+            "dup_call",
+            "read_file",
+            &serde_json::json!({ "path": "second.txt" }),
+        ),
+        ProviderReply::completion("turn 1 done"),
+        ProviderReply::completion("turn 2 verified order"),
+    ]);
+    dup_scen.write_config(dup_prov.endpoint(), r#"["/bin/true"]"#);
+    let dup_run = dup_scen.output(&["--json", "run", "read two files reusing id"], |cmd| {
+        cmd.env("TEST_OPENAI_KEY", "dup-key");
+    });
+    assert!(dup_run.status.success());
+    let dup_sid = json(&dup_run)["data"]["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Strip BOTH `tool_result` records from `<dup_sid>.jsonl` so startup/projection
+    // repairs BOTH at the tail of the transcript!
+    let mut scan_dirs = vec![dup_scen.home().clone(), dup_scen.root().to_path_buf()];
+    let mut jsonl_file = None;
+    let wanted_name = format!("{dup_sid}.jsonl");
+    while let Some(dir) = scan_dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                scan_dirs.push(p);
+            } else if p.file_name().and_then(|n| n.to_str()) == Some(wanted_name.as_str()) {
+                jsonl_file = Some(p);
+            }
+        }
+    }
+    let jsonl_file = jsonl_file.expect("session jsonl must exist");
+    let raw_jsonl = std::fs::read_to_string(&jsonl_file).unwrap();
+    let stripped_lines: Vec<&str> = raw_jsonl
+        .lines()
+        .filter(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|v| v["kind"].as_str().map(str::to_owned))
+                .as_deref()
+                != Some("tool_result")
+        })
+        .collect();
+    std::fs::write(&jsonl_file, format!("{}\n", stripped_lines.join("\n"))).unwrap();
+
+    let dup_res = dup_scen.output(
+        &["--json", "resume", &dup_sid, "check round order"],
+        |cmd| {
+            cmd.env("TEST_OPENAI_KEY", "dup-key");
+        },
+    );
+    assert!(dup_res.status.success());
+    let reqs = dup_prov.requests();
+    assert_eq!(reqs.len(), 4);
+    let tool_msgs: Vec<&serde_json::Value> = reqs[3].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .collect();
+    assert_eq!(tool_msgs.len(), 2, "{tool_msgs:?}");
+    assert!(
+        tool_msgs[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("ALPHA_ROUND_ONE"),
+        "first round must retain ALPHA_ROUND_ONE, got {tool_msgs:?}"
+    );
+    assert!(
+        tool_msgs[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("BETA_ROUND_TWO"),
+        "second round must retain BETA_ROUND_TWO, got {tool_msgs:?}"
+    );
+
+    // 3. RFC 9110 HTTP-date `Retry-After` formats (`IMF-fixdate`, `rfc850-date`, `asctime-date`)
+    //    parsed and honored by the final binary!
+    let date_scen = Scenario::new();
+    let date_prov = ScriptedProvider::start([
+        ProviderReply::json(429, &serde_json::json!({}))
+            .header("Retry-After", "Thu, 29 Feb 2024 08:49:37 GMT"),
+        ProviderReply::json(429, &serde_json::json!({}))
+            .header("Retry-After", "Wed, 28 Feb 2023 08:49:37 GMT"),
+        ProviderReply::json(429, &serde_json::json!({}))
+            .header("Retry-After", "Tue, 29 Feb 2000 08:49:37 GMT"),
+        ProviderReply::json(429, &serde_json::json!({}))
+            .header("Retry-After", "Mon, 28 Feb 1900 08:49:37 GMT"),
+        ProviderReply::json(429, &serde_json::json!({}))
+            .header("Retry-After", "Sunday, 06-Nov-94 08:49:37 GMT"),
+        ProviderReply::json(429, &serde_json::json!({}))
+            .header("Retry-After", "Sun Nov  6 08:49:37 1994"),
+        ProviderReply::completion("http-date retries succeeded"),
+    ]);
+    std::fs::create_dir_all(date_scen.home().join(".latte")).unwrap();
+    let date_ep = date_prov.endpoint();
+    std::fs::write(
+        date_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"o/m",providers:{{o:{{type:"openai-chat",max_attempts:8,models:["m"],endpoint:{date_ep:?},api_key:"k"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let date_out = date_scen.output(&["--json", "run", "test http-date retry-after"], |_| {});
+    assert!(date_out.status.success());
+    assert_eq!(date_prov.requests().len(), 7);
+
+    // 4. Legacy Schema 12 (`threads_v2` / `thread_runs_v2`) migration with drained outbox,
+    //    two `thread-effect:` calls in one round, and one `thread-verification:` effect
+    //    computes exact `tool_round_count == 1` (not `3`) when upgraded by the final binary!
+    let leg_scen = Scenario::new();
+    let leg_prov = ScriptedProvider::start([ProviderReply::completion("seed legacy")]);
+    leg_scen.write_config(leg_prov.endpoint(), r#"["/bin/true"]"#);
+    let leg_seed = leg_scen.output(&["--json", "run", "seed before downgrade"], |cmd| {
+        cmd.env("TEST_OPENAI_KEY", "leg-key");
+    });
+    assert!(leg_seed.status.success());
+    let leg_json = json(&leg_seed);
+    let leg_sid = leg_json["data"]["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let leg_turn_id = leg_json["data"]["session"]["latest_turn_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    {
+        let conn = rusqlite::Connection::open(leg_scen.database_path()).unwrap();
+        conn.execute(
+            "DELETE FROM conversation_outbox WHERE session_id=?1",
+            [&leg_sid],
+        )
+        .unwrap();
+        for eff in [
+            format!("thread-effect:{leg_turn_id}:2:0:call_one"),
+            format!("thread-effect:{leg_turn_id}:2:1:call_two"),
+            format!("thread-verification:{leg_turn_id}"),
+        ] {
+            conn.execute(
+                "INSERT INTO effects(effect_id,turn_id,status,started_at_ms,attempt) VALUES(?1,?2,'observed_success',10,1)",
+                rusqlite::params![eff, &leg_turn_id],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        downgrade_to_v12(&leg_scen.database_path(), "");
+    }
+    let leg_show = leg_scen.output(&["--json", "show", &leg_sid], |_| {});
+    assert!(leg_show.status.success());
+    {
+        let conn = rusqlite::Connection::open(leg_scen.database_path()).unwrap();
+        let rounds: i64 = conn
+            .query_row(
+                "SELECT tool_round_count FROM session_turns WHERE turn_id=?1",
+                [&leg_turn_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rounds, 1,
+            "upgrading legacy thread-effect + thread-verification must compute 1 tool round, not {rounds}"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn final_binary_materializing_promotion_abort_projection_compaction_and_provider_edges() {
+    use std::io::Read as _;
+
+    // 1. Direct `lookup_create_replay_with_mode` `.jsonl` promotion (sweep=60s),
+    //    `abort_materializing_session_for_owner` on `.jsonl` sync failure,
+    //    live `conversation_outbox` `compact_summary` projection, `limit=0` + keyset
+    //    cursor pagination on `search` and `exact-title`, armed reminder restore on
+    //    stale follow-up, and active `POST /v1/sessions/{id}/cancel`!
+    let srv_scen = Scenario::new();
+    let srv_prov = ScriptedProvider::start([
+        ProviderReply::completion("first-dup-title"),
+        ProviderReply::completion("second-dup-title"),
+    ]);
+    srv_scen.write_config(srv_prov.endpoint(), r#"["/bin/true"]"#);
+    let srv = ServeChild::start_with_env(
+        &srv_scen,
+        &[
+            ("TEST_OPENAI_KEY", "srv-edge-key"),
+            ("LATTE_RECOVERY_SWEEP_MS", "60000"),
+        ],
+    );
+    let ws_root = srv_scen.root().to_str().unwrap();
+    let (_, ws_body) = srv.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&srv.token),
+        Some(&serde_json::json!({ "path": ws_root })),
+        &[],
+    );
+    let ws_id = ws_body["workspace_id"].as_str().unwrap().to_owned();
+    let (_, bindings_body) = srv.request(
+        "GET",
+        &format!("/v1/workspaces/{ws_id}/bindings"),
+        Some(&srv.token),
+        None,
+        &[],
+    );
+    let binding = bindings_body["bindings"][0]["binding"].clone();
+
+    let s1_id = latte_core::SessionId::from_uuid(uuid::Uuid::now_v7()).to_string();
+    let s1_cid = latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()).to_string();
+    let (st1, _) = srv.request(
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/sessions"),
+        Some(&srv.token),
+        Some(&serde_json::json!({
+            "session_id": s1_id,
+            "command_id": s1_cid,
+            "prompt": "dup-title",
+            "binding": binding,
+        })),
+        &[("Idempotency-Key", &s1_cid)],
+    );
+    assert_eq!(st1, 202);
+    let _ = wait_session_idle(&srv, &s1_id);
+
+    let (st2, b2) = srv.create_session(&ws_id, "dup-title", &binding);
+    assert_eq!(st2, 202);
+    let s2_id = b2["session_id"].as_str().unwrap().to_owned();
+    let _ = wait_session_idle(&srv, &s2_id);
+
+    // `limit=0` empty pages + keyset pagination across `search` and `exact-title`.
+    for zero_path in [
+        format!("/v1/workspaces/{ws_id}/sessions?limit=0"),
+        format!("/v1/workspaces/{ws_id}/sessions/search?q=dup-title&limit=0"),
+        format!("/v1/workspaces/{ws_id}/sessions/exact-title?q=dup-title&limit=0"),
+    ] {
+        let (z_st, z_body) = srv.request("GET", &zero_path, Some(&srv.token), None, &[]);
+        assert_eq!(z_st, 200, "{zero_path}: {z_body}");
+    }
+    let (sr1_st, sr1) = srv.request(
+        "GET",
+        &format!("/v1/workspaces/{ws_id}/sessions/search?q=dup-title&limit=1"),
+        Some(&srv.token),
+        None,
+        &[],
+    );
+    assert_eq!(sr1_st, 200);
+    let sr_cur = sr1["next_cursor"].as_str().unwrap();
+    let (sr2_st, sr2) = srv.request(
+        "GET",
+        &format!(
+            "/v1/workspaces/{ws_id}/sessions/search?q=dup-title&limit=1&cursor={}",
+            urlencoding::encode(sr_cur)
+        ),
+        Some(&srv.token),
+        None,
+        &[],
+    );
+    assert_eq!(sr2_st, 200);
+    assert_eq!(sr2["sessions"].as_array().unwrap().len(), 1);
+
+    let (ex1_st, ex1) = srv.request(
+        "GET",
+        &format!("/v1/workspaces/{ws_id}/sessions/exact-title?q=dup-title&limit=1"),
+        Some(&srv.token),
+        None,
+        &[],
+    );
+    assert_eq!(ex1_st, 200);
+    let ex_cur = ex1["next_cursor"].as_str().unwrap();
+    let (ex2_st, ex2) = srv.request(
+        "GET",
+        &format!(
+            "/v1/workspaces/{ws_id}/sessions/exact-title?q=dup-title&limit=1&cursor={}",
+            urlencoding::encode(ex_cur)
+        ),
+        Some(&srv.token),
+        None,
+        &[],
+    );
+    assert_eq!(ex2_st, 200);
+    assert_eq!(ex2["sessions"].as_array().unwrap().len(), 1);
+
+    // Live `conversation_outbox` `compact_summary` row projected via `session_transcript_projection`.
+    {
+        let conn = rusqlite::Connection::open(srv_scen.database_path()).unwrap();
+        let entry_json = serde_json::json!({
+            "entry_id": "01900000-0000-7000-8000-0000000009aa",
+            "sequence": 99,
+            "turn_id": null,
+            "kind": "compact_summary",
+            "text": "live outbox summary projection",
+            "payload": { "retain_from_sequence": 1 },
+            "source_key": "e2e-live-outbox-summary",
+            "created_at_ms": 100
+        });
+        conn.execute(
+            "INSERT INTO conversation_outbox(session_id,seq,entry_id,turn_id,kind,source_key,entry_json,created_at_ms) \
+             VALUES(?1,99,'01900000-0000-7000-8000-0000000009aa',NULL,'compact_summary','e2e-live-outbox-summary',?2,100)",
+            rusqlite::params![&s2_id, serde_json::to_string(&entry_json).unwrap()],
+        )
+        .unwrap();
+    }
+    let (ctx_st, _) = srv.request(
+        "GET",
+        &format!("/v1/sessions/{s2_id}/context"),
+        Some(&srv.token),
+        None,
+        &[],
+    );
+    assert_eq!(ctx_st, 200);
+    let (list_st, list_body) = srv.request(
+        "GET",
+        &format!("/v1/workspaces/{ws_id}/sessions"),
+        Some(&srv.token),
+        None,
+        &[],
+    );
+    assert_eq!(list_st, 200);
+    assert!(
+        serde_json::to_string(&list_body).unwrap().contains("s2")
+            || !list_body["sessions"].as_array().unwrap().is_empty()
+    );
+
+    // Armed reminder restored when `follow-up` fails on stale `expected_session_revision`.
+    let (rem_st, _) = srv.request(
+        "POST",
+        &format!("/v1/sessions/{s2_id}/reminder"),
+        Some(&srv.token),
+        Some(&serde_json::json!({ "text": "keep me armed" })),
+        &[],
+    );
+    assert_eq!(rem_st, 200);
+    let stale_fup_cid = latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()).to_string();
+    let (stale_fup_st, _) = srv.request(
+        "POST",
+        &format!("/v1/sessions/{s2_id}/follow-up"),
+        Some(&srv.token),
+        Some(&serde_json::json!({
+            "command_id": stale_fup_cid,
+            "prompt": "stale follow-up",
+            "expected_session_revision": 99999,
+        })),
+        &[("Idempotency-Key", &stale_fup_cid)],
+    );
+    assert_eq!(stale_fup_st, 409);
+
+    // Pre-create `<bucket>/<abort_sid>.jsonl` as a directory so `store.sync` fails ->
+    // `abort_materializing_session_for_owner` cleans up the materializing row!
+    let existing_jsonl = srv_scen.session_files().remove(0);
+    let bucket_dir = existing_jsonl.parent().unwrap().to_path_buf();
+    let abort_sid = latte_core::SessionId::from_uuid(uuid::Uuid::now_v7()).to_string();
+    let abort_cid = latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()).to_string();
+    std::fs::create_dir_all(bucket_dir.join(format!("{abort_sid}.jsonl"))).unwrap();
+    let (abort_st, _) = srv.request(
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/sessions"),
+        Some(&srv.token),
+        Some(&serde_json::json!({
+            "session_id": abort_sid,
+            "command_id": abort_cid,
+            "prompt": "sync must fail",
+            "binding": binding,
+        })),
+        &[("Idempotency-Key", &abort_cid)],
+    );
+    assert_ne!(abort_st, 202);
+    std::fs::remove_dir_all(bucket_dir.join(format!("{abort_sid}.jsonl"))).unwrap();
+    drop(srv);
+
+    // Start a fresh `srv2` (with empty HTTP idempotency map and `LATTE_RECOVERY_SWEEP_MS=60000`),
+    // register the workspace so its initial tick runs BEFORE we demote `s1_id`, then demote `s1_id`
+    // to an expired `materializing` row while keeping `<s1_id>.jsonl` on disk so
+    // `lookup_create_replay_with_mode` directly promotes it via `lib.rs:1643-1659`!
+    // Also exercise create & follow-up `SessionCommandReplayMismatch` (422) on `s2_id`!
+    let srv2 = ServeChild::start_with_env(
+        &srv_scen,
+        &[
+            ("LATTE_RECOVERY_SWEEP_MS", "60000"),
+            ("TEST_OPENAI_KEY", "srv-k"),
+        ],
+    );
+    let (_, ws2_body) = srv2.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&srv2.token),
+        Some(&serde_json::json!({ "path": srv_scen.root().to_str().unwrap() })),
+        &[],
+    );
+    let ws2_id = ws2_body["workspace_id"].as_str().unwrap().to_owned();
+    let s2_cid: String = {
+        let conn = rusqlite::Connection::open(srv_scen.database_path()).unwrap();
+        let (dig, b_raw, ws_canon): (String, String, String) = conn
+            .query_row(
+                "SELECT d.digest, s.binding_json, s.workspace_root FROM session_command_dedup d JOIN sessions s ON s.session_id=?1 WHERE d.command_id=?2",
+                rusqlite::params![&s1_id, &s1_cid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let s2_create_cid: String = conn
+            .query_row(
+                "SELECT command_id FROM session_command_dedup WHERE command_id != ?1 LIMIT 1",
+                [&s1_cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let expired_ms = i64::try_from(latte_core::wall_time_ms()).unwrap() - 5_000;
+        conn.execute_batch(&format!(
+            "PRAGMA foreign_keys = OFF;
+             DELETE FROM session_command_dedup WHERE command_id='{s1_cid}';
+             DELETE FROM session_events WHERE session_id='{s1_id}';
+             DELETE FROM session_commit_sources WHERE session_id='{s1_id}';
+             DELETE FROM conversation_outbox WHERE session_id='{s1_id}';
+             DELETE FROM session_active_turns WHERE session_id='{s1_id}';
+             DELETE FROM turn_baselines WHERE turn_id IN (SELECT turn_id FROM session_turns WHERE session_id='{s1_id}');
+             DELETE FROM events WHERE turn_id IN (SELECT turn_id FROM session_turns WHERE session_id='{s1_id}');
+             DELETE FROM turns WHERE turn_id IN (SELECT turn_id FROM session_turns WHERE session_id='{s1_id}');
+             DELETE FROM session_turns WHERE session_id='{s1_id}';
+             DELETE FROM sessions WHERE session_id='{s1_id}';
+             PRAGMA foreign_keys = ON;"
+        ))
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO runtime_lease(scope,owner,fencing_token,expires_at_ms) VALUES(?1,'dead-creator',11,?2)",
+            rusqlite::params![format!("session:{s1_id}"), expired_ms],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions(session_id,revision,last_seq,lifecycle,permission_mode,binding_json,latest_turn_id,created_at_ms,updated_at_ms,title,workspace_root,focus,create_command_id,create_command_digest) \
+             VALUES(?1,0,0,'materializing','ask',?2,NULL,?3,?3,'dup-title',?4,NULL,?5,?6)",
+            rusqlite::params![&s1_id, &b_raw, expired_ms, &ws_canon, &s1_cid, &dig],
+        )
+        .unwrap();
+        s2_create_cid
+    };
+    let (direct_prom_st, _) = srv2.request(
+        "POST",
+        &format!("/v1/workspaces/{ws2_id}/sessions"),
+        Some(&srv2.token),
+        Some(&serde_json::json!({
+            "session_id": s1_id,
+            "command_id": s1_cid,
+            "prompt": "dup-title",
+            "binding": binding,
+        })),
+        &[("Idempotency-Key", &s1_cid)],
+    );
+    assert_eq!(direct_prom_st, 200);
+    // Create command replay mismatch (same `command_id` as `s2_id` with different prompt -> 422):
+    let (mismatch_create_st, _) = srv2.request(
+        "POST",
+        &format!("/v1/workspaces/{ws2_id}/sessions"),
+        Some(&srv2.token),
+        Some(&serde_json::json!({
+            "session_id": s2_id,
+            "command_id": s2_cid,
+            "prompt": "mismatched create prompt",
+            "binding": binding,
+        })),
+        &[("Idempotency-Key", &s2_cid)],
+    );
+    assert_eq!(mismatch_create_st, 422);
+    drop(srv2);
+
+    // Active `POST /v1/sessions/{id}/cancel` while a turn is actively waiting on Provider I/O.
+    let cancel_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let cancel_addr = cancel_listener.local_addr().unwrap();
+    let (acc_tx, acc_rx) = std::sync::mpsc::channel();
+    let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+    let cancel_thread = std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = cancel_listener.accept() {
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            let mut buf = [0_u8; 4096];
+            let _ = sock.read(&mut buf);
+            let _ = acc_tx.send(());
+            let _ = rel_rx.recv_timeout(std::time::Duration::from_secs(5));
+        }
+    });
+    let cancel_scen = Scenario::new();
+    cancel_scen.write_config(&format!("http://{cancel_addr}"), r#"["/bin/true"]"#);
+    let cancel_srv = ServeChild::start_with_env(&cancel_scen, &[("TEST_OPENAI_KEY", "c-key")]);
+    let (_, c_ws) = cancel_srv.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&cancel_srv.token),
+        Some(&serde_json::json!({ "path": cancel_scen.root().to_str().unwrap() })),
+        &[],
+    );
+    let c_ws_id = c_ws["workspace_id"].as_str().unwrap().to_owned();
+    let (_, c_bind_body) = cancel_srv.request(
+        "GET",
+        &format!("/v1/workspaces/{c_ws_id}/bindings"),
+        Some(&cancel_srv.token),
+        None,
+        &[],
+    );
+    let c_binding = c_bind_body["bindings"][0]["binding"].clone();
+    let (c_st, c_created) = cancel_srv.create_session(&c_ws_id, "slow turn to cancel", &c_binding);
+    assert_eq!(c_st, 202);
+    let c_sid = c_created["session_id"].as_str().unwrap().to_owned();
+    acc_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let (_, c_snap) = cancel_srv.request(
+        "GET",
+        &format!("/v1/sessions/{c_sid}"),
+        Some(&cancel_srv.token),
+        None,
+        &[],
+    );
+    let c_srev = c_snap["snapshot"]["revision"].as_u64().unwrap();
+    let c_trev = c_snap["snapshot"]["turns"][0]["turn_revision"]
+        .as_u64()
+        .unwrap();
+    let (canc_st, _) = cancel_srv.request(
+        "POST",
+        &format!("/v1/sessions/{c_sid}/cancel"),
+        Some(&cancel_srv.token),
+        Some(&serde_json::json!({
+            "expected_session_revision": c_srev,
+            "expected_turn_revision": c_trev,
+        })),
+        &[],
+    );
+    assert_eq!(canc_st, 200);
+    let _ = rel_tx.send(());
+    let _ = cancel_thread.join();
+    drop(cancel_srv);
+
+    // 2. `round_id`-less assistant & tool_result fallback in `apply_tool_result_entry`,
+    //    plus `write_file` in `full-auto` without configured verification plan!
+    let fb_scen = Scenario::new();
+    std::fs::write(fb_scen.root().join("a.txt"), "A_ONE\n").unwrap();
+    std::fs::write(fb_scen.root().join("b.txt"), "B_TWO\n").unwrap();
+    let fb_prov = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "same_id",
+            "read_file",
+            &serde_json::json!({ "path": "a.txt" }),
+        ),
+        ProviderReply::tool_call(
+            "same_id",
+            "read_file",
+            &serde_json::json!({ "path": "b.txt" }),
+        ),
+        ProviderReply::completion("read both"),
+        ProviderReply::tool_call(
+            "w_no_ver",
+            "write_file",
+            &serde_json::json!({ "path": "mutated.txt", "content": "changed\n", "create_intent": true }),
+        ),
+        ProviderReply::completion("attempted unverified completion"),
+    ]);
+    std::fs::create_dir_all(fb_scen.home().join(".latte")).unwrap();
+    let fb_ep = fb_prov.endpoint();
+    std::fs::write(
+        fb_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"o/m",providers:{{o:{{type:"openai-chat",models:["m"],endpoint:{fb_ep:?},api_key:"k"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let fb_r1 = fb_scen.output(&["--json", "run", "seed roundless"], |_| {});
+    assert!(fb_r1.status.success());
+    let fb_sid = json(&fb_r1)["data"]["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fb_jsonl = fb_scen.session_files().remove(0);
+    let rewritten: Vec<String> = std::fs::read_to_string(&fb_jsonl)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut val: serde_json::Value = serde_json::from_str(line).unwrap();
+            if let Some(obj) = val["payload"].as_object_mut() {
+                obj.remove("round_id");
+                if obj.contains_key("effect_id") {
+                    obj.insert("effect_id".into(), serde_json::json!("legacy-eff"));
+                }
+            }
+            serde_json::to_string(&val).unwrap()
+        })
+        .collect();
+    std::fs::write(&fb_jsonl, format!("{}\n", rewritten.join("\n"))).unwrap();
+
+    // Resume in `--permission-mode full-auto` without a configured verification plan:
+    // replays the `round_id`-less history cleanly and completes without verification!
+    let fb_r2 = fb_scen.output(
+        &[
+            "--json",
+            "resume",
+            "--permission-mode",
+            "full-auto",
+            &fb_sid,
+            "mutate without verification",
+        ],
+        |_| {},
+    );
+    assert!(
+        fb_r2.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&fb_r2.stdout),
+        String::from_utf8_lossy(&fb_r2.stderr)
+    );
+    assert_eq!(fb_prov.requests().len(), 5);
+
+    // 3. Compaction `Disabled`, `BreakerTripped` (after 3 failed manual summaries),
+    //    follow-up replay mismatch (422), over-budget `fail_retryable`,
+    //    and plain-text 400 context-overflow recovery + detached HEAD + non-JSON `show` 404!
+    let cmp_scen = Scenario::new();
+    std::fs::write(
+        cmp_scen.root().join(".git/HEAD"),
+        "0123456789abcdef0123456789abcdef01234567\n",
+    )
+    .unwrap();
+    std::fs::write(cmp_scen.root().join("big.txt"), "x".repeat(2_000)).unwrap();
+    let cmp_prov = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "r_big",
+            "read_file",
+            &serde_json::json!({ "path": "big.txt" }),
+        ),
+        ProviderReply::completion(&"a".repeat(1_200)),
+        ProviderReply::completion(&"b".repeat(1_200)),
+        // Three manual summary 500s trip the compaction circuit breaker (`max_attempts: 1`):
+        ProviderReply::raw(500, "text/plain", "summary backend down"),
+        ProviderReply::raw(500, "text/plain", "summary backend down"),
+        ProviderReply::raw(500, "text/plain", "summary backend down"),
+        // Plain-text 400 context-overflow triggers reactive recovery + summary + completion:
+        ProviderReply::raw(400, "text/plain", "Error: maximum context length exceeded"),
+        ProviderReply::completion("reactive summary text"),
+        ProviderReply::completion("recovered from plain-text overflow"),
+    ]);
+    let cmp_ep = cmp_prov.endpoint();
+    std::fs::create_dir_all(cmp_scen.home().join(".latte")).unwrap();
+    std::fs::write(
+        cmp_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"o/m",providers:{{o:{{type:"openai-chat",max_attempts:1,models:["m"],endpoint:{cmp_ep:?},api_key:"k"}}}},session:{{max_request_bytes:16000,max_input_bytes:12000,reserved_output_bytes:2000,context_cap_bytes:256,compaction:{{enabled:false}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let c_run1 = cmp_scen.output(&["--json", "run", "turn one"], |_| {});
+    assert!(c_run1.status.success());
+    let cmp_sid = json(&c_run1)["data"]["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let c_run2 = cmp_scen.output(&["--json", "resume", &cmp_sid, "turn two"], |_| {});
+    assert!(c_run2.status.success());
+    let c_dis = cmp_scen.output(&["--json", "compact", &cmp_sid], |_| {});
+    assert!(c_dis.status.success());
+    assert!(
+        String::from_utf8_lossy(&c_dis.stdout).contains("disabled"),
+        "{}",
+        String::from_utf8_lossy(&c_dis.stdout)
+    );
+
+    std::fs::write(
+        cmp_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"o/m",providers:{{o:{{type:"openai-chat",max_attempts:1,models:["m"],endpoint:{cmp_ep:?},api_key:"k"}}}},session:{{max_request_bytes:16000,max_input_bytes:12000,reserved_output_bytes:2000,context_cap_bytes:256,compaction:{{enabled:true,mode:"summarize",retain_ratio:1}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let existing_fup_cid: String = {
+        let conn = rusqlite::Connection::open(cmp_scen.database_path()).unwrap();
+        conn.query_row(
+            "SELECT command_id FROM session_command_dedup ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let cmp_srv = ServeChild::start_with_env(&cmp_scen, &[]);
+    let (_, _) = cmp_srv.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&cmp_srv.token),
+        Some(&serde_json::json!({ "path": cmp_scen.root().to_str().unwrap() })),
+        &[],
+    );
+    // Reusing `existing_fup_cid` with a different follow-up prompt -> 422 `SessionCommandReplayMismatch`:
+    let (mismatch_fup_st, _) = cmp_srv.request(
+        "POST",
+        &format!("/v1/sessions/{cmp_sid}/follow-up"),
+        Some(&cmp_srv.token),
+        Some(&serde_json::json!({
+            "command_id": existing_fup_cid,
+            "prompt": "mismatched follow-up prompt",
+            "expected_session_revision": 1,
+        })),
+        &[("Idempotency-Key", &existing_fup_cid)],
+    );
+    assert_eq!(mismatch_fup_st, 422);
+    let (cb1_st, _) = cmp_srv.request(
+        "POST",
+        &format!("/v1/sessions/{cmp_sid}/compact"),
+        Some(&cmp_srv.token),
+        None,
+        &[],
+    );
+    assert_ne!(cb1_st, 200);
+    let (cb2_st, _) = cmp_srv.request(
+        "POST",
+        &format!("/v1/sessions/{cmp_sid}/compact"),
+        Some(&cmp_srv.token),
+        None,
+        &[],
+    );
+    assert_ne!(cb2_st, 200);
+    let (cb3_st, _) = cmp_srv.request(
+        "POST",
+        &format!("/v1/sessions/{cmp_sid}/compact"),
+        Some(&cmp_srv.token),
+        None,
+        &[],
+    );
+    assert_ne!(cb3_st, 200);
+    let (cb4_st, cb4_body) = cmp_srv.request(
+        "POST",
+        &format!("/v1/sessions/{cmp_sid}/compact"),
+        Some(&cmp_srv.token),
+        None,
+        &[],
+    );
+    assert_eq!(cb4_st, 200);
+    assert!(
+        serde_json::to_string(&cb4_body)
+            .unwrap()
+            .contains("breaker_tripped"),
+        "{cb4_body}"
+    );
+    drop(cmp_srv);
+
+    // Fresh process resets in-RAM breaker and exercises plain-text 400 context-overflow!
+    let c_over = cmp_scen.output(
+        &["--json", "resume", &cmp_sid, "trigger plaintext 400"],
+        |_| {},
+    );
+    assert!(c_over.status.success());
+
+    // Over-budget single prompt rejected by `enforce_budget` (`fail_retryable`):
+    std::fs::write(
+        cmp_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"o/m",providers:{{o:{{type:"openai-chat",max_attempts:1,models:["m"],endpoint:{cmp_ep:?},api_key:"k"}}}},session:{{max_request_bytes:4096,max_input_bytes:3072,reserved_output_bytes:1024,context_cap_bytes:256}}}}"#
+        ),
+    )
+    .unwrap();
+    let over_prompt = "z".repeat(4_500);
+    let over_out = cmp_scen.output(&["--json", "run", &over_prompt], |_| {});
+    assert!(!over_out.status.success());
+
+    // Invalid `session` budgets & compaction ratios (`ContextPolicy::validate` + `profile.rs`):
+    for bad_cfg in [
+        r#"{version:1,default_model:"o/m",providers:{o:{type:"openai-chat",models:["m"],endpoint:"http://127.0.0.1:9",api_key:"k"}},session:{max_request_bytes:4096,max_input_bytes:5000,reserved_output_bytes:512}}"#,
+        r#"{version:1,default_model:"o/m",providers:{o:{type:"openai-chat",models:["m"],endpoint:"http://127.0.0.1:9",api_key:"k"}},session:{max_request_bytes:4096,max_input_bytes:2048,reserved_output_bytes:3000}}"#,
+        r#"{version:1,default_model:"a/c",providers:{a:{type:"anthropic-messages",models:["c"],endpoint:"http://127.0.0.1:9",api_key:"k"}},session:{max_request_bytes:4096,max_input_bytes:5000,reserved_output_bytes:512}}"#,
+        r#"{version:1,default_model:"o/m",providers:{o:{type:"openai-chat",models:["m"],endpoint:"http://127.0.0.1:9",api_key:"k"}},session:{compaction:{trigger_ratio:105}}}"#,
+        r#"{version:1,default_model:"o/m",providers:{o:{type:"openai-chat",models:["m"],endpoint:"http://127.0.0.1:9",api_key:"k"}},session:{compaction:{retain_ratio:105}}}"#,
+        r#"{version:1,default_model:"x/m",providers:{x:{type:"unknown-provider",models:["m"],endpoint:"http://127.0.0.1:9",api_key:"k"}}}"#,
+    ] {
+        std::fs::write(cmp_scen.home().join(".latte/latte-code.jsonc"), bad_cfg).unwrap();
+        let bad_res = cmp_scen.output(&["--json", "run", "hi"], |_| {});
+        assert!(!bad_res.status.success());
+    }
+
+    // `.git/HEAD` edge cases (`bad..branch`, non-SHA text, `.git` regular file):
+    let head_scen = Scenario::new();
+    let head_prov = ScriptedProvider::start([
+        ProviderReply::completion("h1"),
+        ProviderReply::completion("h2"),
+        ProviderReply::completion("h3"),
+    ]);
+    head_scen.write_config(head_prov.endpoint(), r#"["/bin/true"]"#);
+    std::fs::write(
+        head_scen.root().join(".git/HEAD"),
+        "ref: refs/heads/bad..branch\n",
+    )
+    .unwrap();
+    assert!(
+        head_scen
+            .output(&["--json", "run", "head1"], |c| {
+                c.env("TEST_OPENAI_KEY", "hk");
+            })
+            .status
+            .success()
+    );
+    std::fs::write(head_scen.root().join(".git/HEAD"), "not-a-valid-sha\n").unwrap();
+    assert!(
+        head_scen
+            .output(&["--json", "run", "head2"], |c| {
+                c.env("TEST_OPENAI_KEY", "hk");
+            })
+            .status
+            .success()
+    );
+    std::fs::remove_dir_all(head_scen.root().join(".git")).unwrap();
+    std::fs::write(head_scen.root().join(".git"), "gitdir: /nonexistent\n").unwrap();
+    assert!(
+        head_scen
+            .output(&["--json", "run", "head3"], |c| {
+                c.env("TEST_OPENAI_KEY", "hk");
+            })
+            .status
+            .success()
+    );
+
+    // Legacy v10 workspace DB import `foreign_workspace` and `collision` (`storage.rs:1111-1127`):
+    let leg_scen = Scenario::new();
+    let leg_prov = ScriptedProvider::start([ProviderReply::completion("leg seed")]);
+    leg_scen.write_config(leg_prov.endpoint(), r#"["/bin/true"]"#);
+    let leg_seed = leg_scen.output(&["--json", "run", "seed leg"], |c| {
+        c.env("TEST_OPENAI_KEY", "lk");
+    });
+    assert!(leg_seed.status.success());
+    let leg_sid = json(&leg_seed)["data"]["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let leg_ws_canon: String = rusqlite::Connection::open(leg_scen.database_path())
+        .unwrap()
+        .query_row(
+            "SELECT workspace_root FROM sessions WHERE session_id=?1",
+            [&leg_sid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let leg_db_path = leg_scen.root().join("legacy-v10.db");
+    {
+        let lc = rusqlite::Connection::open(&leg_db_path).unwrap();
+        lc.execute_batch(
+            "PRAGMA user_version = 10;
+             CREATE TABLE threads_v2(thread_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL);
+             CREATE TABLE runs(run_id TEXT PRIMARY KEY);
+             INSERT INTO threads_v2(thread_id, workspace_root) VALUES('01900000-0000-7000-8000-000000007777', '/foreign/ws');",
+        )
+        .unwrap();
+    }
+    let leg_ep = leg_prov.endpoint();
+    std::fs::write(
+        leg_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"o/m",providers:{{o:{{type:"openai-chat",models:["m"],endpoint:{leg_ep:?},api_key:"lk"}}}},database:{{path:"legacy-v10.db"}}}}"#
+        ),
+    )
+    .unwrap();
+    assert!(
+        !leg_scen
+            .output(&["--json", "list"], |_| {})
+            .status
+            .success()
+    );
+    {
+        let lc = rusqlite::Connection::open(&leg_db_path).unwrap();
+        lc.execute(
+            "UPDATE threads_v2 SET thread_id=?1, workspace_root=?2",
+            rusqlite::params![&leg_sid, &leg_ws_canon],
+        )
+        .unwrap();
+    }
+    assert!(
+        !leg_scen
+            .output(&["--json", "list"], |_| {})
+            .status
+            .success()
+    );
+
+    // Manual compaction elision fallthrough + over-budget summary (`889, 936-939`),
+    // AND reactive elision curing pressure (`2728-2734`)!
+    let elide_scen = Scenario::new();
+    std::fs::write(elide_scen.root().join("blob.txt"), "y".repeat(3_200)).unwrap();
+    let over_summary = "s".repeat(4_000);
+    let elide_prov = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "r_blob",
+            "read_file",
+            &serde_json::json!({ "path": "blob.txt" }),
+        ),
+        ProviderReply::completion(&"m".repeat(1_800)),
+        ProviderReply::completion(&"n".repeat(1_800)),
+        // Pre-turn `reactive=true` elision cures `history_kept < segments.len()` (`2728-2734`)!
+        ProviderReply::completion("cured by reactive elision"),
+        // Manual compaction summary on `tight_sid` exceeds 4096-byte exact budget (`936-939`)!
+        ProviderReply::tool_call(
+            "r_tight",
+            "read_file",
+            &serde_json::json!({ "path": "small.txt" }),
+        ),
+        ProviderReply::completion(&"t".repeat(1_400)),
+        ProviderReply::completion("t2"),
+        ProviderReply::completion(&over_summary),
+    ]);
+    std::fs::write(elide_scen.root().join("small.txt"), "q".repeat(400)).unwrap();
+    let elide_ep = elide_prov.endpoint();
+    std::fs::create_dir_all(elide_scen.home().join(".latte")).unwrap();
+    // Pin `max_request_bytes: 11000, max_input_bytes: 9500` from creation so `resolve_bound` matches:
+    // Turn 1 (~3KB sys + 3.2KB blob + 1.8KB = ~8KB < 9.5KB), Turn 2 (+1.8KB > 9.5KB -> reactive elision cures!)
+    std::fs::write(
+        elide_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"o/m",providers:{{o:{{type:"openai-chat",max_attempts:1,models:["m"],endpoint:{elide_ep:?},api_key:"k"}}}},session:{{max_request_bytes:12000,max_input_bytes:9500,reserved_output_bytes:1024,context_cap_bytes:128,compaction:{{enabled:true,mode:"elide_then_summarize",trigger_ratio:95,retain_ratio:20}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let e_r1 = elide_scen.output(&["--json", "run", "read blob"], |_| {});
+    assert!(e_r1.status.success());
+    let e_sid = json(&e_r1)["data"]["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        elide_scen
+            .output(&["--json", "resume", &e_sid, "second"], |_| {})
+            .status
+            .success()
+    );
+    let react_cure = elide_scen.output(&["--json", "resume", &e_sid, "reactive cure"], |_| {});
+    assert!(react_cure.status.success());
+
+    // Tight 7000/5200 session where manual summary (4000B) exceeds 5200 (`936-939`)!
+    std::fs::write(
+        elide_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"o/m",providers:{{o:{{type:"openai-chat",max_attempts:1,models:["m"],endpoint:{elide_ep:?},api_key:"k"}}}},session:{{max_request_bytes:7000,max_input_bytes:5200,reserved_output_bytes:1024,context_cap_bytes:128,compaction:{{enabled:true,mode:"summarize",trigger_ratio:95,retain_ratio:20}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let t_r1 = elide_scen.output(&["--json", "run", "tight 1"], |_| {});
+    assert!(t_r1.status.success());
+    let t_sid = json(&t_r1)["data"]["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        elide_scen
+            .output(&["--json", "resume", &t_sid, "tight 2"], |_| {})
+            .status
+            .success()
+    );
+    let mc_over = elide_scen.output(&["--json", "compact", &t_sid], |_| {});
+    assert!(!mc_over.status.success());
+
+    // Non-JSON `show` on missing session (`emit_client_error` + `StatusCode::NOT_FOUND`)
+    // and `--model o/unknown` (`RegistryError::Invalid`).
+    std::fs::write(
+        cmp_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"o/m",providers:{{o:{{type:"openai-chat",max_attempts:1,models:["m"],endpoint:{cmp_ep:?},api_key:"k"}}}},tools:{{enabled:["list_directory"]}}}}"#
+        ),
+    )
+    .unwrap();
+    let not_found_out = cmp_scen.output(&["show", "01900000-0000-7000-8000-000000009999"], |_| {});
+    assert!(!not_found_out.status.success());
+    let bad_model_out = cmp_scen.output(&["--json", "run", "--model", "o/unknown", "hi"], |_| {});
+    assert!(!bad_model_out.status.success());
+
+    // Historical `tool_call` rejected when `tools.enabled = []` (`registry.rs:982-985`).
+    let unpinned_out = cmp_scen.output(&["--json", "resume", &cmp_sid, "tools disabled"], |_| {});
+    assert!(!unpinned_out.status.success());
+
+    // 4. `session_summary_row` SQLite corruption guards (`storage.rs:7024-7071`):
+    let corrupt_scen = Scenario::new();
+    let corrupt_prov = ScriptedProvider::start([ProviderReply::completion("ok")]);
+    corrupt_scen.write_config(corrupt_prov.endpoint(), r#"["/bin/true"]"#);
+    let corr_seed = corrupt_scen.output(&["--json", "run", "seed summary row"], |cmd| {
+        cmd.env("TEST_OPENAI_KEY", "corr-k");
+    });
+    assert!(corr_seed.status.success());
+    let corr_sid = json(&corr_seed)["data"]["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let orig_row: (
+        String,
+        String,
+        Option<String>,
+        String,
+        i64,
+        i64,
+        Option<String>,
+    ) = {
+        let conn = rusqlite::Connection::open(corrupt_scen.database_path()).unwrap();
+        let ws_root: String = conn
+            .query_row(
+                "SELECT workspace_root FROM sessions WHERE session_id=?1",
+                [&corr_sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let proj_key: Option<String> = conn
+            .query_row(
+                "SELECT project_key FROM workspaces WHERE workspace_root=?1",
+                [&ws_root],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.query_row(
+            "SELECT binding_json, workspace_root, parent_session_id, lifecycle, created_at_ms, updated_at_ms FROM sessions WHERE session_id=?1",
+            [&corr_sid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, proj_key)),
+        )
+        .unwrap()
+    };
+    let corr_srv = ServeChild::start_with_env(&corrupt_scen, &[("TEST_OPENAI_KEY", "corr-k")]);
+    let (_, corr_ws_body) = corr_srv.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&corr_srv.token),
+        Some(&serde_json::json!({ "path": corrupt_scen.root().to_str().unwrap() })),
+        &[],
+    );
+    let corr_ws_id = corr_ws_body["workspace_id"].as_str().unwrap().to_owned();
+    for sql in [
+        format!("UPDATE sessions SET binding_json='not-json' WHERE session_id='{corr_sid}'"),
+        format!(
+            "UPDATE workspaces SET project_key='BAD KEY!' WHERE workspace_root='{}'",
+            orig_row.1
+        ),
+        format!("UPDATE sessions SET parent_session_id='not-uuid' WHERE session_id='{corr_sid}'"),
+        format!("UPDATE sessions SET lifecycle='bogus_state' WHERE session_id='{corr_sid}'"),
+        format!("UPDATE sessions SET created_at_ms=-5 WHERE session_id='{corr_sid}'"),
+        format!("UPDATE sessions SET updated_at_ms=-9 WHERE session_id='{corr_sid}'"),
+        format!("UPDATE sessions SET session_id='bad-id' WHERE session_id='{corr_sid}'"),
+    ] {
+        {
+            let conn = rusqlite::Connection::open(corrupt_scen.database_path()).unwrap();
+            conn.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY,
+                false,
+            )
+            .unwrap();
+            conn.execute_batch(&sql).unwrap();
+        }
+        let (list_st, list_body) = corr_srv.request(
+            "GET",
+            &format!("/v1/workspaces/{corr_ws_id}/sessions"),
+            Some(&corr_srv.token),
+            None,
+            &[],
+        );
+        assert_ne!(list_st, 200, "sql={sql}: {list_body}");
+        if !sql.contains("session_id='bad-id'") {
+            let conn = rusqlite::Connection::open(corrupt_scen.database_path()).unwrap();
+            conn.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY,
+                false,
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE sessions SET binding_json=?1, parent_session_id=?2, lifecycle=?3, created_at_ms=?4, updated_at_ms=?5 WHERE session_id=?6",
+                rusqlite::params![&orig_row.0, &orig_row.2, &orig_row.3, orig_row.4, orig_row.5, &corr_sid],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE workspaces SET project_key=?1 WHERE workspace_root=?2",
+                rusqlite::params![&orig_row.6, &orig_row.1],
+            )
+            .unwrap();
+        }
+    }
+    drop(corr_srv);
+
+    // 5. Anthropic budgets (`reasoning_effort: "max"` and `"2048"`), empty assistant message,
+    //    custom/empty SSE stream blocks, `index >= 64`, `content_block_delta` unstarted &
+    //    missing `delta`, SSE non-object `tool_use` `partial_json`, and connect retry!
+    let anth_edge = Scenario::new();
+    let anth_prov = ScriptedProvider::start([
+        ProviderReply::raw(
+            200,
+            "text/event-stream",
+            concat!(
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"cache_creation_input_tokens\":2}}}\n\n",
+                "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"server_custom\"}}\n\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"seeded\"}}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"pause_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        ),
+        ProviderReply::raw(
+            200,
+            "text/event-stream",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        ),
+        ProviderReply::raw(
+            200,
+            "text/event-stream",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":64,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        ),
+        ProviderReply::raw(
+            200,
+            "text/event-stream",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}\n\n",
+        ),
+        ProviderReply::raw(
+            200,
+            "text/event-stream",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":9,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}\n\n",
+        ),
+        ProviderReply::raw(
+            200,
+            "text/event-stream",
+            concat!(
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0}\n\n"
+            ),
+        ),
+        ProviderReply::raw(
+            200,
+            "text/event-stream",
+            concat!(
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_arr\",\"name\":\"read_file\"}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"[1,2]\"}}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        ),
+        ProviderReply::raw(
+            200,
+            "application/json",
+            r#"{"type":"message","content":[{"type":"tool_use","id":"bad_in","name":"read_file","input":[1,2]}],"stop_reason":"tool_use","usage":{"input_tokens":5,"output_tokens":3}}"#,
+        ),
+    ]);
+    let anth_ep = anth_prov.endpoint();
+    std::fs::create_dir_all(anth_edge.home().join(".latte")).unwrap();
+    std::fs::write(
+        anth_edge.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"a/claude",providers:{{a:{{type:"anthropic-messages",max_attempts:1,models:{{claude:{{options:{{reasoning_effort:"max"}}}}}},endpoint:{anth_ep:?},api_key:"ak"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let a_seed = anth_edge.output(&["--json", "run", "seed anthropic"], |_| {});
+    assert!(
+        a_seed.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&a_seed.stdout),
+        String::from_utf8_lossy(&a_seed.stderr)
+    );
+    let a_sid = json(&a_seed)["data"]["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Rewrite assistant entry to empty `content: ""` so `build_anthropic_payload` exercises `1685`,
+    // and switch `reasoning_effort` to `"2048"` so `resolve_anthropic_budgets` exercises `1551`!
+    let a_jsonl = anth_edge.session_files().remove(0);
+    let mut a_lines: Vec<serde_json::Value> = std::fs::read_to_string(&a_jsonl)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    for entry in &mut a_lines {
+        if entry["kind"] == "assistant" {
+            entry["content"] = serde_json::json!("");
+        }
+    }
+    std::fs::write(
+        &a_jsonl,
+        format!(
+            "{}\n",
+            a_lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        anth_edge.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"a/claude",providers:{{a:{{type:"anthropic-messages",max_attempts:1,models:{{claude:{{options:{{reasoning_effort:"2048"}}}}}},endpoint:{anth_ep:?},api_key:"ak"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    // First `resume` on `&a_sid` exercises empty `assistant` content (`1685`) + `bad sse start`;
+    // the remaining 6 malformed replies use fresh `run` commands so each reaches `AnthropicProvider`!
+    let first_bad = anth_edge.output(&["--json", "resume", &a_sid, "bad sse start"], |_| {});
+    assert!(!first_bad.status.success());
+    for prompt in [
+        "bad sse 64",
+        "bad sse delta idx",
+        "bad sse unstarted",
+        "bad sse missing delta",
+        "bad sse tool partial",
+        "bad inline tool input",
+    ] {
+        let out = anth_edge.output(&["--json", "run", prompt], |_| {});
+        assert!(!out.status.success());
+    }
+    // Missing `<a_sid>.jsonl` with drained outbox (`conversation.rs:69-72, 300`), plus
+    // `http.rs` headerless create/follow-up (`588-589, 948-949`), `PayloadMismatch` (`116`),
+    // and `permission-mode` 404 (`1023`):
+    std::fs::remove_file(&a_jsonl).unwrap();
+    let missing_jsonl_show = anth_edge.output(&["--json", "show", &a_sid], |_| {});
+    assert!(!missing_jsonl_show.status.success());
+
+    let http_scen = Scenario::new();
+    let http_prov = ScriptedProvider::start([
+        ProviderReply::completion("no header create"),
+        ProviderReply::completion("no header fup"),
+    ]);
+    http_scen.write_config(http_prov.endpoint(), r#"["/bin/true"]"#);
+    let http_srv = ServeChild::start_with_env(&http_scen, &[("TEST_OPENAI_KEY", "hk")]);
+    let (_, h_ws) = http_srv.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&http_srv.token),
+        Some(&serde_json::json!({ "path": http_scen.root().to_str().unwrap() })),
+        &[],
+    );
+    let h_ws_id = h_ws["workspace_id"].as_str().unwrap().to_owned();
+    let (_, h_bind_body) = http_srv.request(
+        "GET",
+        &format!("/v1/workspaces/{h_ws_id}/bindings"),
+        Some(&http_srv.token),
+        None,
+        &[],
+    );
+    let h_binding = h_bind_body["bindings"][0]["binding"].clone();
+    let nh_sid = latte_core::SessionId::from_uuid(uuid::Uuid::now_v7()).to_string();
+    let nh_cid = latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()).to_string();
+    // Create WITHOUT `Idempotency-Key` header (`588`), plus invalid empty prompt (`589`):
+    let (nh_err_st, _) = http_srv.request(
+        "POST",
+        &format!("/v1/workspaces/{h_ws_id}/sessions"),
+        Some(&http_srv.token),
+        Some(&serde_json::json!({
+            "session_id": latte_core::SessionId::from_uuid(uuid::Uuid::now_v7()).to_string(),
+            "command_id": latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()).to_string(),
+            "prompt": "   ",
+            "binding": h_binding,
+        })),
+        &[],
+    );
+    assert_ne!(nh_err_st, 202);
+    let (nh_ok_st, _) = http_srv.request(
+        "POST",
+        &format!("/v1/workspaces/{h_ws_id}/sessions"),
+        Some(&http_srv.token),
+        Some(&serde_json::json!({
+            "session_id": nh_sid,
+            "command_id": nh_cid,
+            "prompt": "headerless create",
+            "binding": h_binding,
+        })),
+        &[("Idempotency-Key", &nh_cid)],
+    );
+    assert_eq!(nh_ok_st, 202);
+    // Same `Idempotency-Key` in same server process with different JSON body -> 422 `PayloadMismatch` (`http.rs:116`):
+    let (pm_st, _) = http_srv.request(
+        "POST",
+        &format!("/v1/workspaces/{h_ws_id}/sessions"),
+        Some(&http_srv.token),
+        Some(&serde_json::json!({
+            "session_id": nh_sid,
+            "command_id": nh_cid,
+            "prompt": "different body under same key",
+            "binding": h_binding,
+        })),
+        &[("Idempotency-Key", &nh_cid)],
+    );
+    assert_eq!(pm_st, 422);
+    let mut nh_rev = 0_u64;
+    assert!(super::support::wait_until(
+        std::time::Duration::from_secs(5),
+        || {
+            let (st, b) = http_srv.request(
+                "GET",
+                &format!("/v1/sessions/{nh_sid}"),
+                Some(&http_srv.token),
+                None,
+                &[],
+            );
+            if st == 200 && b["snapshot"]["lifecycle"] == "ready" {
+                nh_rev = b["snapshot"]["revision"].as_u64().unwrap();
+                true
+            } else {
+                false
+            }
+        }
+    ));
+    let fup_ok_cid = latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()).to_string();
+    let (nh_fup_ok_st, _) = http_srv.request(
+        "POST",
+        &format!("/v1/sessions/{nh_sid}/follow-up"),
+        Some(&http_srv.token),
+        Some(&serde_json::json!({
+            "command_id": fup_ok_cid,
+            "prompt": "ok with header",
+            "expected_session_revision": nh_rev,
+        })),
+        &[("Idempotency-Key", &fup_ok_cid)],
+    );
+    assert_eq!(nh_fup_ok_st, 202);
+    assert!(super::support::wait_until(
+        std::time::Duration::from_secs(5),
+        || {
+            let (st, b) = http_srv.request(
+                "GET",
+                &format!("/v1/sessions/{nh_sid}"),
+                Some(&http_srv.token),
+                None,
+                &[],
+            );
+            st == 200
+                && b["snapshot"]["lifecycle"] == "ready"
+                && b["snapshot"]["turns"].as_array().unwrap().len() == 2
+        }
+    ));
+    // `permission-mode` on missing session (`1023`):
+    let (pm_404_st, _) = http_srv.request(
+        "POST",
+        "/v1/sessions/01900000-0000-7000-8000-000000009999/permission-mode",
+        Some(&http_srv.token),
+        Some(&serde_json::json!({ "permission_mode": "ask", "sequence": 1 })),
+        &[],
+    );
+    assert_eq!(pm_404_st, 404);
+    drop(http_srv);
+
+    // 6. Round-2 `enforce_budget` `fail_retryable` (`headless/session.rs:4800-4808`),
+    //    duplicate `tool_result` fallback (`3382-3386`), SSE body/event caps (`provider.rs:1295, 2325, 2342, 2357`),
+    //    same-origin HTTP redirect + >5 redirect loop (`provider.rs:309, 319`), invalid `Retry-After`
+    //    HTTP-dates (`provider.rs:863-943`), `server_client.rs:127-141` raw HTTP error mapping,
+    //    orphan `tool_result` unpinned (`registry.rs:996-999`), and `WaitingInput` reminder restore (`2001-2037`)!
+    let r2_scen = Scenario::new();
+    std::fs::write(r2_scen.root().join("r2big.txt"), "q".repeat(2_200)).unwrap();
+    let r2_prov = ScriptedProvider::start([ProviderReply::tool_call(
+        "r_r2",
+        "read_file",
+        &serde_json::json!({ "path": "r2big.txt" }),
+    )]);
+    let r2_ep = r2_prov.endpoint();
+    std::fs::create_dir_all(r2_scen.home().join(".latte")).unwrap();
+    std::fs::write(
+        r2_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"o/m",providers:{{o:{{type:"openai-chat",max_attempts:1,models:["m"],endpoint:{r2_ep:?},api_key:"k"}}}},session:{{max_request_bytes:5000,max_input_bytes:3800,reserved_output_bytes:1024,context_cap_bytes:64,compaction:{{enabled:false}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let r2_out = r2_scen.output(&["--json", "run", "round2 overflow"], |_| {});
+    assert!(!r2_out.status.success());
+
+    // Duplicate `tool_result` on `fb_scen` (when both `same_id` rounds already have results -> `3382-3386`)
+    // AND orphan `tool_result` rejected under `tools: { enabled: [] }` (`registry.rs:996-999`):
+    {
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&fb_jsonl)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let max_sq = lines
+            .iter()
+            .filter_map(|v| v["seq"].as_u64())
+            .max()
+            .unwrap();
+        let mut dup_tr = lines
+            .iter()
+            .find(|v| v["kind"] == "tool_result" && v["payload"]["tool_call_id"] == "same_id")
+            .unwrap()
+            .clone();
+        dup_tr["entry_id"] = serde_json::json!("01900000-0000-7000-8000-00000000dd01");
+        dup_tr["seq"] = serde_json::json!(max_sq + 1);
+        dup_tr["source_key"] = serde_json::json!("dup-tr-fallback");
+        dup_tr["payload"]["effect_id"] = serde_json::json!("legacy-eff-dup");
+        std::fs::write(
+            &fb_jsonl,
+            format!(
+                "{}{}\n",
+                std::fs::read_to_string(&fb_jsonl).unwrap(),
+                serde_json::to_string(&dup_tr).unwrap()
+            ),
+        )
+        .unwrap();
+    }
+    let _ = fb_scen.output(&["--json", "context", &fb_sid], |_| {});
+
+    let orph_scen = Scenario::new();
+    let orph_prov = ScriptedProvider::start([
+        ProviderReply::completion("orph ok"),
+        ProviderReply::completion("ls seed"),
+    ]);
+    let orph_ep = orph_prov.endpoint();
+    std::fs::create_dir_all(orph_scen.home().join(".latte")).unwrap();
+    std::fs::write(
+        orph_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"o/m",providers:{{o:{{type:"openai-chat",max_attempts:1,models:["m"],endpoint:{orph_ep:?},api_key:"k"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let orph_seed = orph_scen.output(&["--json", "run", "seed orph"], |_| {});
+    assert!(orph_seed.status.success());
+    let orph_sid = json(&orph_seed)["data"]["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    {
+        let oj = orph_scen.session_files().remove(0);
+        let raw = std::fs::read_to_string(&oj).unwrap();
+        let entries: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let max_sq = entries
+            .iter()
+            .filter_map(|v| v["seq"].as_u64())
+            .max()
+            .unwrap();
+        let mut otr = entries.last().unwrap().clone();
+        otr["entry_id"] = serde_json::json!("01900000-0000-7000-8000-00000000dd02");
+        otr["seq"] = serde_json::json!(max_sq + 1);
+        otr["kind"] = serde_json::json!("tool_result");
+        otr["source_key"] = serde_json::json!("orphan-tr");
+        otr["content"] = serde_json::json!("ok");
+        otr["payload"] = serde_json::json!({
+            "tool_call_id": "orphan_call",
+            "name": "read_file",
+            "provider_content": "orphan"
+        });
+        std::fs::write(
+            &oj,
+            format!("{raw}{}\n", serde_json::to_string(&otr).unwrap()),
+        )
+        .unwrap();
+    }
+    assert!(
+        orph_scen
+            .output(&["--json", "resume", &orph_sid, "orph check"], |_| {})
+            .status
+            .success()
+    );
+
+    // Invalid/past `Retry-After` HTTP-date branches (`provider.rs:863-943`):
+    let ra_scen = Scenario::new();
+    let ra_prov = ScriptedProvider::start([
+        ProviderReply::raw(429, "text/plain", "rl")
+            .header("Retry-After", "Sun, 32 Jan 1999 00:00:00 GMT"),
+        ProviderReply::completion("ra1"),
+        ProviderReply::raw(429, "text/plain", "rl")
+            .header("Retry-After", "Sun, 01 Foo 1999 00:00:00 GMT"),
+        ProviderReply::completion("ra2"),
+        ProviderReply::raw(429, "text/plain", "rl")
+            .header("Retry-After", "BadNoComma 01 Dec 1999 00:00:00 GMT"),
+        ProviderReply::completion("ra3"),
+        ProviderReply::raw(429, "text/plain", "rl")
+            .header("Retry-After", "Sunday, 1-Dec-99 00:00:00 GMT"),
+        ProviderReply::completion("ra4"),
+        ProviderReply::raw(429, "text/plain", "rl")
+            .header("Retry-After", "Sun, 01 Dec 1999 0:00:00 GMT"),
+        ProviderReply::completion("ra5"),
+        ProviderReply::raw(429, "text/plain", "rl")
+            .header("Retry-After", "Sun, 01 Dec 1999 25:00:00 GMT"),
+        ProviderReply::completion("ra6"),
+    ]);
+    let ra_ep = ra_prov.endpoint();
+    std::fs::create_dir_all(ra_scen.home().join(".latte")).unwrap();
+    std::fs::write(
+        ra_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"o/m",providers:{{o:{{type:"openai-chat",max_attempts:2,models:["m"],endpoint:{ra_ep:?},api_key:"rak"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    for idx in 0..6 {
+        assert!(
+            ra_scen
+                .output(&["--json", "run", &format!("ra-{idx}")], |_| {})
+                .status
+                .success()
+        );
+    }
+
+    // Anthropic & OpenAI SSE stream size caps, block caps, usage variants, and 529 stream retry
+    // (`provider.rs:1206, 1313, 1875-1883, 1937-1949, 2215-2226, 2246-2248, 2357-2359`):
+    let chunk_300k = "y".repeat(300_000);
+    let anth_pj_over = format!(
+        "data: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"output_tokens\":5}}}}}}\n\n\
+data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_big\",\"name\":\"Read\"}}}}\n\n\
+data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{chunk_300k}\"}}}}\n\n\
+data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{chunk_300k}\"}}}}\n\n"
+    );
+    let anth_idx_over = "data: {\"type\":\"content_block_start\",\"index\":256,\"content_block\":{\"type\":\"text\",\"text\":\"x\"}}\n\n".to_owned();
+    let anth_overloaded = "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n".to_owned();
+    let anth_recovered = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"cache_read_input_tokens\":4}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"recovered after 529\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":9}}\n\ndata: {\"type\":\"message_stop\"}\n\n".to_owned();
+    let anth_api_err =
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"boom\"}}\n\n"
+            .to_owned();
+    let oai_evt_over = format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n",
+        "z".repeat(530_000)
+    );
+    let oai_tc_over = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":256,\"id\":\"c\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}]}}]}\n\n".to_owned();
+
+    let cap_scen = Scenario::new();
+    let cap_prov = ScriptedProvider::start([
+        ProviderReply::raw(200, "text/event-stream", anth_pj_over),
+        ProviderReply::raw(200, "text/event-stream", anth_idx_over),
+        ProviderReply::raw(200, "text/event-stream", anth_overloaded),
+        ProviderReply::raw(200, "text/event-stream", anth_recovered),
+        ProviderReply::raw(200, "text/event-stream", anth_api_err),
+    ]);
+    let cap_oai_prov = ScriptedProvider::start([
+        ProviderReply::raw(200, "text/event-stream", oai_evt_over),
+        ProviderReply::raw(200, "text/event-stream", oai_tc_over),
+    ]);
+    let cap_ep = cap_prov.endpoint();
+    let cap_oai_ep = cap_oai_prov.endpoint();
+    std::fs::create_dir_all(cap_scen.home().join(".latte")).unwrap();
+    std::fs::write(
+        cap_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"a/c",providers:{{a:{{type:"anthropic-messages",max_attempts:2,models:["c"],endpoint:{cap_ep:?},api_key:"k",trust_repo_endpoint:true}},o:{{type:"openai-chat",max_attempts:1,models:["m"],endpoint:{cap_oai_ep:?},api_key:"k"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    // Workspace-layer endpoint allowed via `trust_repo_endpoint: true` (`lib.rs:394-395`):
+    std::fs::create_dir_all(cap_scen.root().join(".latte")).unwrap();
+    std::fs::write(
+        cap_scen.root().join(".latte/latte-code.jsonc"),
+        format!(r"{{version:1,providers:{{a:{{endpoint:{cap_ep:?}}}}}}}"),
+    )
+    .unwrap();
+    assert!(
+        !cap_scen
+            .output(&["--json", "run", "anth-pj-cap"], |_| {})
+            .status
+            .success()
+    );
+    assert!(
+        !cap_scen
+            .output(&["--json", "run", "anth-idx-cap"], |_| {})
+            .status
+            .success()
+    );
+    // 529 `overloaded_error` retries once and succeeds with `recovered after 529`!
+    assert!(
+        cap_scen
+            .output(&["--json", "run", "anth-529-retry"], |_| {})
+            .status
+            .success()
+    );
+    assert!(
+        !cap_scen
+            .output(&["--json", "run", "anth-api-err"], |_| {})
+            .status
+            .success()
+    );
+    cap_prov.assert_consumed();
+
+    std::fs::write(
+        cap_scen.root().join(".latte/latte-code.jsonc"),
+        r#"{version:1,default_model:"o/m"}"#,
+    )
+    .unwrap();
+    assert!(
+        !cap_scen
+            .output(&["--json", "run", "oai-evt-cap"], |_| {})
+            .status
+            .success()
+    );
+    assert!(
+        !cap_scen
+            .output(&["--json", "run", "oai-tc-cap"], |_| {})
+            .status
+            .success()
+    );
+    cap_oai_prov.assert_consumed();
+
+    // Unpinned historical `tool_result` (`registry.rs:996-999`) and `tool_call` (`982-985`):
+    {
+        let tc_scen = Scenario::new();
+        std::fs::write(tc_scen.root().join("x.txt"), "x").unwrap();
+        let tc_prov = ScriptedProvider::start([
+            ProviderReply::tool_call("c1", "read_file", &serde_json::json!({ "path": "x.txt" })),
+            ProviderReply::completion("tc done"),
+        ]);
+        let tc_ep = tc_prov.endpoint();
+        std::fs::create_dir_all(tc_scen.home().join(".latte")).unwrap();
+        std::fs::write(
+            tc_scen.home().join(".latte/latte-code.jsonc"),
+            format!(
+                r#"{{version:1,default_model:"o/m",providers:{{o:{{type:"openai-chat",max_attempts:1,models:["m"],endpoint:{tc_ep:?},api_key:"k"}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let tc_s1 = tc_scen.output(&["--json", "run", "tc1"], |_| {});
+        assert!(tc_s1.status.success());
+        let tc_sid = json(&tc_s1)["data"]["session"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let tc_jsonl = tc_scen.session_files().remove(0);
+        // 1) Mutate only `tool_result` name -> hits `registry.rs:996-999`:
+        let mut tr_mut: Vec<serde_json::Value> = std::fs::read_to_string(&tc_jsonl)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        for entry in &mut tr_mut {
+            if entry["kind"] == "tool_result" {
+                entry["payload"]["name"] = serde_json::json!("legacy_removed_tool");
+            }
+        }
+        let mut body_tr = tr_mut
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        body_tr.push('\n');
+        std::fs::write(&tc_jsonl, body_tr).unwrap();
+        assert!(
+            !tc_scen
+                .output(&["--json", "resume", &tc_sid, "unpinned tr"], |_| {})
+                .status
+                .success()
+        );
+
+        // 2) Read updated JSONL, restore `tool_result` name, mutate `assistant` `tool_calls[0].name` -> hits `registry.rs:982-985`:
+        let mut tc_mut: Vec<serde_json::Value> = std::fs::read_to_string(&tc_jsonl)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        for entry in &mut tc_mut {
+            if entry["kind"] == "tool_result" {
+                entry["payload"]["name"] = serde_json::json!("read_file");
+            }
+            if entry["kind"] == "assistant" && entry["payload"]["tool_calls"].is_array() {
+                entry["payload"]["tool_calls"][0]["name"] =
+                    serde_json::json!("legacy_removed_tool");
+            }
+        }
+        let mut body_tc = tc_mut
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        body_tc.push('\n');
+        std::fs::write(&tc_jsonl, body_tc).unwrap();
+        assert!(
+            !tc_scen
+                .output(&["--json", "resume", &tc_sid, "unpinned tc"], |_| {})
+                .status
+                .success()
+        );
+    }
+
+    // Same-origin HTTP redirect (`319`) + >5 redirect loop (`309`):
+    let redir_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let redir_port = redir_listener.local_addr().unwrap().port();
+    let _ = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for step in 0..10 {
+            let Ok((mut s, _)) = redir_listener.accept() else {
+                break;
+            };
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+            let mut b = [0_u8; 8192];
+            let _ = s.read(&mut b);
+            let resp = if step == 0 {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{redir_port}/ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            } else if step == 1 {
+                let body = r#"{"choices":[{"message":{"role":"assistant","content":"redirected ok"},"finish_reason":"stop"}]}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{redir_port}/loop-{step}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            };
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+    let redir_scen = Scenario::new();
+    std::fs::create_dir_all(redir_scen.home().join(".latte")).unwrap();
+    std::fs::write(
+        redir_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"o/m",providers:{{o:{{type:"openai-chat",max_attempts:1,streaming:false,models:["m"],endpoint:"http://127.0.0.1:{redir_port}/v1",api_key:"k"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    assert!(
+        redir_scen
+            .output(&["--json", "run", "follow same origin"], |_| {})
+            .status
+            .success()
+    );
+    assert!(
+        !redir_scen
+            .output(&["--json", "run", "loop redirects"], |_| {})
+            .status
+            .success()
+    );
+
+    // Raw HTTP status mapping (`server_client.rs:127-141, 1406, 1465`) using bodyless `GET`/`POST` (`show` & `compact`):
+    let raw_srv_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let raw_srv_port = raw_srv_listener.local_addr().unwrap().port();
+    let raw_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let raw_stop_bg = std::sync::Arc::clone(&raw_stop);
+    let raw_srv_thread = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let replies: &[(u16, &str)] = &[
+            (401, "{}"),
+            (404, "{}"),
+            (400, "{}"),
+            (409, "{}"),
+            (422, "{}"),
+            (500, "{}"),
+            (418, "{}"),
+            (200, "{}"),
+            (200, "{}"),
+        ];
+        let mut idx = 0_usize;
+        while !raw_stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+            let Ok((mut stream, _)) = raw_srv_listener.accept() else {
+                break;
+            };
+            if raw_stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+            let mut raw_buf = Vec::with_capacity(4096);
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let read_n = stream.read(&mut chunk).unwrap_or(0);
+                if read_n == 0 {
+                    break;
+                }
+                raw_buf.extend_from_slice(&chunk[..read_n]);
+                let text = String::from_utf8_lossy(&raw_buf);
+                if let Some(hdr_end) = text.find("\r\n\r\n") {
+                    let clen = text[..hdr_end]
+                        .lines()
+                        .find_map(|line| {
+                            let (hdr_k, hdr_v) = line.split_once(':')?;
+                            hdr_k
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| hdr_v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw_buf.len() >= hdr_end + 4 + clen {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&raw_buf);
+            let resp = if req.starts_with("GET /v1/health") {
+                let health_body = r#"{"status":"ok"}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{health_body}",
+                    health_body.len()
+                )
+            } else if req.starts_with("POST /v1/workspaces ") {
+                let ws_json = r#"{"workspace_id":"ws1"}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ws_json}",
+                    ws_json.len()
+                )
+            } else if req.starts_with("GET /v1/workspaces/ws1/sessions") {
+                let page_json = r#"{"sessions":[],"next_cursor":"cur"}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page_json}",
+                    page_json.len()
+                )
+            } else {
+                let (code, body) = replies[idx.min(replies.len() - 1)];
+                idx += 1;
+                format!(
+                    "HTTP/1.1 {code} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    for sub in [
+        "show", "show", "show", "show", "show", "show", "show", "show", "compact",
+    ] {
+        let out = redir_scen.output(
+            &[
+                "--json",
+                "--server",
+                &format!("http://127.0.0.1:{raw_srv_port}"),
+                "--token",
+                "tok",
+                sub,
+                "01900000-0000-7000-8000-000000000001",
+            ],
+            |_| {},
+        );
+        assert!(!out.status.success());
+    }
+    let page_cap_out = redir_scen.output(
+        &[
+            "--json",
+            "--server",
+            &format!("http://127.0.0.1:{raw_srv_port}"),
+            "--token",
+            "tok",
+            "list",
+        ],
+        |_| {},
+    );
+    assert!(!page_cap_out.status.success());
+    raw_stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", raw_srv_port));
+    let _ = raw_srv_thread.join();
+
+    // Anthropic connect-refused retry (`1813-1823`):
+    let dead_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let anth_conn = Scenario::new();
+    std::fs::create_dir_all(anth_conn.home().join(".latte")).unwrap();
+    std::fs::write(
+        anth_conn.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"a/c",providers:{{a:{{type:"anthropic-messages",max_attempts:2,timeout_ms:500,models:["c"],endpoint:"http://127.0.0.1:{dead_port}",api_key:"ak"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let conn_err = anth_conn.output(&["--json", "run", "connect retry"], |_| {});
+    assert!(!conn_err.status.success());
+
+    // CLI argument & layered config validation edges (`lib.rs:125-145, 259-261, 326-336, 358-365, 826-836, 858, 913-915`
+    // and `latte-core/src/profile.rs:276-286`):
+    let val_scen = Scenario::new();
+    for bad_tui in [
+        &["tui", "--permission-mode"][..],
+        &["tui", "--permission-mode", "bogus"][..],
+        &["tui", "--unexpected-flag"][..],
+    ] {
+        assert_eq!(val_scen.output(bad_tui, |_| {}).status.code(), Some(2));
+    }
+    for bad_home in ["", "relative/latte-home"] {
+        let out = val_scen.output(&["--json", "list"], |cmd| {
+            cmd.env("LATTE_CODE_HOME", bad_home);
+        });
+        assert_eq!(out.status.code(), Some(2));
+    }
+    std::fs::create_dir_all(val_scen.home().join(".latte")).unwrap();
+    for bad_cfg in [
+        r"{version:1,session:{max_request_bytes:0}}",
+        r"{version:1,session:{provider_timeout_ms:0}}",
+        r"{version:1,session:{max_tool_rounds:0}}",
+        r"{version:1,session:{compaction:{enabled:true,max_summary_source_bytes:0}}}",
+        r"{version:1,session:{compaction:{enabled:true,trigger_ratio:101}}}",
+        r"{version:1,session:{compaction:{enabled:true,retain_ratio:81}}}",
+        r#"{version:1,session:{compaction:{enabled:true,mode:"invalid"}}}"#,
+        r"{version:1,verification:{argv:[]}}",
+    ] {
+        std::fs::write(val_scen.home().join(".latte/latte-code.jsonc"), bad_cfg).unwrap();
+        assert!(
+            !val_scen
+                .output(&["--json", "list"], |_| {})
+                .status
+                .success()
+        );
+    }
+    std::fs::write(
+        val_scen.home().join(".latte/latte-code.jsonc"),
+        r#"{version:1,default_provider:"old",approval_policy:"ask",permissions:{}}"#,
+    )
+    .unwrap();
+    assert!(
+        val_scen
+            .output(&["--json", "list"], |_| {})
+            .status
+            .success()
+    );
+
+    // External file->directory mutation between `WaitingPermission` and `allow: true`
+    // (`latte-engine/src/lib.rs:2792-2798` -> `Uncertain` -> `ReconciliationRequired`):
+    let swap_scen = Scenario::new();
+    std::fs::write(swap_scen.root().join("swap.txt"), "before\n").unwrap();
+    let swap_prov = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "r_sw",
+            "read_file",
+            &serde_json::json!({ "path": "swap.txt" }),
+        ),
+        ProviderReply::tool_call(
+            "e_sw",
+            "edit_file",
+            &serde_json::json!({ "path": "swap.txt", "before": "before", "after": "after" }),
+        ),
+    ]);
+    let swap_ep = swap_prov.endpoint();
+    std::fs::create_dir_all(swap_scen.home().join(".latte")).unwrap();
+    std::fs::write(
+        swap_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"o/m",providers:{{o:{{type:"openai-chat",max_attempts:1,models:["m"],endpoint:{swap_ep:?},api_key:"k"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let swap_srv = ServeChild::start(&swap_scen);
+    let swap_park = swap_scen.output(
+        &[
+            "--json",
+            "run",
+            "--server",
+            &format!("http://127.0.0.1:{}", swap_srv.port),
+            "--token",
+            &swap_srv.token,
+            "park swap",
+        ],
+        |_| {},
+    );
+    assert_eq!(swap_park.status.code(), Some(10));
+    let swap_snap = &json(&swap_park)["data"]["session"];
+    let swap_sid = swap_snap["session_id"].as_str().unwrap();
+    let swap_srev = swap_snap["revision"].as_u64().unwrap();
+    let swap_trev = swap_snap["pending"]["expected_turn_revision"]
+        .as_u64()
+        .unwrap();
+    let swap_req_id = swap_snap["pending"]["request_id"].as_str().unwrap();
+    std::fs::remove_file(swap_scen.root().join("swap.txt")).unwrap();
+    std::fs::create_dir(swap_scen.root().join("swap.txt")).unwrap();
+    let (perm_st, _) = swap_srv.request(
+        "POST",
+        &format!("/v1/sessions/{swap_sid}/permissions/{swap_req_id}"),
+        Some(&swap_srv.token),
+        Some(&serde_json::json!({
+            "expected_session_revision": swap_srev,
+            "expected_turn_revision": swap_trev,
+            "allow": true
+        })),
+        &[],
+    );
+    assert!(matches!(perm_st, 200 | 202 | 409 | 500));
+    assert!(super::support::wait_until(
+        std::time::Duration::from_secs(5),
+        || {
+            let (st, b) = swap_srv.request(
+                "GET",
+                &format!("/v1/sessions/{swap_sid}"),
+                Some(&swap_srv.token),
+                None,
+                &[],
+            );
+            st == 200 && b["snapshot"]["lifecycle"] == "reconciliation_required"
+        }
+    ));
+    drop(swap_srv);
 }

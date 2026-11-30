@@ -117,15 +117,6 @@ impl PermissionMode {
     }
 
     #[must_use]
-    pub const fn cli_name(self) -> &'static str {
-        match self {
-            Self::Ask => "ask",
-            Self::AutoEdit => "auto-edit",
-            Self::FullAuto => "full-auto",
-        }
-    }
-
-    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Ask => "Ask",
@@ -938,10 +929,6 @@ mod tests {
         assert_eq!(PermissionMode::Ask.as_str(), "ask");
         assert_eq!(PermissionMode::AutoEdit.as_str(), "auto_edit");
         assert_eq!(PermissionMode::FullAuto.as_str(), "full_auto");
-
-        assert_eq!(PermissionMode::Ask.cli_name(), "ask");
-        assert_eq!(PermissionMode::AutoEdit.cli_name(), "auto-edit");
-        assert_eq!(PermissionMode::FullAuto.cli_name(), "full-auto");
 
         assert_eq!(PermissionMode::Ask.label(), "Ask");
         assert_eq!(PermissionMode::AutoEdit.label(), "Auto-edit");

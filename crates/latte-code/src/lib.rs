@@ -703,10 +703,6 @@ impl latte_tui::session::SessionProjectionClient for HttpProjectionClient {
                 Err(error) => Err(error),
             };
         }
-        // Otherwise, look up by exact title on the server. The exact-title
-        // endpoint uses the engine's exact-title index rather than a capped
-        // substring search, so older matches are not truncated by pagination
-        // (the old in-process exact-title contract).
         self.block_on(
             self.handle
                 .find_sessions_by_exact_title(&self.workspace_id, query),
@@ -1353,6 +1349,23 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
             })
             .and_then(|entry| entry.get("binding").cloned())
     };
+    let perm_mode_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (perm_mode_tx, mut perm_mode_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(u64, SessionId, latte_core::PermissionMode, u64)>();
+    let perm_worker_handle = server_handle.clone();
+    let perm_worker_feedback = feedback_tx.clone();
+    let perm_mode_worker = tokio::spawn(async move {
+        while let Some((change_id, session_id, mode, seq)) = perm_mode_rx.recv().await {
+            let result = perm_worker_handle
+                .set_permission_mode_sequenced(&session_id, mode, Some(seq))
+                .await
+                .map_err(|error| error.to_string());
+            let _ =
+                perm_worker_feedback.send(latte_tui::session::SessionUiFeedback::permission_mode(
+                    change_id, session_id, mode, result,
+                ));
+        }
+    });
     let result = latte_tui::session::run_with_feedback_and_progress(
         &mut projection,
         startup,
@@ -1670,17 +1683,21 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                     mode,
                 } => {
                     if let Some(session_id) = session_id {
-                        let handle = server_handle.clone();
-                        let feedback = feedback_tx.clone();
-                        tokio::spawn(async move {
-                            let result = handle
-                                .set_permission_mode(&session_id, mode)
-                                .await
-                                .map_err(|error| error.to_string());
-                            let _ = feedback.send(SessionUiFeedback::permission_mode(
-                                change_id, session_id, mode, result,
-                            ));
-                        });
+                        let floor = latte_core::wall_time_ms().saturating_mul(1_000);
+                        let mut prev = perm_mode_seq.load(std::sync::atomic::Ordering::Relaxed);
+                        let seq = loop {
+                            let candidate = prev.saturating_add(1).max(floor);
+                            match perm_mode_seq.compare_exchange_weak(
+                                prev,
+                                candidate,
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::Relaxed,
+                            ) {
+                                Ok(_) => break candidate,
+                                Err(actual) => prev = actual,
+                            }
+                        };
+                        let _ = perm_mode_tx.send((change_id, session_id, mode, seq));
                     } else {
                         *current_permission_mode
                             .lock()
@@ -1701,6 +1718,12 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
         &feedback_rx,
         &progress_rx,
     );
+    // Drain any queued permission-mode updates before tearing down the server.
+    tokio::task::block_in_place(|| {
+        let _ = tokio::runtime::Handle::current().block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), perm_mode_worker).await
+        });
+    });
     // Abort the SSE bridge task first so its connection does not block
     // the embedded server's graceful shutdown.
     sse_task.abort();

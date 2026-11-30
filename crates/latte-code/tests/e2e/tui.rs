@@ -3148,3 +3148,326 @@ fn tui_compacted_projection_live_permission_mode_multiline_editor_and_sigint() {
     let (status, _) = pty.finish(Duration::from_secs(5));
     assert!(status.success());
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tui_constrained_implicit_entry_sequenced_mode_and_large_permission_diff() {
+    // 1. Implicit TUI entrypoint (`latte-code` with zero args in a constrained `80x16` PTY)
+    //    without a configured `default_model`: renders constrained welcome header, exercises
+    //    disabled slash notices (`/compact`, `/cancel`, `/sessions --bad`), multiline `Up`/`Down`
+    //    cursor movement in `apply_editor_key`, and unconfigured `Start` submission error!
+    let uncfg = Scenario::new();
+    std::fs::create_dir_all(uncfg.home().join(".latte")).unwrap();
+    std::fs::write(uncfg.home().join(".latte/latte-code.jsonc"), r"{version:1}").unwrap();
+    let mut uncfg_pty = PtySession::spawn_with_size(uncfg.command(&[]), 16, 80);
+    assert!(uncfg_pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    assert!(wait_for_screen_text(
+        &uncfg_pty,
+        16,
+        80,
+        "directory:",
+        Duration::from_secs(5)
+    ));
+
+    uncfg_pty.write(b"/compact\r");
+    assert!(wait_for_screen_text(
+        &uncfg_pty,
+        16,
+        80,
+        "requires an open saved session",
+        Duration::from_secs(5)
+    ));
+    uncfg_pty.write(b"\x1b[117;5u/cancel\r");
+    assert!(wait_for_screen_text(
+        &uncfg_pty,
+        16,
+        80,
+        "No active turn",
+        Duration::from_secs(5)
+    ));
+    uncfg_pty.write(b"\x1b[117;5u/sessions --bad\r");
+    assert!(wait_for_screen_text(
+        &uncfg_pty,
+        16,
+        80,
+        "current-workspace query",
+        Duration::from_secs(5)
+    ));
+    uncfg_pty.write(b"\x1b[117;5u");
+
+    uncfg_pty.write(b"\x1b[117;5u/refresh\r");
+    assert!(wait_for_screen_text(
+        &uncfg_pty,
+        16,
+        80,
+        "Not configured",
+        Duration::from_secs(5)
+    ));
+
+    // Multiline composer `Up` and `Down` arrow navigation, then `F5` (`\x1b[15~`) draft submit!
+    uncfg_pty.write(b"first-row");
+    uncfg_pty.write(SHIFT_ENTER);
+    uncfg_pty.write(b"second-row");
+    assert!(wait_for_screen_text(
+        &uncfg_pty,
+        16,
+        80,
+        "second-row",
+        Duration::from_secs(5)
+    ));
+    let before_ud = uncfg_pty.output().len();
+    uncfg_pty.write(b"\x1b[A\x1b[B");
+    assert!(uncfg_pty.wait_for_growth(before_ud, Duration::from_secs(5)));
+    let before_sub = uncfg_pty.output().len();
+    uncfg_pty.write(b"\x1b[15~\r");
+    let _ = uncfg_pty.wait_for_growth(before_sub, Duration::from_millis(500));
+    assert!(uncfg_pty.wait_for_visible_text("Not configured", Duration::from_secs(5)));
+    // Resize through `data_rows == 1` (`10x80`) and `data_rows == 2` (`12x80`) before exit:
+    let b_r1 = uncfg_pty.output().len();
+    uncfg_pty.resize(10, 80);
+    let _ = uncfg_pty.wait_for_growth(b_r1, Duration::from_secs(2));
+    let b_r2 = uncfg_pty.output().len();
+    uncfg_pty.resize(12, 80);
+    let _ = uncfg_pty.wait_for_growth(b_r2, Duration::from_secs(2));
+    uncfg_pty.write(F10);
+    assert!(uncfg_pty.finish(Duration::from_secs(5)).0.success());
+
+    // 2. Open an existing session by exact UUID (`/resume <sid>`) containing a multi-line
+    //    `completion` card (`render_message_lines` `TranscriptKind::Completion`), rapidly
+    //    toggle `/mode full-auto` -> `Shift+Tab` -> `/mode ask` through the serialized
+    //    sequenced worker, verify SQLite persists `"ask"`, and confirm the next 35-line
+    //    `write_file` parks on a truncated diff permission card (`… +N more lines`)!
+    let scen = Scenario::new();
+    let old_lines = (1..=10)
+        .map(|idx| format!("old line {idx:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(scen.root().join("large-diff.txt"), format!("{old_lines}\n")).unwrap();
+    let big_content = (1..=12)
+        .map(|idx| format!("diff line {idx:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prov = ScriptedProvider::start([
+        ProviderReply::completion("seeded session ready"),
+        ProviderReply::tool_call(
+            "r_large",
+            "read_file",
+            &serde_json::json!({ "path": "large-diff.txt" }),
+        ),
+        ProviderReply::tool_call(
+            "big_edit",
+            "edit_file",
+            &serde_json::json!({
+                "path": "large-diff.txt",
+                "before": old_lines,
+                "after": big_content
+            }),
+        ),
+        ProviderReply::input_request("ask-ml", "Provide two lines", false),
+        ProviderReply::completion("multiline input answered"),
+    ]);
+    scen.write_config_with_provider_fields(
+        prov.endpoint(),
+        r#"["/usr/bin/true"]"#,
+        ".latte/latte-code.db",
+        ",compatibility_input_request:true",
+    );
+    let seeded = scen.output(&["--json", "run", "seed exact session"], |cmd| {
+        cmd.env("TEST_OPENAI_KEY", "tui-seq-key");
+    });
+    assert!(seeded.status.success());
+    let sid = serde_json::from_slice::<serde_json::Value>(&seeded.stdout).unwrap()["data"]
+        ["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Append an orphan `completion` card (`turn_id: null` -> `render_message_lines`) and
+    // a `tool_result_elision` card so opening `/resume <sid>` renders both!
+    {
+        let jsonl_path = scen.session_files().remove(0);
+        let raw_jsonl = std::fs::read_to_string(&jsonl_path).unwrap();
+        let entries: Vec<serde_json::Value> = raw_jsonl
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let max_seq = entries
+            .iter()
+            .filter_map(|v| v["seq"].as_u64())
+            .max()
+            .unwrap();
+        let mut comp = entries.last().unwrap().clone();
+        comp["entry_id"] = serde_json::json!("01900000-0000-7000-8000-000000000aa1");
+        comp["seq"] = serde_json::json!(max_seq + 1);
+        comp["turn_id"] = serde_json::Value::Null;
+        comp["kind"] = serde_json::json!("completion");
+        comp["source_key"] = serde_json::json!("e2e-direct-completion");
+        comp["content"] =
+            serde_json::json!("completion summary row one\ncompletion summary row two");
+        comp["payload"] = serde_json::Value::Null;
+        let mut elis = comp.clone();
+        elis["entry_id"] = serde_json::json!("01900000-0000-7000-8000-000000000aa2");
+        elis["seq"] = serde_json::json!(max_seq + 2);
+        elis["kind"] = serde_json::json!("tool_result_elision");
+        elis["source_key"] = serde_json::json!("e2e-direct-elision");
+        elis["content"] = serde_json::json!("2 older tool results elided");
+        std::fs::write(
+            &jsonl_path,
+            format!(
+                "{raw_jsonl}{}\n{}\n",
+                serde_json::to_string(&comp).unwrap(),
+                serde_json::to_string(&elis).unwrap(),
+            ),
+        )
+        .unwrap();
+    }
+
+    let mut cmd = scen.command(&["tui"]);
+    cmd.env("TEST_OPENAI_KEY", "tui-seq-key");
+    let mut pty = PtySession::spawn_with_size(cmd, 28, 120);
+    assert!(pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    pty.write(format!("/resume {sid}\r").as_bytes());
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "completion summary row one",
+            Duration::from_secs(5)
+        ),
+        "expected rendered Completion card:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+
+    // Rename session, search via `/sessions <query>`, switch to `/new`, and reopen via `/sessions`!
+    pty.write(b"/rename exact-title-target\r");
+    assert!(wait_until(Duration::from_secs(5), || {
+        Connection::open(scen.database_path())
+            .and_then(|c| {
+                c.query_row::<String, _, _>(
+                    "SELECT title FROM sessions WHERE session_id=?1",
+                    [&sid],
+                    |r| r.get(0),
+                )
+            })
+            .is_ok_and(|t| t == "exact-title-target")
+    }));
+    pty.write(b"/sessions exact-title\r");
+    assert!(
+        wait_for_screen_text(&pty, 28, 120, "exact-title-target", Duration::from_secs(5)),
+        "expected session picker search hit:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    pty.write(b"\x1b");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Ask a follow-up",
+        Duration::from_secs(5)
+    ));
+    pty.write(b"/new\r");
+    assert!(
+        wait_for_screen_text(&pty, 28, 120, "New session draft", Duration::from_secs(5)),
+        "expected New session draft:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    pty.write(format!("/resume {sid}\r").as_bytes());
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "completion summary row one",
+            Duration::from_secs(5)
+        ),
+        "expected reopened session:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+
+    // Rapid burst: `/mode full-auto` -> `Shift+Tab` (`\x1b[Z`) -> `/mode ask`!
+    // The serialized worker must deliver monotonic sequences so `"ask"` wins durably.
+    pty.write(b"/mode full-auto\r\x1b[Z/mode ask\r");
+    assert!(wait_until(Duration::from_secs(5), || {
+        let Ok(conn) = Connection::open(scen.database_path()) else {
+            return false;
+        };
+        let Ok((mode, seq)) = conn.query_row::<(String, i64), _, _>(
+            "SELECT permission_mode, permission_mode_seq FROM sessions WHERE session_id=?1",
+            [&sid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ) else {
+            return false;
+        };
+        mode == "ask" && seq >= 3
+    }));
+
+    // Submit follow-up: must require approval (proving `ask` mode won) AND execute `more lines`!
+    pty.write(b"propose large write\r");
+    assert!(
+        wait_for_screen_text(&pty, 28, 120, "Edit file", Duration::from_secs(5)),
+        "expected Edit file permission card:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    assert_eq!(
+        std::fs::read_to_string(scen.root().join("large-diff.txt")).unwrap(),
+        format!("{old_lines}\n")
+    );
+    // Neither `Ctrl+P` nor `Enter` may open overlays or approve during `WaitingPermission`;
+    // only explicit `d` denies:
+    pty.write(b"\x1b[112;5u\r");
+    pty.write(b"d");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Permission denied",
+        Duration::from_secs(5)
+    ));
+    // Follow-up enters `WaitingInput` (`Provide two lines`), exercising `apply_editor_key` `Up`/`Down`!
+    pty.write(b"ask me multiline\r");
+    assert!(
+        wait_for_screen_text(&pty, 28, 120, "Provide two lines", Duration::from_secs(5)),
+        "screen after follow-up:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    pty.write(b"in-one");
+    pty.write(SHIFT_ENTER);
+    pty.write(b"in-two");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "in-two",
+        Duration::from_secs(5)
+    ));
+    pty.write(b"\x1b[A\x1b[B");
+    pty.write(ENTER);
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "multiline input answered",
+        Duration::from_secs(5)
+    ));
+    // Single-line composer `Up` x2 / `Down` prompt history recall (`1927-1952`):
+    pty.write(b"\x1b[A\x1b[A");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "propose large write",
+        Duration::from_secs(5)
+    ));
+    pty.write(b"\x1b[B");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "ask me multiline",
+        Duration::from_secs(5)
+    ));
+    pty.write(F10);
+    assert!(pty.finish(Duration::from_secs(5)).0.success());
+}

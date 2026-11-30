@@ -1004,25 +1004,20 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             }
             if let Some(pending) = model.pending_permission_mode.as_mut()
                 && pending.session_id == session_id
+                && change_id < pending.change_id
             {
-                if change_id < pending.change_id {
-                    model.last_settled_permission_mode_id = change_id;
-                    pending.rollback = mode;
-                    return Vec::new();
-                }
-                if change_id == pending.change_id {
-                    model.last_settled_permission_mode_id = change_id;
-                    model.pending_permission_mode = None;
-                    if let Some(session) = model
-                        .sessions
-                        .iter_mut()
-                        .find(|session| session.session_id == session_id)
-                    {
-                        session.permission_mode = mode;
-                    }
-                    sync_selected_permission_mode(model);
-                    return Vec::new();
-                }
+                model.last_settled_permission_mode_id = change_id;
+                pending.rollback = mode;
+                return Vec::new();
+            }
+            if model
+                .pending_permission_mode
+                .as_ref()
+                .is_some_and(|pending| {
+                    pending.session_id == session_id && pending.change_id == change_id
+                })
+            {
+                model.pending_permission_mode = None;
             }
             model.last_settled_permission_mode_id = change_id;
             if let Some(session) = model

@@ -125,7 +125,7 @@ server-client-integration 三个阶段合并后，HTTP+SSE 成为唯一的前端
 新增端点直接按类型化 DTO 落地：
 
 - `POST /v1/sessions/{id}/compact` → `CompactSessionResponse { snapshot: SessionSnapshot, state: ManualCompactionState }`（空闲手动压缩，见 [context-design.md](context-design.md) §4.7；`state` 为 `compacted { tier, revision }` 或 `nothing_to_compact { reason }`，空态是 200 而非错误；非空闲/版本冲突返回 409，未知 session 返回 404）
-- `POST /v1/sessions/{id}/permission-mode`，请求体 `SetPermissionModeRequest { permission_mode: PermissionMode }` → `PermissionModeResponse { session_id: String, permission_mode: PermissionMode }`（持久更新指定会话的权限姿态 `ask` / `auto_edit` / `full_auto`，并同步反映在 `SessionSnapshot.permission_mode` 增量字段中；未知 session 返回 404）
+- `POST /v1/sessions/{id}/permission-mode`，请求体 `SetPermissionModeRequest { permission_mode: PermissionMode, sequence: Option<u64> }` → `PermissionModeResponse { session_id: String, permission_mode: PermissionMode }`（持久更新指定会话的权限姿态 `ask` / `auto_edit` / `full_auto`，并同步反映在 `SessionSnapshot.permission_mode` 增量字段中；携带 `sequence` 时若不高于当前已持久化的 `permission_mode_seq` 则返回 409 `conflict` 以拒绝乱序旧请求；未知 session 返回 404）
 - `POST /v1/sessions/{id}/reminder`，请求体 `ArmReminderRequest { text: String }` → `ReminderResponse { session_id: String, bytes: u64 }`（装填一次性、非持久的 `<system-reminder>` 槽，见 [context-design.md](context-design.md) §4.8；`bytes` 为脱敏后 UTF-8 字节数。仅 `Ready` 会话可装填：非空闲返回 409 并回带 `current_revision`；空文本/超 4096 字节/坏 body 返回 400 `rejected`；未知 session 返回 404。装填值只保存在进程内存中，被下一次 turn 构建消费一次，不进 transcript，重启即失；无对应 CLI 命令）
 
 ## 4. 错误契约

@@ -1,3 +1,5 @@
+mod engine_contracts;
+
 use latte_core::{
     CompletionPolicy, Evidence, FailureCode, Handoff, IdSource, PendingInput, PendingPermission,
     Retryability, SessionCommand, SessionCommandEnvelope, SessionCommandId, SessionLifecycle,

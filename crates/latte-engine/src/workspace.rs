@@ -41,13 +41,13 @@ pub(crate) struct FileIdentity {
 }
 
 pub(crate) fn is_protected_vcs_component(name: &str) -> bool {
-    if name.eq_ignore_ascii_case(".git") {
+    let bytes = name.as_bytes();
+    if bytes.eq_ignore_ascii_case(b".git") {
         return true;
     }
-    if name.len() > 4 && name[..4].eq_ignore_ascii_case("git~") {
-        return name[4..].bytes().all(|b| b.is_ascii_digit());
-    }
-    false
+    bytes.len() > 4
+        && bytes[..4].eq_ignore_ascii_case(b"git~")
+        && bytes[4..].iter().all(u8::is_ascii_digit)
 }
 
 impl WorkspacePath {
@@ -330,7 +330,18 @@ mod tests {
         workspace
             .atomic_replace(".github/workflows/ci.yml", b"name: ci\n", true)
             .unwrap();
+        workspace
+            .atomic_replace("文档/说明.md", "# 中文目录\n".as_bytes(), true)
+            .unwrap();
+        workspace
+            .atomic_replace("git~draft/notes.md", b"not-short-name\n", true)
+            .unwrap();
         assert!(root.path().join(".gitignore").is_file());
         assert!(root.path().join(".github/workflows/ci.yml").is_file());
+        assert_eq!(
+            fs::read_to_string(root.path().join("文档/说明.md")).unwrap(),
+            "# 中文目录\n"
+        );
+        assert!(root.path().join("git~draft/notes.md").is_file());
     }
 }

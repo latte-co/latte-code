@@ -23,6 +23,7 @@ pub const REVERSE_TO_SCHEMA_12_SQL: &str = r"
     PRAGMA legacy_alter_table=OFF;
     -- Undo schema 16 first.
     ALTER TABLE sessions DROP COLUMN permission_mode;
+    ALTER TABLE sessions DROP COLUMN permission_mode_seq;
     ALTER TABLE sessions DROP COLUMN create_command_id;
     ALTER TABLE sessions DROP COLUMN create_command_digest;
     ALTER TABLE turn_baselines DROP COLUMN captured;

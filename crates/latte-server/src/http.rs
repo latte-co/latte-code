@@ -351,6 +351,8 @@ pub struct FollowUpRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SetPermissionModeRequest {
     pub permission_mode: latte_core::PermissionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -620,18 +622,31 @@ async fn create_session_owned(
     // 202 after the runtime signals the submission is durably accepted.
     let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        if let Err(error) = runtime
-            .start_accepted_with_mode(
-                session_id,
-                command_id,
-                prompt,
-                binding,
-                focus.as_deref(),
-                permission_mode,
-                accept_tx,
-            )
-            .await
-        {
+        let outcome = if permission_mode.is_some() {
+            runtime
+                .start_accepted_with_mode(
+                    session_id,
+                    command_id,
+                    prompt,
+                    binding,
+                    focus.as_deref(),
+                    permission_mode,
+                    accept_tx,
+                )
+                .await
+        } else {
+            runtime
+                .start_accepted(
+                    session_id,
+                    command_id,
+                    prompt,
+                    binding,
+                    focus.as_deref(),
+                    accept_tx,
+                )
+                .await
+        };
+        if let Err(error) = outcome {
             warn!("session {session_id} background turn failed: {error}");
         }
     });
@@ -950,17 +965,23 @@ async fn follow_up_owned(
 
     let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        if let Err(error) = runtime
-            .follow_up_accepted_with_mode(
-                session_id,
-                command_id,
-                expected,
-                prompt,
-                permission_mode,
-                accept_tx,
-            )
-            .await
-        {
+        let outcome = if permission_mode.is_some() {
+            runtime
+                .follow_up_accepted_with_mode(
+                    session_id,
+                    command_id,
+                    expected,
+                    prompt,
+                    permission_mode,
+                    accept_tx,
+                )
+                .await
+        } else {
+            runtime
+                .follow_up_accepted(session_id, command_id, expected, prompt, accept_tx)
+                .await
+        };
+        if let Err(error) = outcome {
             warn!("session {session_id} background follow-up failed: {error}");
         }
     });
@@ -996,11 +1017,15 @@ async fn set_permission_mode(
     let workspace = lookup_workspace(&state, session_id).await?;
     let snapshot = workspace
         .runtime
-        .set_permission_mode_checked(session_id, req.permission_mode)
+        .set_permission_mode_sequenced(session_id, req.permission_mode, req.sequence)
         .map_err(|error| match error {
             SessionRuntimeError::Storage(latte_engine::StorageError::SessionNotFound(_)) => {
                 not_found("session not found")
             }
+            SessionRuntimeError::Storage(latte_engine::StorageError::StaleSessionRevision {
+                actual,
+                ..
+            }) => conflict("stale permission mode update", Some(actual)),
             other => failed(&format!("failed to update permission mode: {other}")),
         })?;
     let _ = workspace.event_tx.send(ServerEvent::SessionChanged {
@@ -5311,5 +5336,32 @@ mod tests {
         let (_, snap_after_mode) =
             call(&state, "GET", &format!("/v1/sessions/{sid_str}"), None).await;
         assert_eq!(snap_after_mode["snapshot"]["permission_mode"], "auto_edit");
+
+        // Out-of-order sequenced permission-mode writes: user toggles `full_auto`
+        // (seq 10) then back to `ask` (seq 20), and server receives seq 20 BEFORE
+        // seq 10. Seq 10 MUST be rejected with 409 Conflict, leaving `ask` intact!
+        let (seq20_status, seq20_body) = call(
+            &state,
+            "POST",
+            &format!("/v1/sessions/{sid_str}/permission-mode"),
+            Some(serde_json::json!({ "permission_mode": "ask", "sequence": 20 })),
+        )
+        .await;
+        assert_eq!(seq20_status, StatusCode::OK);
+        assert_eq!(seq20_body["permission_mode"], "ask");
+
+        let (seq10_status, seq10_body) = call(
+            &state,
+            "POST",
+            &format!("/v1/sessions/{sid_str}/permission-mode"),
+            Some(serde_json::json!({ "permission_mode": "full_auto", "sequence": 10 })),
+        )
+        .await;
+        assert_eq!(seq10_status, StatusCode::CONFLICT, "{seq10_body}");
+        assert_eq!(seq10_body["error"]["current_revision"], 20);
+
+        let (_, snap_after_ooo) =
+            call(&state, "GET", &format!("/v1/sessions/{sid_str}"), None).await;
+        assert_eq!(snap_after_ooo["snapshot"]["permission_mode"], "ask");
     }
 }

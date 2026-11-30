@@ -753,15 +753,20 @@ impl EngineHandle {
         &self.project_key
     }
 
-    /// Durably updates the permission posture of an existing local session and
-    /// returns its refreshed authoritative snapshot.
-    pub fn set_session_permission_mode_v2(
+    /// Durably updates the permission posture of an existing local session with
+    /// an optional monotonic sequence fence (`sequence <= current` rejects with
+    /// [`StorageError::StaleSessionRevision`] without overwriting newer writes).
+    pub fn set_session_permission_mode_sequenced_v2(
         &self,
         session_id: SessionId,
         mode: latte_core::PermissionMode,
+        sequence: Option<u64>,
     ) -> Result<SessionSnapshot, StorageError> {
         self.require_local_session(session_id)?;
-        if !self.storage.set_session_permission_mode(session_id, mode)? {
+        if !self
+            .storage
+            .set_session_permission_mode_sequenced(session_id, mode, sequence)?
+        {
             return Err(StorageError::SessionNotFound(session_id));
         }
         self.session_snapshot_tail_v2(session_id, 500)
@@ -817,36 +822,17 @@ impl EngineHandle {
         store: &conversation::ConversationStore,
     ) -> Result<(), StorageError> {
         let now_ms = wall_now_ms();
-        let mut to_rebuild = Vec::new();
-        let mut overrides = std::collections::BTreeMap::new();
-        for record in self
-            .storage
-            .materializing_sessions_for_workspace(workspace_root, now_ms)?
-        {
-            let session_id = record.session_id;
-            match store
-                .inspect_for_materializing(session_id)
-                .map_err(StorageError::InvalidData)?
-            {
-                Some(doc) => {
-                    overrides.insert(session_id, record);
-                    to_rebuild.push(doc);
-                }
-                None => {
-                    self.storage.delete_materializing_session(session_id)?;
-                }
-            }
-        }
+        self.reconcile_expired_materializing_for_bucket(workspace_root, store, now_ms, false)?;
         let known = self.storage.all_session_ids()?;
         let orphans = store
             .scan_orphans(&known)
             .map_err(StorageError::InvalidData)?;
-        to_rebuild.extend(orphans);
-        if !to_rebuild.is_empty() {
+        if !orphans.is_empty() {
+            let empty_overrides = std::collections::BTreeMap::new();
             self.storage.rebuild_sessions_from_jsonl(
                 workspace_root,
-                &to_rebuild,
-                &overrides,
+                &orphans,
+                &empty_overrides,
                 now_ms,
             )?;
         }
@@ -860,6 +846,67 @@ impl EngineHandle {
                 session_id,
                 created_at_ms,
             )?;
+        }
+        Ok(())
+    }
+
+    fn reconcile_expired_materializing_for_bucket(
+        &self,
+        workspace_root: &str,
+        store: &conversation::ConversationStore,
+        now_ms: u64,
+        emit_events: bool,
+    ) -> Result<(), StorageError> {
+        for record in self
+            .storage
+            .materializing_sessions_for_workspace(workspace_root, now_ms)?
+        {
+            let session_id = record.session_id;
+            match store
+                .inspect_for_materializing(session_id)
+                .map_err(StorageError::InvalidData)?
+            {
+                Some(doc) => {
+                    let mut overrides = std::collections::BTreeMap::new();
+                    overrides.insert(session_id, record);
+                    match self.storage.rebuild_sessions_from_jsonl(
+                        workspace_root,
+                        std::slice::from_ref(&doc),
+                        &overrides,
+                        now_ms,
+                    ) {
+                        Ok(rebuilt) if rebuilt > 0 && emit_events => {
+                            if let Ok(snapshot) = self.session_snapshot_tail_v2(session_id, 500) {
+                                let _ = self.session_events.send(SessionEventEnvelope {
+                                    protocol_version: latte_core::SESSION_PROTOCOL_VERSION,
+                                    event_id: latte_core::SessionEventId::from_uuid(
+                                        uuid::Uuid::now_v7(),
+                                    ),
+                                    session_id,
+                                    session_revision: snapshot.session_revision,
+                                    sequence: snapshot.sequence,
+                                    event: latte_core::SessionEvent::LifecycleChanged {
+                                        lifecycle: snapshot.lifecycle,
+                                        turn_id: snapshot.latest_turn_id,
+                                    },
+                                });
+                            }
+                        }
+                        Ok(_) | Err(StorageError::EngineUnavailable) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                None => {
+                    match self.storage.delete_expired_materializing_session(
+                        session_id,
+                        record.observed_lease.as_ref(),
+                        now_ms,
+                    ) {
+                        Ok(_) | Err(StorageError::EngineUnavailable) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1425,14 +1472,20 @@ impl EngineHandle {
                     ));
                 }
                 storage::BeginMaterializingOutcome::Prepared(prepared) => {
+                    #[cfg(test)]
+                    self.turn_completion_hook(10);
                     if let Err(error) = store.sync(
                         session_id,
                         now_ms,
                         std::slice::from_ref(&prepared.user_entry),
                     ) {
-                        let _ = self.storage.delete_materializing_session(session_id);
+                        let _ = self
+                            .storage
+                            .abort_materializing_session_for_owner(session_id, lease);
                         return Err(StorageError::InvalidData(error));
                     }
+                    #[cfg(test)]
+                    self.turn_completion_hook(11);
                     let (_, session_event) = self.storage.activate_materializing_session_v2(
                         command_id,
                         &prepared.command_digest,
@@ -1507,7 +1560,7 @@ impl EngineHandle {
     }
 
     /// Mode-aware pre-acquire durable dedup lookup for a session-create command.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn lookup_create_replay_with_mode(
         &self,
         command_id: &latte_core::SessionCommandId,
@@ -1528,7 +1581,7 @@ impl EngineHandle {
         )? {
             return Ok(Some(snapshot));
         }
-        let Some(record) = self.storage.lookup_materializing_create_command(
+        let Some(_) = self.storage.lookup_materializing_create_command(
             command_id,
             session_id,
             &self.workspace_root,
@@ -1554,6 +1607,34 @@ impl EngineHandle {
                 return Ok(Some(snapshot));
             }
         }
+        let now_ms = wall_now_ms();
+        let Some(record) = self.storage.lookup_materializing_create_command(
+            command_id,
+            session_id,
+            &self.workspace_root,
+            prompt,
+            binding,
+            focus,
+            permission_mode,
+        )?
+        else {
+            return self.storage.lookup_create_replay_with_mode(
+                command_id,
+                session_id,
+                &self.workspace_root,
+                prompt,
+                binding,
+                focus,
+                permission_mode,
+            );
+        };
+        if record
+            .observed_lease
+            .as_ref()
+            .is_some_and(|lease| lease.expires_at_ms > now_ms)
+        {
+            return Err(StorageError::EngineUnavailable);
+        }
         if let Some(store) = &self.conversation_store
             && let Some(doc) = store
                 .inspect_for_materializing(session_id)
@@ -1565,7 +1646,7 @@ impl EngineHandle {
                 &self.workspace_root,
                 std::slice::from_ref(&doc),
                 &overrides,
-                wall_now_ms(),
+                now_ms,
             )?;
             return self.storage.lookup_create_replay_with_mode(
                 command_id,
@@ -1577,8 +1658,12 @@ impl EngineHandle {
                 permission_mode,
             );
         }
-        self.storage
-            .discard_crashed_materializing_session(session_id, command_id)?;
+        self.storage.discard_crashed_materializing_session(
+            session_id,
+            command_id,
+            record.observed_lease.as_ref(),
+            now_ms,
+        )?;
         self.storage.lookup_create_replay_with_mode(
             command_id,
             session_id,
@@ -1797,12 +1882,21 @@ impl EngineHandle {
     /// committed session event so connected SSE clients wake and refetch.
     /// Called periodically by the server's recovery sweeper.
     pub fn recover_expired_leases(&self) -> Result<(), StorageError> {
-        let recovered = self.storage.recover_at(crate::wall_now_ms())?;
+        let now_ms = crate::wall_now_ms();
+        let recovered = self.storage.recover_at(now_ms)?;
         for response in recovered {
             self.sync_session_conversation(response.snapshot.session_id)?;
             let _ = self
                 .session_events
                 .send(response.session_event.envelope.clone());
+        }
+        if let Some(store) = &self.conversation_store {
+            self.reconcile_expired_materializing_for_bucket(
+                &self.workspace_root,
+                store,
+                now_ms,
+                true,
+            )?;
         }
         Ok(())
     }
@@ -7075,7 +7169,11 @@ mod tool_effect_tests {
 
         // Switch session to AutoEdit: write_file becomes Allow (no Ask), creating nested parent dirs.
         engine
-            .set_session_permission_mode_v2(session_id, latte_core::PermissionMode::AutoEdit)
+            .set_session_permission_mode_sequenced_v2(
+                session_id,
+                latte_core::PermissionMode::AutoEdit,
+                None,
+            )
             .unwrap();
         assert_eq!(
             engine.session_permission_mode(session_id),
@@ -7177,7 +7275,11 @@ mod tool_effect_tests {
 
         // FullAuto promotes process shell Ask -> Allow as well.
         engine
-            .set_session_permission_mode_v2(session_id, latte_core::PermissionMode::FullAuto)
+            .set_session_permission_mode_sequenced_v2(
+                session_id,
+                latte_core::PermissionMode::FullAuto,
+                None,
+            )
             .unwrap();
         #[cfg(unix)]
         {
@@ -8073,7 +8175,7 @@ mod tool_effect_tests {
 
         // Process B switches the session to Ask without holding the lease.
         let updated = engine_b
-            .set_session_permission_mode_v2(sid, latte_core::PermissionMode::Ask)
+            .set_session_permission_mode_sequenced_v2(sid, latte_core::PermissionMode::Ask, None)
             .unwrap();
         assert_eq!(updated.permission_mode, latte_core::PermissionMode::Ask);
         assert_eq!(
@@ -8108,7 +8210,11 @@ mod tool_effect_tests {
 
         // `.git/config` write_file is rejected before PrepareEffect in every mode!
         engine_b
-            .set_session_permission_mode_v2(sid, latte_core::PermissionMode::FullAuto)
+            .set_session_permission_mode_sequenced_v2(
+                sid,
+                latte_core::PermissionMode::FullAuto,
+                None,
+            )
             .unwrap();
         let git_sid = SessionId::from_uuid(ids.next_uuid_v7());
         let git_tid = TurnId::from_uuid(ids.next_uuid_v7());
@@ -8152,15 +8258,92 @@ mod tool_effect_tests {
             Err(StorageError::InvalidData(_))
         ));
 
-        // 3. Crashed `materializing` session retried within the 60s lease TTL:
-        //    (a) fileless crash -> lookup clears orphaned row + dead lease (`Ok(None)`),
-        //        allowing immediate lease acquisition and creation without 409!
+        // 3. Live creator paused > 50ms between Phase 1 and Phase 2 (both before and
+        //    after `.jsonl` sync) MUST keep its lease while Engine B receives a
+        //    retryable `StorageError::EngineUnavailable` (`409`).
+        for pause_stage in [10u8, 11u8] {
+            let live_sid = SessionId::from_uuid(ids.next_uuid_v7());
+            let live_tid = TurnId::from_uuid(ids.next_uuid_v7());
+            let live_cmd = latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7());
+            let reached = Arc::new(std::sync::Barrier::new(2));
+            let release = Arc::new(std::sync::Barrier::new(2));
+            let reached_hook = Arc::clone(&reached);
+            let release_hook = Arc::clone(&release);
+            engine_a.set_completion_hook(move |stage| {
+                if stage == pause_stage {
+                    reached_hook.wait();
+                    release_hook.wait();
+                }
+            });
+            let creator_engine = engine_a.clone();
+            let creator_binding = binding.clone();
+            let creator_cmd = live_cmd;
+            let creator_handle = std::thread::spawn(move || {
+                let now = wall_now_ms();
+                let lease = creator_engine
+                    .acquire_session_lease(live_sid, now, 60_000)
+                    .unwrap();
+                let outcome = creator_engine.create_started_session_v2_with_mode(
+                    &creator_cmd,
+                    live_sid,
+                    live_tid,
+                    creator_binding,
+                    "live creator paused",
+                    Some(latte_core::PermissionMode::AutoEdit),
+                    &lease,
+                    now,
+                    None,
+                )?;
+                creator_engine.release_lease(&lease)?;
+                Ok::<_, StorageError>(outcome)
+            });
+
+            reached.wait();
+            assert!(matches!(
+                engine_b.lookup_create_replay_with_mode(
+                    &live_cmd,
+                    live_sid,
+                    "mismatched prompt",
+                    &binding,
+                    None,
+                    Some(latte_core::PermissionMode::AutoEdit),
+                ),
+                Err(StorageError::SessionCommandReplayMismatch)
+            ));
+            assert!(
+                matches!(
+                    engine_b.lookup_create_replay_with_mode(
+                        &live_cmd,
+                        live_sid,
+                        "live creator paused",
+                        &binding,
+                        None,
+                        Some(latte_core::PermissionMode::AutoEdit),
+                    ),
+                    Err(StorageError::EngineUnavailable)
+                ),
+                "stage {pause_stage}: retry during live lease must return EngineUnavailable"
+            );
+            release.wait();
+
+            let created = creator_handle.join().unwrap().unwrap();
+            assert!(
+                matches!(created, latte_core::CreateOutcome::Created(ref s) if s.session_id == live_sid),
+                "stage {pause_stage}: original live creator must finish activation intact"
+            );
+            engine_a.set_completion_hook(|_| {});
+        }
+
+        // 4. Once a crashed creator's lease HAS expired (`expires_at_ms <= now_ms`),
+        //    in-transaction lease + fencing-token verification reclaims it cleanly,
+        //    rejects stale observed fencing tokens, and `recover_expired_leases` sweeps
+        //    expired `materializing` rows automatically.
         let now = wall_now_ms();
         let fileless_sid = SessionId::from_uuid(ids.next_uuid_v7());
         let fileless_tid = TurnId::from_uuid(ids.next_uuid_v7());
         let fileless_cmd = latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7());
-        let dead_lease_1 = engine_a
-            .acquire_session_lease(fileless_sid, now, 60_000)
+        let expired_lease_1 = engine_a
+            .acquire_session_lease(fileless_sid, now.saturating_sub(5_000), 1_000)
             .unwrap();
         engine_a
             .storage
@@ -8170,31 +8353,35 @@ mod tool_effect_tests {
                 fileless_tid,
                 &binding,
                 &engine_a.workspace_root,
-                "retry within 60s fileless",
+                "retry after lease expiry fileless",
                 Some(latte_core::PermissionMode::AutoEdit),
                 latte_core::PermissionMode::AutoEdit,
-                &dead_lease_1,
-                now,
+                &expired_lease_1,
+                now.saturating_sub(5_000),
                 None,
             )
             .unwrap();
+        // Stale fencing-token observation must fail closed inside the write transaction.
+        let stale_obs = storage::ObservedLease {
+            owner: expired_lease_1.owner().to_owned(),
+            fencing_token: expired_lease_1.fencing_token() + 99,
+            expires_at_ms: expired_lease_1.expires_at_ms(),
+        };
         assert!(matches!(
-            engine_b.lookup_create_replay_with_mode(
-                &fileless_cmd,
+            engine_b.storage.discard_crashed_materializing_session(
                 fileless_sid,
-                "mismatched prompt",
-                &binding,
-                None,
-                Some(latte_core::PermissionMode::AutoEdit),
+                &fileless_cmd,
+                Some(&stale_obs),
+                wall_now_ms(),
             ),
-            Err(StorageError::SessionCommandReplayMismatch)
+            Err(StorageError::EngineUnavailable)
         ));
         assert!(
             engine_b
                 .lookup_create_replay_with_mode(
                     &fileless_cmd,
                     fileless_sid,
-                    "retry within 60s fileless",
+                    "retry after lease expiry fileless",
                     &binding,
                     None,
                     Some(latte_core::PermissionMode::AutoEdit),
@@ -8203,30 +8390,31 @@ mod tool_effect_tests {
                 .is_none()
         );
         let retry_lease = engine_b
-            .acquire_session_lease(fileless_sid, now + 100, 60_000)
-            .expect("dead lease must be cleared so immediate retry succeeds");
+            .acquire_session_lease(fileless_sid, wall_now_ms(), 60_000)
+            .expect("expired lease must be cleared so retry succeeds");
         let retried = engine_b
             .create_started_session_v2_with_mode(
                 &fileless_cmd,
                 fileless_sid,
                 TurnId::from_uuid(ids.next_uuid_v7()),
                 binding.clone(),
-                "retry within 60s fileless",
+                "retry after lease expiry fileless",
                 Some(latte_core::PermissionMode::AutoEdit),
                 &retry_lease,
-                now + 101,
+                wall_now_ms(),
                 None,
             )
             .unwrap();
         assert!(matches!(retried, latte_core::CreateOutcome::Created(_)));
+        engine_b.release_lease(&retry_lease).unwrap();
 
-        //    (b) `.jsonl`-backed crash within 60s lease -> lookup promotes and returns
-        //        `Some(snapshot)` AND clears dead lease so immediate follow-up lease succeeds!
+        // `.jsonl`-backed expired `materializing` row swept by `recover_expired_leases()`
+        // and replayed via `lookup_create_replay_with_mode`.
         let jsonl_sid = SessionId::from_uuid(ids.next_uuid_v7());
         let jsonl_tid = TurnId::from_uuid(ids.next_uuid_v7());
         let jsonl_cmd = latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7());
-        let dead_lease_2 = engine_a
-            .acquire_session_lease(jsonl_sid, now, 60_000)
+        let expired_lease_2 = engine_a
+            .acquire_session_lease(jsonl_sid, now.saturating_sub(5_000), 1_000)
             .unwrap();
         let prepared_jsonl = match engine_a
             .storage
@@ -8236,11 +8424,11 @@ mod tool_effect_tests {
                 jsonl_tid,
                 &binding,
                 &engine_a.workspace_root,
-                "retry within 60s jsonl",
+                "sweeper promotes expired jsonl",
                 Some(latte_core::PermissionMode::FullAuto),
                 latte_core::PermissionMode::FullAuto,
-                &dead_lease_2,
-                now,
+                &expired_lease_2,
+                now.saturating_sub(5_000),
                 None,
             )
             .unwrap()
@@ -8254,28 +8442,30 @@ mod tool_effect_tests {
             .unwrap()
             .sync(
                 jsonl_sid,
-                now,
+                now.saturating_sub(5_000),
                 std::slice::from_ref(&prepared_jsonl.user_entry),
             )
             .unwrap();
+        engine_b.recover_expired_leases().unwrap();
         let promoted_replay = engine_b
             .lookup_create_replay_with_mode(
                 &jsonl_cmd,
                 jsonl_sid,
-                "retry within 60s jsonl",
+                "sweeper promotes expired jsonl",
                 &binding,
                 None,
                 Some(latte_core::PermissionMode::FullAuto),
             )
             .unwrap()
-            .expect("jsonl-backed materializing crash within 60s must promote and replay");
+            .expect("swept expired jsonl-backed materializing session must replay");
         assert_eq!(promoted_replay.session_id, jsonl_sid);
         assert_eq!(
             promoted_replay.permission_mode,
             latte_core::PermissionMode::FullAuto
         );
-        engine_b
-            .acquire_session_lease(jsonl_sid, now + 200, 60_000)
-            .expect("promoting crashed materializing row must clear its dead lease");
+        let check_lease = engine_b
+            .acquire_session_lease(jsonl_sid, wall_now_ms(), 60_000)
+            .expect("promoting expired materializing row must clear its expired lease");
+        engine_b.release_lease(&check_lease).unwrap();
     }
 }

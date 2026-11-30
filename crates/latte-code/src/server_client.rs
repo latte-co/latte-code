@@ -861,16 +861,34 @@ pub async fn run_session_with_mode(
     };
     let session_id = SessionId::from_uuid(Uuid::now_v7());
     let command_id = SessionCommandId::from_uuid(Uuid::now_v7());
+    let create_fut = async {
+        if permission_mode.is_some() {
+            server
+                .create_session_with_mode(
+                    &workspace_id,
+                    session_id,
+                    command_id,
+                    prompt,
+                    focus,
+                    &binding,
+                    permission_mode,
+                )
+                .await
+        } else {
+            server
+                .create_session(
+                    &workspace_id,
+                    session_id,
+                    command_id,
+                    prompt,
+                    focus,
+                    &binding,
+                )
+                .await
+        }
+    };
     tokio::select! {
-        result = server.create_session_with_mode(
-            &workspace_id,
-            session_id,
-            command_id,
-            prompt,
-            focus,
-            &binding,
-            permission_mode,
-        ) => result?,
+        result = create_fut => result?,
         () = &mut cancel => {
             // The session may have been created server-side even though the
             // response hasn't arrived; best-effort cancel to avoid leaving
@@ -919,14 +937,25 @@ pub async fn resume_session_with_mode(
     // this resume reuses it, so a crash-safe retry replays the acceptance
     // instead of appending a duplicate turn.
     let command_id = SessionCommandId::from_uuid(Uuid::now_v7());
+    let follow_fut = async {
+        if permission_mode.is_some() {
+            server
+                .follow_up_with_mode(
+                    &session_id,
+                    &command_id,
+                    snapshot.session_revision,
+                    prompt,
+                    permission_mode,
+                )
+                .await
+        } else {
+            server
+                .follow_up(&session_id, &command_id, snapshot.session_revision, prompt)
+                .await
+        }
+    };
     let (_, event_workspace_id) = tokio::select! {
-        result = server.follow_up_with_mode(
-            &session_id,
-            &command_id,
-            snapshot.session_revision,
-            prompt,
-            permission_mode,
-        ) => result?,
+        result = follow_fut => result?,
         () = &mut cancel => return Ok(cancel_session(server, &session_id).await),
     };
     observe_session(
@@ -1475,15 +1504,23 @@ impl ServerHandle {
             })
     }
 
-    /// Updates a session's in-memory permission mode on the server.
-    pub async fn set_permission_mode(
+    /// Updates a session's durable permission mode with an optional monotonic
+    /// sequence fence so out-of-order requests cannot overwrite a newer mode.
+    pub async fn set_permission_mode_sequenced(
         &self,
         session_id: &SessionId,
         permission_mode: latte_core::PermissionMode,
+        sequence: Option<u64>,
     ) -> Result<(), ClientError> {
+        let mut body = json!({ "permission_mode": permission_mode });
+        if let Some(seq) = sequence
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("sequence".into(), json!(seq));
+        }
         self.post(
             &format!("/v1/sessions/{session_id}/permission-mode"),
-            json!({ "permission_mode": permission_mode }),
+            body,
             None,
         )
         .await?;
