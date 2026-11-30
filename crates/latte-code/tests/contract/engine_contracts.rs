@@ -1,3 +1,5 @@
+#![cfg_attr(not(unix), allow(unused_imports, dead_code))]
+
 use latte_core::{
     Handoff, IdSource, SessionCommandId, SessionId, SessionProviderBinding, SystemIdSource,
     TranscriptKind,
