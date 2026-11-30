@@ -1522,9 +1522,9 @@ fn final_binary_git_diff_deny_globs_fsmonitor_symlink_head_and_empty_workspace_v
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
 fn final_binary_git_diff_neutralizes_repo_filters_and_cjk_paths_work_without_panic() {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::process::Stdio;
 
@@ -1787,6 +1787,28 @@ fn final_binary_git_diff_neutralizes_repo_filters_and_cjk_paths_work_without_pan
         banner.contains("latte-code server listening on http://"),
         "{banner}"
     );
+    let srv_addr = banner
+        .split("http://")
+        .nth(1)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim();
+    assert!(super::support::wait_until(
+        std::time::Duration::from_secs(5),
+        || {
+            let Ok(mut sock) = std::net::TcpStream::connect(srv_addr) else {
+                return false;
+            };
+            let _ = sock.write_all(
+                b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+            let mut buf = String::new();
+            let _ = sock.read_to_string(&mut buf);
+            buf.starts_with("HTTP/1.1 ")
+        }
+    ));
     let _ = nix::sys::signal::killpg(
         nix::unistd::Pid::from_raw(pgid),
         nix::sys::signal::Signal::SIGTERM,
@@ -1879,4 +1901,118 @@ fn final_binary_git_diff_neutralizes_repo_filters_and_cjk_paths_work_without_pan
         second_req_text.contains("worktree v2"),
         "expected unborn-HEAD index diff patch in {second_req_text}"
     );
+
+    // 6. `single_file_manifest_digest` symlink / directory / missing branches (`tools.rs:417-425`)
+    //    when a file-tool-only turn enters `complete_session_verified`!
+    let sf_ws = Scenario::new();
+    let sf_prov = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "w_sym",
+            "write_file",
+            &serde_json::json!({ "path": "f_sym.txt", "content": "a\n", "create_intent": true }),
+        ),
+        ProviderReply::tool_call(
+            "w_dir",
+            "write_file",
+            &serde_json::json!({ "path": "f_dir.txt", "content": "b\n", "create_intent": true }),
+        ),
+        ProviderReply::tool_call(
+            "w_del",
+            "write_file",
+            &serde_json::json!({ "path": "f_del.txt", "content": "c\n", "create_intent": true }),
+        ),
+        ProviderReply::completion("verify single file digests"),
+    ]);
+    // Verification script mutates? No, park at verification permission (`auto-edit` mode!), swap
+    // `f_sym.txt` -> symlink, `f_dir.txt` -> dir, `f_del.txt` -> deleted BEFORE approving verification!
+    sf_ws.write_config(sf_prov.endpoint(), r#"["/usr/bin/true"]"#);
+    let mut sf_srv_cmd = sf_ws.command(&["--json", "serve", "--port", "0"]);
+    sf_srv_cmd.env("TEST_OPENAI_KEY", "k");
+    sf_srv_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    {
+        use std::os::unix::process::CommandExt;
+        sf_srv_cmd.process_group(0);
+    }
+    let mut sf_srv = sf_srv_cmd.spawn().unwrap();
+    let sf_pgid = i32::try_from(sf_srv.id()).unwrap();
+    let mut sf_line = String::new();
+    BufReader::new(sf_srv.stdout.take().unwrap())
+        .read_line(&mut sf_line)
+        .unwrap();
+    let sf_env: serde_json::Value = serde_json::from_str(&sf_line).unwrap();
+    let sf_port = sf_env["data"]["port"].as_u64().unwrap();
+    let sf_tok = std::fs::read_to_string(sf_env["data"]["token_path"].as_str().unwrap())
+        .unwrap()
+        .trim()
+        .to_owned();
+    let sf_park = sf_ws.output(
+        &[
+            "--json",
+            "run",
+            "--permission-mode",
+            "auto-edit",
+            "--server",
+            &format!("http://127.0.0.1:{sf_port}"),
+            "--token",
+            &sf_tok,
+            "write three files then park on verification",
+        ],
+        |cmd| {
+            cmd.env("TEST_OPENAI_KEY", "k");
+        },
+    );
+    assert_eq!(sf_park.status.code(), Some(10));
+    let sf_snap = &json(&sf_park)["data"]["session"];
+    let sf_sid = sf_snap["session_id"].as_str().unwrap();
+    let sf_srev = sf_snap["revision"].as_u64().unwrap();
+    let sf_trev = sf_snap["pending"]["expected_turn_revision"]
+        .as_u64()
+        .unwrap();
+    let sf_req = sf_snap["pending"]["request_id"].as_str().unwrap();
+    std::fs::remove_file(sf_ws.root().join("f_sym.txt")).unwrap();
+    std::os::unix::fs::symlink("missing_target", sf_ws.root().join("f_sym.txt")).unwrap();
+    std::fs::remove_file(sf_ws.root().join("f_dir.txt")).unwrap();
+    std::fs::create_dir(sf_ws.root().join("f_dir.txt")).unwrap();
+    std::fs::remove_file(sf_ws.root().join("f_del.txt")).unwrap();
+    let approve_body = serde_json::json!({
+        "allow": true,
+        "expected_session_revision": sf_srev,
+        "expected_turn_revision": sf_trev,
+    })
+    .to_string();
+    {
+        let mut sock =
+            std::net::TcpStream::connect(("127.0.0.1", u16::try_from(sf_port).unwrap())).unwrap();
+        write!(
+            sock,
+            "POST /v1/sessions/{sf_sid}/permissions/{sf_req} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {sf_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{approve_body}",
+            approve_body.len()
+        )
+        .unwrap();
+        let mut resp = String::new();
+        let _ = sock.read_to_string(&mut resp);
+        assert!(resp.contains("200") || resp.contains("202"), "{resp}");
+    }
+    assert!(super::support::wait_until(
+        std::time::Duration::from_secs(5),
+        || {
+            let Ok(mut sock) =
+                std::net::TcpStream::connect(("127.0.0.1", u16::try_from(sf_port).unwrap()))
+            else {
+                return false;
+            };
+            let _ = write!(
+                sock,
+                "GET /v1/sessions/{sf_sid} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {sf_tok}\r\nConnection: close\r\n\r\n"
+            );
+            let mut resp = String::new();
+            let _ = sock.read_to_string(&mut resp);
+            resp.contains("\"lifecycle\":\"ready\"")
+        }
+    ));
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(sf_pgid),
+        nix::sys::signal::Signal::SIGTERM,
+    );
+    let _ = sf_srv.wait();
 }

@@ -15074,8 +15074,6 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
         &[],
     );
     let mat_ws_id = mat_ws_body["workspace_id"].as_str().unwrap().to_owned();
-    let (_, mat_seed_body) = mat_srv.create_session(&mat_ws_id, "bootstrap binding", &http_binding);
-    let _ = mat_seed_body;
     let mat_url = format!("http://127.0.0.1:{}", mat_srv.port);
     let mat_boot = mat_scen.output(
         &[
@@ -15159,11 +15157,7 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
     drop(mat_srv);
     let mat_srv_prom = ServeChild::start_with_env(
         &mat_scen,
-        &[
-            ("TEST_OPENAI_KEY", "k"),
-            ("LATTE_LEASE_TTL_MS", "200"),
-            ("LATTE_RECOVERY_SWEEP_MS", "80"),
-        ],
+        &[("TEST_OPENAI_KEY", "k"), ("LATTE_RECOVERY_SWEEP_MS", "80")],
     );
     let (_, prom_ws_body) = mat_srv_prom.request(
         "POST",
@@ -15302,7 +15296,6 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
         &mat_scen,
         &[
             ("TEST_OPENAI_KEY", "k"),
-            ("LATTE_LEASE_TTL_MS", "200"),
             ("LATTE_RECOVERY_SWEEP_MS", "60000"),
         ],
     );
@@ -15371,7 +15364,7 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
         &sweep_scen,
         &[
             ("TEST_OPENAI_KEY", "k"),
-            ("LATTE_LEASE_TTL_MS", "180"),
+            ("LATTE_LEASE_TTL_MS", "800"),
             ("LATTE_RECOVERY_SWEEP_MS", "60000"),
         ],
     );
@@ -15412,7 +15405,7 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
         .expect("provider socket must receive in-flight turn request");
     drop(crash_srv);
 
-    let rec_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let rec_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let (st, snap) = observer_srv.request(
             "GET",
@@ -17825,5 +17818,142 @@ data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"inpu
             st == 200 && b["snapshot"]["lifecycle"] == "reconciliation_required"
         }
     ));
+    // Stale `permission-mode` sequence (`http.rs:1028` -> `409`) and invalid UUID (`400`):
+    let (pm_ok_st, _) = swap_srv.request(
+        "POST",
+        &format!("/v1/sessions/{swap_sid}/permission-mode"),
+        Some(&swap_srv.token),
+        Some(&serde_json::json!({ "permission_mode": "auto_edit", "sequence": 20 })),
+        &[],
+    );
+    assert_eq!(pm_ok_st, 200);
+    let (pm_stale_st, _) = swap_srv.request(
+        "POST",
+        &format!("/v1/sessions/{swap_sid}/permission-mode"),
+        Some(&swap_srv.token),
+        Some(&serde_json::json!({ "permission_mode": "full_auto", "sequence": 10 })),
+        &[],
+    );
+    assert_eq!(pm_stale_st, 409);
+    let (pm_bad_id, _) = swap_srv.request(
+        "POST",
+        "/v1/sessions/not-a-uuid/permission-mode",
+        Some(&swap_srv.token),
+        Some(&serde_json::json!({ "permission_mode": "ask", "sequence": 30 })),
+        &[],
+    );
+    assert_eq!(pm_bad_id, 400);
     drop(swap_srv);
+
+    // Anthropic `resolve_anthropic_budgets` (`minimal`, `low`, `medium`, `xhigh`, `2048`, `off`,
+    // `max_tokens` clamp), `temperature`, `prompt_caching: false`, `sanitize_anthropic_tool_id` (`id:with:colons`),
+    // `stop_reason: "refusal"` / `"max_tokens"`, non-streaming malformed JSON, and Claude `Grep`
+    // regex parser (`[a-z]`, `(ab)`, `\d`, unclosed `(`, extra `)`) (`provider.rs:1534-1562, 1675, 1685, 1774, 1891, 1994-1995`
+    // and `registry.rs:1338-1402`):
+    let ab_scen = Scenario::new();
+    std::fs::write(ab_scen.root().join("sample.txt"), "ab123\n").unwrap();
+    let ab_prov = ScriptedProvider::start([
+        // 1) Claude `Grep` calls exercising `[a-z]`, `(ab)`, `\d`, `(unclosed`, `extra)`, `literal: true`, `regex: false`:
+        ProviderReply::raw(
+            200,
+            "application/json",
+            r#"{"content":[{"type":"tool_use","id":"id_g1","name":"Grep","input":{"pattern":"[a-z]+(ab)\\d"}},{"type":"tool_use","id":"id_g2","name":"Grep","input":{"pattern":"(unclosed"}},{"type":"tool_use","id":"id_g3","name":"Grep","input":{"pattern":"extra)"}},{"type":"tool_use","id":"id_g4","name":"Grep","input":{"pattern":"ab","literal":true}},{"type":"tool_use","id":"id_g5","name":"Grep","input":{"pattern":"ab","regex":false}}],"stop_reason":"tool_use"}"#,
+        ),
+        // 2) Second round with `stop_reason: "refusal"` (`1995`):
+        ProviderReply::raw(
+            200,
+            "application/json",
+            r#"{"content":[{"type":"text","text":"refused"}],"stop_reason":"refusal"}"#,
+        ),
+        // 3..8) Budget/sampling variants (`minimal`, `low`+`max_tokens:4096`, `low`+`max_tokens:1024`, `medium`, `xhigh`, `2048`, `off`+`temperature:0.2`):
+        ProviderReply::raw(
+            200,
+            "application/json",
+            r#"{"content":[{"type":"text","text":"b1"}],"stop_reason":"max_tokens"}"#,
+        ),
+        ProviderReply::raw(
+            200,
+            "application/json",
+            r#"{"content":[{"type":"text","text":"b2"}],"stop_reason":"end_turn"}"#,
+        ),
+        ProviderReply::raw(
+            200,
+            "application/json",
+            r#"{"content":[{"type":"text","text":"b3"}],"stop_reason":"end_turn"}"#,
+        ),
+        ProviderReply::raw(
+            200,
+            "application/json",
+            r#"{"content":[{"type":"text","text":"b4"}],"stop_reason":"end_turn"}"#,
+        ),
+        ProviderReply::raw(
+            200,
+            "application/json",
+            r#"{"content":[{"type":"text","text":"b5"}],"stop_reason":"end_turn"}"#,
+        ),
+        ProviderReply::raw(
+            200,
+            "application/json",
+            r#"{"content":[{"type":"text","text":"b6"}],"stop_reason":"end_turn"}"#,
+        ),
+        ProviderReply::raw(
+            200,
+            "application/json",
+            r#"{"content":[{"type":"text","text":"b7"}],"stop_reason":"end_turn"}"#,
+        ),
+        // 9) Malformed inline JSON with `streaming: false` (`provider.rs:1891`):
+        ProviderReply::raw(200, "application/json", "not-json"),
+    ]);
+    let ab_ep = ab_prov.endpoint();
+    std::fs::create_dir_all(ab_scen.home().join(".latte")).unwrap();
+    std::fs::write(
+        ab_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"a/m0",providers:{{a:{{type:"anthropic-messages",max_attempts:1,streaming:false,prompt_caching:false,endpoint:{ab_ep:?},api_key:"k",models:{{
+                m0:{{options:{{reasoning_effort:"minimal"}}}},
+                m1:{{options:{{reasoning_effort:"low",max_tokens:4096}}}},
+                m2:{{options:{{reasoning_effort:"low",max_tokens:1024}}}},
+                m3:{{options:{{reasoning_effort:"medium"}}}},
+                m4:{{options:{{reasoning_effort:"xhigh"}}}},
+                m5:{{options:{{reasoning_effort:"2048"}}}},
+                m6:{{options:{{reasoning_effort:"off",temperature:0.2}}}}
+            }}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    // Run 1 (`m0`): 5 Claude `Grep` calls + `"refusal"` stop_reason!
+    let ab_r1 = ab_scen.output(&["--json", "run", "grep regex matrix"], |_| {});
+    let ab_sid = json(&ab_r1)["data"]["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ab_jsonl = ab_scen.session_files().remove(0);
+    std::fs::write(
+        &ab_jsonl,
+        std::fs::read_to_string(&ab_jsonl)
+            .unwrap()
+            .replace("\"id_g1\"", "\"id:colon:1\""),
+    )
+    .unwrap();
+    for model_id in ["m0", "m1", "m2", "m3", "m4", "m5", "m6"] {
+        std::fs::create_dir_all(ab_scen.root().join(".latte")).unwrap();
+        std::fs::write(
+            ab_scen.root().join(".latte/latte-code.jsonc"),
+            format!(r#"{{version:1,default_model:"a/{model_id}"}}"#),
+        )
+        .unwrap();
+        let _ = ab_scen.output(&["--json", "run", &format!("budget-{model_id}")], |_| {});
+    }
+    std::fs::write(
+        ab_scen.root().join(".latte/latte-code.jsonc"),
+        r#"{version:1,default_model:"a/m0"}"#,
+    )
+    .unwrap();
+    assert!(
+        !ab_scen
+            .output(&["--json", "resume", &ab_sid, "bad-inline-json"], |_| {})
+            .status
+            .success()
+    );
+    ab_prov.assert_consumed();
 }

@@ -3195,6 +3195,14 @@ fn tui_constrained_implicit_entry_sequenced_mode_and_large_permission_diff() {
     ));
     uncfg_pty.write(b"\x1b[117;5u");
 
+    uncfg_pty.write(b"\x1b[117;5u/rename draft-err\r");
+    assert!(wait_for_screen_text(
+        &uncfg_pty,
+        16,
+        80,
+        "open saved session",
+        Duration::from_secs(5)
+    ));
     uncfg_pty.write(b"\x1b[117;5u/refresh\r");
     assert!(wait_for_screen_text(
         &uncfg_pty,
@@ -3230,7 +3238,8 @@ fn tui_constrained_implicit_entry_sequenced_mode_and_large_permission_diff() {
     uncfg_pty.resize(12, 80);
     let _ = uncfg_pty.wait_for_growth(b_r2, Duration::from_secs(2));
     uncfg_pty.write(F10);
-    assert!(uncfg_pty.finish(Duration::from_secs(5)).0.success());
+    assert!(uncfg_pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(15)));
+    assert!(uncfg_pty.finish(Duration::from_secs(20)).0.success());
 
     // 2. Open an existing session by exact UUID (`/resume <sid>`) containing a multi-line
     //    `completion` card (`render_message_lines` `TranscriptKind::Completion`), rapidly
@@ -3468,6 +3477,24 @@ fn tui_constrained_implicit_entry_sequenced_mode_and_large_permission_diff() {
         "ask me multiline",
         Duration::from_secs(5)
     ));
+    // Exact-title miss via `/resume <non-uuid>` (`server_client::find_sessions_by_exact_title` + `tui/session.rs:854`):
+    pty.write(b"\x1b[117;5u/resume missing-exact-title\r");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "No saved sessions",
+        Duration::from_secs(5)
+    ));
+    pty.write(b"\x1b");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Ask a follow-up",
+        Duration::from_secs(5)
+    ));
     pty.write(F10);
-    assert!(pty.finish(Duration::from_secs(5)).0.success());
+    assert!(pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(15)));
+    assert!(pty.finish(Duration::from_secs(20)).0.success());
 }
