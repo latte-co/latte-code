@@ -4695,6 +4695,7 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
     let provider = ScriptedProvider::start([
         ProviderReply::completion("turn 1 completed in ask").gated(&turn1_gate),
         ProviderReply::completion("turn 2 ran after explicit confirmation"),
+        ProviderReply::completion("turn 3 ran after downgrade confirmation"),
     ]);
     scen.write_config(provider.endpoint(), r#"["/usr/bin/true"]"#);
 
@@ -4714,10 +4715,49 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
         "Running",
         Duration::from_secs(5)
     ));
+    // Toggle command palette with Ctrl+P (and close with Ctrl+P) while Running.
+    pty.write(b"\x10");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Start a new session draft",
+        Duration::from_secs(5)
+    ));
+    pty.write(b"\x10");
+    assert!(wait_until(Duration::from_secs(5), || {
+        !pty_screen_text(&pty.output(), 28, 120).contains("Start a new session draft")
+    }));
 
-    // Step 2: Queue a follow-up while Turn 1 is Running in `Ask` mode and wait
-    // until the server has durably accepted it into the session mailbox (`202`).
+    // Step 2a: Unobserved concurrent client switches mode to `auto_edit` (v1) BEFORE
+    // enqueue: TUI's `QueueFollowUp` (`expected = Ask`) is rejected at enqueue with 409,
+    // refreshes snapshot to `Auto-edit`, and restores the prompt for retry!
+    let ext_db = Connection::open(scen.database_path()).unwrap();
+    ext_db.busy_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        ext_db
+            .execute(
+                "UPDATE sessions SET permission_mode = 'auto_edit', permission_mode_version = 1 WHERE permission_mode_version = 0",
+                [],
+            )
+            .unwrap(),
+        1
+    );
     pty.write(b"queued under ask must confirm\r");
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "Running · mock · Auto-edit",
+            Duration::from_secs(10)
+        ),
+        "enqueue-time stale permission mode must restore prompt and sync Auto-edit:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+
+    // Step 2b: Re-submit while Turn 1 is still Running under synchronized `Auto-edit` (`202`).
+    pty.write(b"\r");
     assert!(wait_for_screen_text(
         &pty,
         28,
@@ -4727,12 +4767,10 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
     ));
 
     // Step 3: While Turn 1 is still Running, another client switches the session's
-    // durable permission mode to `full_auto` (`permission_mode_version = 1`).
-    let ext_db = Connection::open(scen.database_path()).unwrap();
-    ext_db.busy_timeout(Duration::from_secs(5)).unwrap();
+    // durable permission mode to `full_auto` (`permission_mode_version = 2`).
     let updated_rows = ext_db
         .execute(
-            "UPDATE sessions SET permission_mode = 'full_auto', permission_mode_version = 1 WHERE permission_mode_version = 0",
+            "UPDATE sessions SET permission_mode = 'full_auto', permission_mode_version = 2 WHERE permission_mode_version = 1",
             [],
         )
         .unwrap();
@@ -4788,8 +4826,26 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
     ));
 
     // Rapid consecutive TUI switches (`/mode ask` -> `/mode auto-edit`) chain
-    // through each response's own committed `(mode, version)` (`1 -> 2 -> 3`).
-    pty.write(b"/mode ask\r/mode auto-edit\r");
+    // through each response's own committed `(mode, version)` (`1 -> 2 -> 3`),
+    // and submitting a prompt immediately behind `/mode ask` gates dispatch until
+    // the server confirms the downgrade (`3 -> 4`), then `/mode auto-edit` -> `5`.
+    pty.write(b"/mode ask\rgated prompt under ask\r");
+    assert!(provider.wait_for_calls(3, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "turn 3 ran after downgrade confirmation",
+        Duration::from_secs(10)
+    ));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Ready for follow-up",
+        Duration::from_secs(10)
+    ));
+    pty.write(b"/mode full-auto\r/mode auto-edit\r");
     assert!(
         wait_for_screen_text(
             &pty,
@@ -4809,19 +4865,19 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
         )
         .unwrap();
     assert_eq!(persisted_mode, "auto_edit");
-    assert_eq!(persisted_ver, 3);
+    assert_eq!(persisted_ver, 5);
 
-    // Late receipt vs newer snapshot (`v5` observed via SSE while switch #1's `v4`
-    // receipt settles): TUI must preserve the newer `('ask', 5)` state instead of
-    // regressing to `('full_auto', 4)`, so a subsequent `/mode auto-edit` uses
-    // `expected_permission_mode_version = 5` and commits `v6` cleanly!
+    // Late receipt vs newer snapshot (`v7` observed via SSE while switch #1's `v6`
+    // receipt settles): TUI must preserve the newer `('ask', 7)` state instead of
+    // regressing to `('full_auto', 6)`, so a subsequent `/mode auto-edit` uses
+    // `expected_permission_mode_version = 7` and commits `v8` cleanly!
     ext_db
         .execute_batch(
-            "CREATE TRIGGER concurrent_client_ask_after_v4 \
+            "CREATE TRIGGER concurrent_client_ask_after_v6 \
              AFTER UPDATE OF permission_mode_version ON sessions \
-             WHEN NEW.permission_mode_version = 4 \
+             WHEN NEW.permission_mode_version = 6 \
              BEGIN \
-                 UPDATE sessions SET permission_mode = 'ask', permission_mode_version = 5 \
+                 UPDATE sessions SET permission_mode = 'ask', permission_mode_version = 7 \
                  WHERE session_id = NEW.session_id; \
              END;",
         )
@@ -4835,7 +4891,7 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
             "Ready for follow-up · mock · Ask",
             Duration::from_secs(10)
         ),
-        "TUI must preserve newer v5 Ask snapshot over v4 FullAuto receipt:\n{}",
+        "TUI must preserve newer v7 Ask snapshot over v6 FullAuto receipt:\n{}",
         pty_screen_text(&pty.output(), 28, 120)
     );
     pty.write(b"/mode auto-edit\r");
@@ -4847,24 +4903,24 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
             "Permission mode set to Auto-edit mode",
             Duration::from_secs(10)
         ),
-        "subsequent switch from preserved v5 must commit v6 cleanly:\n{}",
+        "subsequent switch from preserved v7 must commit v8 cleanly:\n{}",
         pty_screen_text(&pty.output(), 28, 120)
     );
-    let (v6_mode, v6_ver): (String, i64) = ext_db
+    let (v8_mode, v8_ver): (String, i64) = ext_db
         .query_row(
             "SELECT permission_mode, permission_mode_version FROM sessions LIMIT 1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!(v6_mode, "auto_edit");
-    assert_eq!(v6_ver, 6);
+    assert_eq!(v8_mode, "auto_edit");
+    assert_eq!(v8_ver, 8);
 
-    // Unobserved concurrent client write (`v6 -> ('ask', 7)` without SSE refresh):
-    // TUI's `/mode full-auto` (`expected = 6`) fails closed with 409 and preserves `ask`!
+    // Unobserved concurrent client write (`v8 -> ('ask', 9)` without SSE refresh):
+    // TUI's `/mode full-auto` (`expected = 8`) fails closed with 409 and preserves `ask`!
     let bumped = ext_db
         .execute(
-            "UPDATE sessions SET permission_mode = 'ask', permission_mode_version = 7 WHERE permission_mode_version = 6",
+            "UPDATE sessions SET permission_mode = 'ask', permission_mode_version = 9 WHERE permission_mode_version = 8",
             [],
         )
         .unwrap();
@@ -4892,7 +4948,7 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
         final_mode, "ask",
         "concurrent client's Ask choice must not be overwritten"
     );
-    assert_eq!(final_ver, 7);
+    assert_eq!(final_ver, 9);
 
     provider.assert_consumed();
     pty.write(F10);

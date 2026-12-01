@@ -531,10 +531,9 @@ pub struct SessionUiModel {
     /// same session is durably confirmed by the server. If the mode update
     /// fails, the prompt is restored to the composer without ever being sent.
     gated_permission_submission: Option<(SessionId, String)>,
-    /// Identity and expected permission posture bound to an in-flight
-    /// `QueueFollowUp` (`(submission_id, server_queue_id, expected_mode)`).
-    queued_submission: Option<(u64, Option<String>, latte_core::PermissionMode)>,
-    early_queue_rejections: VecDeque<(SessionId, String, latte_core::PermissionMode)>,
+    /// Identity bound to an in-flight `QueueFollowUp` (`(submission_id, server_queue_id)`).
+    queued_submission: Option<(u64, Option<String>)>,
+    early_queue_rejection: Option<(SessionId, String, latte_core::PermissionMode)>,
     /// A next-message text displaced while an earlier submission is restored
     /// after a persistence failure. It returns to the composer after the
     /// restored submission is durably accepted, so eager typing is never lost.
@@ -629,7 +628,7 @@ impl Default for SessionUiModel {
             pending_submission: None,
             gated_permission_submission: None,
             queued_submission: None,
-            early_queue_rejections: VecDeque::new(),
+            early_queue_rejection: None,
             deferred_composer_text: None,
             pending_input_submission: None,
             pending_model_switch: None,
@@ -789,7 +788,6 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             reconcile_pending_input_submission(model);
             reconcile_pending_model_switch(model);
             finalize_failed_submissions_after_snapshot(model);
-            reconcile_queued_follow_up_after_snapshot(model);
             #[cfg(test)]
             restore_stranded_follow_up(model);
             synchronize_input_target(model);
@@ -924,7 +922,6 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             reconcile_pending_input_submission(model);
             reconcile_pending_model_switch(model);
             finalize_failed_submissions_after_snapshot(model);
-            reconcile_queued_follow_up_after_snapshot(model);
             #[cfg(test)]
             restore_stranded_follow_up(model);
             synchronize_input_target(model);
@@ -1039,24 +1036,15 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                 && change_id < pending.change_id
             {
                 model.last_settled_permission_mode_id = change_id;
-                if let Some(session) = model
+                let (rb_mode, rb_ver) = model
                     .sessions
                     .iter_mut()
                     .find(|session| session.session_id == session_id)
-                {
-                    if permission_mode_version >= session.permission_mode_version {
-                        session.permission_mode = mode;
-                        session.permission_mode_version = permission_mode_version;
-                        pending.rollback = mode;
-                        pending.rollback_version = permission_mode_version;
-                    } else {
-                        pending.rollback = session.permission_mode;
-                        pending.rollback_version = session.permission_mode_version;
-                    }
-                } else {
-                    pending.rollback = mode;
-                    pending.rollback_version = permission_mode_version;
-                }
+                    .map_or((mode, permission_mode_version), |session| {
+                        apply_session_permission_mode(session, mode, permission_mode_version)
+                    });
+                pending.rollback = rb_mode;
+                pending.rollback_version = rb_ver;
                 return Vec::new();
             }
             if model
@@ -1069,61 +1057,31 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                 model.pending_permission_mode = None;
             }
             model.last_settled_permission_mode_id = change_id;
-            let superseded_by = model
+            let (effective_mode, effective_ver) = model
                 .sessions
                 .iter_mut()
                 .find(|session| session.session_id == session_id)
-                .and_then(|session| {
-                    if permission_mode_version < session.permission_mode_version {
-                        Some(session.permission_mode)
-                    } else {
-                        session.permission_mode = mode;
-                        session.permission_mode_version = permission_mode_version;
-                        None
-                    }
+                .map_or((mode, permission_mode_version), |session| {
+                    apply_session_permission_mode(session, mode, permission_mode_version)
                 });
             sync_selected_permission_mode(model);
-            if let Some(newer_mode) = superseded_by {
-                if model
-                    .selected_session()
-                    .is_some_and(|session| session.session_id == session_id)
-                    && model
-                        .command_notice
-                        .as_deref()
-                        .is_some_and(|notice| notice.starts_with("Updating permission mode to "))
-                {
-                    model.command_notice = None;
-                    model.status =
-                        format!("Permission mode synchronized ({})", newer_mode.card_label());
-                }
-                if model
-                    .gated_permission_submission
-                    .as_ref()
-                    .is_some_and(|(gated_session, _)| *gated_session == session_id)
-                    && let Some((_, prompt)) = model.gated_permission_submission.take()
-                {
-                    if newer_mode == mode {
-                        return dispatch_confirmed_session_submission(model, session_id, prompt);
-                    }
-                    restore_prompt_to_composer(model, prompt);
-                    set_notice(
-                        model,
-                        format!(
-                            "Permission mode changed to {}; prompt restored for confirmation",
-                            newer_mode.card_label()
-                        ),
-                    );
-                }
-                return Vec::new();
-            }
+            let superseded = effective_ver > permission_mode_version;
             if model
                 .selected_session()
                 .is_some_and(|session| session.session_id == session_id)
             {
-                set_notice(
-                    model,
-                    format!("Permission mode set to {}", mode.card_label()),
-                );
+                if superseded {
+                    model.command_notice = None;
+                    model.status = format!(
+                        "Permission mode synchronized ({})",
+                        effective_mode.card_label()
+                    );
+                } else {
+                    set_notice(
+                        model,
+                        format!("Permission mode set to {}", mode.card_label()),
+                    );
+                }
             }
             if model
                 .gated_permission_submission
@@ -1131,7 +1089,18 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                 .is_some_and(|(gated_session, _)| *gated_session == session_id)
                 && let Some((_, prompt)) = model.gated_permission_submission.take()
             {
-                return dispatch_confirmed_session_submission(model, session_id, prompt);
+                if effective_mode == mode {
+                    return dispatch_confirmed_session_submission(model, session_id, prompt);
+                }
+                restore_prompt_to_composer(model, prompt);
+                set_notice(
+                    model,
+                    format!(
+                        "Permission mode changed to {}; prompt restored for confirmation",
+                        effective_mode.card_label()
+                    ),
+                );
+                return Vec::new();
             }
             #[cfg(test)]
             if model.queued_follow_up.is_some()
@@ -1251,25 +1220,19 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             submission_id,
             queue_id,
         } => {
-            let early_mode = model
-                .pending_submission
-                .as_ref()
-                .filter(|pending| pending.submission_id == submission_id)
-                .and_then(|pending| pending.session_id)
-                .and_then(|session_id| {
-                    model
-                        .early_queue_rejections
-                        .iter()
-                        .position(|(sid, qid, _)| *sid == session_id && qid == &queue_id)
-                        .and_then(|idx| model.early_queue_rejections.remove(idx))
-                        .map(|(_, _, actual_mode)| actual_mode)
-                });
-            if let Some(actual_mode) = early_mode {
-                restore_rejected_queued_submission(model, actual_mode);
-            } else if let Some((queued_id, stored_queue_id, _)) = model.queued_submission.as_mut()
+            if let Some((queued_id, stored_queue_id)) = model.queued_submission.as_mut()
                 && *queued_id == submission_id
             {
-                *stored_queue_id = Some(queue_id);
+                *stored_queue_id = Some(queue_id.clone());
+            }
+            if let Some((sid, qid, actual_mode)) = model.early_queue_rejection.clone()
+                && model
+                    .pending_submission
+                    .as_ref()
+                    .is_some_and(|p| p.submission_id == submission_id && p.session_id == Some(sid))
+                && qid == queue_id
+            {
+                restore_rejected_queued_submission(model, actual_mode);
             }
         }
         SessionUiInput::QueueRejected {
@@ -1277,35 +1240,19 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             queue_id,
             actual_permission_mode,
         } => {
-            let matched = model
+            if let Some((pending, (queued_id, stored_qid))) = model
                 .pending_submission
                 .as_ref()
                 .zip(model.queued_submission.as_ref())
-                .is_some_and(|(pending, (queued_id, stored_qid, _))| {
-                    pending.submission_id == *queued_id
-                        && pending.session_id == Some(session_id)
-                        && stored_qid.as_deref() == Some(queue_id.as_str())
-                });
-            if matched {
-                restore_rejected_queued_submission(model, actual_permission_mode);
-            } else if model
-                .pending_submission
-                .as_ref()
-                .zip(model.queued_submission.as_ref())
-                .is_some_and(|(pending, (queued_id, stored_qid, _))| {
-                    pending.submission_id == *queued_id
-                        && pending.session_id == Some(session_id)
-                        && stored_qid.is_none()
-                })
+                && pending.submission_id == *queued_id
+                && pending.session_id == Some(session_id)
             {
-                if model.early_queue_rejections.len() >= 16 {
-                    model.early_queue_rejections.pop_front();
+                if stored_qid.as_deref() == Some(queue_id.as_str()) {
+                    restore_rejected_queued_submission(model, actual_permission_mode);
+                } else if stored_qid.is_none() {
+                    model.early_queue_rejection =
+                        Some((session_id, queue_id, actual_permission_mode));
                 }
-                model.early_queue_rejections.push_back((
-                    session_id,
-                    queue_id,
-                    actual_permission_mode,
-                ));
             }
         }
         SessionUiInput::InputSubmissionError { submission_id } => {
@@ -2819,7 +2766,7 @@ fn dispatch_prompt_submission_now(
             let session_id = session.session_id;
             let current_mode = session.permission_mode;
             let expected_permission_mode = Some(current_mode);
-            model.queued_submission = Some((submission_id, None, current_mode));
+            model.queued_submission = Some((submission_id, None));
             model.status = "Follow-up queued behind the active turn".into();
             vec![SessionUiAction::QueueFollowUp {
                 submission_id,
@@ -2857,7 +2804,7 @@ fn reconcile_pending_submission(model: &mut SessionUiModel) {
     if durable {
         model.pending_submission = None;
         model.queued_submission = None;
-        model.early_queue_rejections.clear();
+        model.early_queue_rejection = None;
         #[cfg(test)]
         {
             model.queued_follow_up = None;
@@ -2883,7 +2830,7 @@ fn restore_pending_submission(model: &mut SessionUiModel) {
         return;
     };
     model.queued_submission = None;
-    model.early_queue_rejections.clear();
+    model.early_queue_rejection = None;
     #[cfg(test)]
     {
         model.queued_follow_up = None;
@@ -2979,7 +2926,7 @@ fn pending_queued_follow_up_check_actions(model: &SessionUiModel) -> Vec<Session
     let Some(session_id) = pending.session_id else {
         return Vec::new();
     };
-    let Some((tracked_submission_id, Some(server_queue_id), _)) = model.queued_submission.as_ref()
+    let Some((tracked_submission_id, Some(server_queue_id))) = model.queued_submission.as_ref()
     else {
         return Vec::new();
     };
@@ -2990,6 +2937,18 @@ fn pending_queued_follow_up_check_actions(model: &SessionUiModel) -> Vec<Session
         session_id,
         queue_id: server_queue_id.clone(),
     }]
+}
+
+fn apply_session_permission_mode(
+    session: &mut SessionSnapshot,
+    mode: latte_core::PermissionMode,
+    version: u64,
+) -> (latte_core::PermissionMode, u64) {
+    if version >= session.permission_mode_version {
+        session.permission_mode = mode;
+        session.permission_mode_version = version;
+    }
+    (session.permission_mode, session.permission_mode_version)
 }
 
 fn restore_prompt_to_composer(model: &mut SessionUiModel, prompt: String) {
@@ -3012,30 +2971,6 @@ fn restore_rejected_queued_submission(
             actual_permission_mode.card_label()
         ),
     );
-}
-
-fn reconcile_queued_follow_up_after_snapshot(model: &mut SessionUiModel) {
-    let changed_mode = model.pending_submission.as_ref().and_then(|pending| {
-        let (queued_id, None, expected_mode) = model.queued_submission.as_ref()? else {
-            return None;
-        };
-        if *queued_id != pending.submission_id {
-            return None;
-        }
-        let session_id = pending.session_id?;
-        let session = model
-            .sessions
-            .iter()
-            .find(|session| session.session_id == session_id)?;
-        (session.lifecycle == SessionLifecycle::Ready
-            && session.active_turn_id.is_none()
-            && session.pending.is_none()
-            && session.permission_mode != *expected_mode)
-            .then_some(session.permission_mode)
-    });
-    if let Some(actual_mode) = changed_mode {
-        restore_rejected_queued_submission(model, actual_mode);
-    }
 }
 
 #[cfg(test)]
@@ -13371,17 +13306,23 @@ mod tests {
         );
         reduce(
             &mut q_model,
+            SessionUiInput::QueueAccepted {
+                submission_id: 1,
+                queue_id: "q-1".into(),
+            },
+        );
+        reduce(
+            &mut q_model,
             SessionUiInput::SubmissionCompleted { submission_id: 1 },
         );
         assert!(rendered(&q_model, 110, 28).contains("Follow-up queued"));
-        let mut escalated_ready = run_sess;
-        escalated_ready.lifecycle = SessionLifecycle::Ready;
-        escalated_ready.active_turn_id = None;
-        escalated_ready.permission_mode = latte_core::PermissionMode::FullAuto;
-        escalated_ready.permission_mode_version = 1;
         reduce(
             &mut q_model,
-            SessionUiInput::Snapshot(vec![escalated_ready]),
+            SessionUiInput::QueueRejected {
+                session_id: run_sess.session_id,
+                queue_id: "q-1".into(),
+                actual_permission_mode: latte_core::PermissionMode::FullAuto,
+            },
         );
         assert_eq!(q_model.composer, "queued under ask");
         assert!(q_model.pending_submission.is_none());

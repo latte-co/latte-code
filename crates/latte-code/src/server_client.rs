@@ -1659,18 +1659,16 @@ impl ServerHandle {
         if value.get("status").and_then(Value::as_str) != Some("rejected") {
             return Ok(None);
         }
-        let actual_raw = value
+        value
             .get("actual_permission_mode")
             .cloned()
+            .and_then(|raw| serde_json::from_value(raw).ok())
             .ok_or_else(|| {
                 ClientError::Unclassified(
                     "rejected queue status missing actual_permission_mode".into(),
                 )
-            })?;
-        let actual_mode = serde_json::from_value(actual_raw).map_err(|error| {
-            ClientError::Unclassified(format!("invalid actual_permission_mode: {error}"))
-        })?;
-        Ok(Some(actual_mode))
+            })
+            .map(Some)
     }
 
     /// Provides input for a waiting-input session.
