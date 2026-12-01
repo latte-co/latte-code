@@ -6224,7 +6224,14 @@ mod tests {
                 retryability: Retryability::Retryable,
             })
         );
-        assert_eq!(engine.list_sessions().unwrap(), [failed]);
+        let ws = std::fs::canonicalize(root.path()).unwrap();
+        assert_eq!(
+            engine
+                .list_sessions_for_workspace_paged(ws.to_str().unwrap(), None, 10)
+                .unwrap()
+                .items,
+            [failed]
+        );
     }
 
     #[tokio::test]

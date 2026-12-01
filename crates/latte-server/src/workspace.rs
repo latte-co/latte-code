@@ -158,7 +158,9 @@ impl WorkspaceInstance {
         query: &str,
         limit: usize,
     ) -> Result<Vec<latte_core::SessionSummary>, latte_engine::StorageError> {
-        self.engine.search_sessions(query, limit)
+        self.engine
+            .search_sessions_paged(query, None, limit)
+            .map(|page| page.items)
     }
 
     /// Finds sessions whose title exactly matches `title` in this workspace.

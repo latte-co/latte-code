@@ -47,52 +47,9 @@ const MODEL_NOT_CONFIGURED: &str = "Not configured";
 /// event gap and transient progress must be discarded.
 pub trait SessionProjectionClient {
     fn snapshots(&mut self) -> Result<Vec<SessionSnapshot>, String>;
-    fn session_catalog(&mut self) -> Result<Vec<SessionSummary>, String> {
-        self.snapshots().map(|snapshots| {
-            snapshots
-                .into_iter()
-                .map(|snapshot| SessionSummary {
-                    session_id: snapshot.session_id,
-                    title: snapshot
-                        .transcript
-                        .entries
-                        .iter()
-                        .find(|entry| entry.kind == TranscriptKind::User)
-                        .map_or_else(|| "Untitled session".into(), |entry| entry.text.clone()),
-                    workspace_root: String::new(),
-                    project_key: None,
-                    parent_session_id: None,
-                    lifecycle: snapshot.lifecycle,
-                    provider_name: snapshot.binding.provider_name,
-                    model: snapshot.binding.model,
-                    created_at_ms: snapshot
-                        .transcript
-                        .entries
-                        .first()
-                        .map_or(0, |entry| entry.created_at_ms),
-                    updated_at_ms: snapshot
-                        .transcript
-                        .entries
-                        .last()
-                        .map_or(0, |entry| entry.created_at_ms),
-                })
-                .collect()
-        })
-    }
-    fn session(&mut self, session_id: SessionId) -> Result<SessionSnapshot, String> {
-        self.snapshots()?
-            .into_iter()
-            .find(|snapshot| snapshot.session_id == session_id)
-            .ok_or_else(|| format!("session {session_id} was not found"))
-    }
-    fn exact_session_catalog(&mut self, query: &str) -> Result<Vec<SessionSummary>, String> {
-        self.session_catalog().map(|sessions| {
-            sessions
-                .into_iter()
-                .filter(|session| session.session_id.to_string() == query || session.title == query)
-                .collect()
-        })
-    }
+    fn session_catalog(&mut self) -> Result<Vec<SessionSummary>, String>;
+    fn session(&mut self, session_id: SessionId) -> Result<SessionSnapshot, String>;
+    fn exact_session_catalog(&mut self, query: &str) -> Result<Vec<SessionSummary>, String>;
     fn exact_session(&mut self, query: &str) -> Result<Option<SessionSnapshot>, String> {
         let matches = self.exact_session_catalog(query)?;
         let [session] = matches.as_slice() else {
@@ -100,28 +57,12 @@ pub trait SessionProjectionClient {
         };
         self.session(session.session_id).map(Some)
     }
-    fn search_session_catalog(&mut self, query: &str) -> Result<Vec<SessionSummary>, String> {
-        let query = query.trim().to_lowercase();
-        self.session_catalog().map(|sessions| {
-            sessions
-                .into_iter()
-                .filter(|session| {
-                    query.is_empty()
-                        || session.title.to_lowercase().contains(&query)
-                        || session.session_id.to_string().contains(&query)
-                })
-                .collect()
-        })
-    }
+    fn search_session_catalog(&mut self, query: &str) -> Result<Vec<SessionSummary>, String>;
     fn poll(&mut self) -> SessionProjectionPoll;
 
     /// Read-only next-request context usage for one session (exact bytes,
-    /// estimated tokens, discard count, proactive-compaction flag). Defaults
-    /// to unavailable so test doubles do not have to serve it; the status bar
-    /// simply renders without a meter.
-    fn context_usage(&mut self, _session_id: SessionId) -> Result<ContextUsage, String> {
-        Err("context usage projection unavailable".into())
-    }
+    /// estimated tokens, discard count, proactive-compaction flag).
+    fn context_usage(&mut self, session_id: SessionId) -> Result<ContextUsage, String>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6406,8 +6347,77 @@ mod tests {
                 .ok_or_else(|| "no scripted snapshot".into())
         }
 
+        fn session_catalog(&mut self) -> Result<Vec<SessionSummary>, String> {
+            self.snapshots().map(|snapshots| {
+                snapshots
+                    .into_iter()
+                    .map(|snapshot| SessionSummary {
+                        session_id: snapshot.session_id,
+                        title: snapshot
+                            .transcript
+                            .entries
+                            .iter()
+                            .find(|entry| entry.kind == TranscriptKind::User)
+                            .map_or_else(|| "Untitled session".into(), |entry| entry.text.clone()),
+                        workspace_root: String::new(),
+                        project_key: None,
+                        parent_session_id: None,
+                        lifecycle: snapshot.lifecycle,
+                        provider_name: snapshot.binding.provider_name,
+                        model: snapshot.binding.model,
+                        created_at_ms: snapshot
+                            .transcript
+                            .entries
+                            .first()
+                            .map_or(0, |entry| entry.created_at_ms),
+                        updated_at_ms: snapshot
+                            .transcript
+                            .entries
+                            .last()
+                            .map_or(0, |entry| entry.created_at_ms),
+                    })
+                    .collect()
+            })
+        }
+
+        fn session(&mut self, session_id: SessionId) -> Result<SessionSnapshot, String> {
+            self.snapshots()?
+                .into_iter()
+                .find(|snapshot| snapshot.session_id == session_id)
+                .ok_or_else(|| format!("session {session_id} was not found"))
+        }
+
+        fn exact_session_catalog(&mut self, query: &str) -> Result<Vec<SessionSummary>, String> {
+            self.session_catalog().map(|sessions| {
+                sessions
+                    .into_iter()
+                    .filter(|session| {
+                        session.session_id.to_string() == query || session.title == query
+                    })
+                    .collect()
+            })
+        }
+
+        fn search_session_catalog(&mut self, query: &str) -> Result<Vec<SessionSummary>, String> {
+            let query = query.trim().to_lowercase();
+            self.session_catalog().map(|sessions| {
+                sessions
+                    .into_iter()
+                    .filter(|session| {
+                        query.is_empty()
+                            || session.title.to_lowercase().contains(&query)
+                            || session.session_id.to_string().contains(&query)
+                    })
+                    .collect()
+            })
+        }
+
         fn poll(&mut self) -> SessionProjectionPoll {
             self.poll.clone()
+        }
+
+        fn context_usage(&mut self, _session_id: SessionId) -> Result<ContextUsage, String> {
+            Err("context usage projection unavailable".into())
         }
     }
 

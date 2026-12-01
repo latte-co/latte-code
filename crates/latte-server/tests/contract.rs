@@ -9,17 +9,45 @@
 //! 与 `http.rs` 内联测试的区别：这里只走公开 API（`latte_server::http::router`
 //! + 公开 DTO），模拟真实客户端视角；内联测试覆盖内部分支与边界。
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use latte_core::SessionProviderBinding;
-use latte_headless::provider::{FakeProvider, ProviderResponse, ProviderUsage};
+use latte_headless::provider::{
+    Provider, ProviderContext, ProviderError, ProviderFuture, ProviderRequest, ProviderResponse,
+    ProviderUsage,
+};
 use latte_headless::registry::{ProviderModelBinding, ResolvedProvider};
 use latte_server::http::router;
 use latte_server::{ServerState, WorkspaceRuntimeBuilder, new_state};
 use serde_json::Value;
 use tower::util::ServiceExt;
+
+struct FakeProvider {
+    responses: Mutex<VecDeque<ProviderResponse>>,
+}
+
+impl FakeProvider {
+    fn scripted(values: impl IntoIterator<Item = ProviderResponse>) -> Self {
+        Self {
+            responses: Mutex::new(values.into_iter().collect()),
+        }
+    }
+}
+
+impl Provider for FakeProvider {
+    fn complete(&self, _: ProviderRequest, _: ProviderContext) -> ProviderFuture<'_> {
+        let result = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| ProviderError::Malformed("fake provider exhausted".into()));
+        Box::pin(async move { result })
+    }
+}
 
 const TOKEN: &str = "contract-token";
 

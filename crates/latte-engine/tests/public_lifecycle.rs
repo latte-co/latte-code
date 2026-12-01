@@ -75,7 +75,11 @@ async fn public_session_storage_lease_manifest_and_subscription_lifecycle() {
     let turn_id = TurnId::from_uuid(source.next_uuid_v7());
     let cmd_id = SessionCommandId::from_uuid(source.next_uuid_v7());
     let mut subscription = engine.subscribe_sessions();
-    assert!(subscription.try_recv().unwrap().is_none());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(5), subscription.recv())
+            .await
+            .is_err()
+    );
 
     let lease = engine.acquire_session_lease(session_id, 2, 100).unwrap();
     let renewed = engine.renew_lease(&lease, 3, 100).unwrap();

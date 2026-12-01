@@ -3200,8 +3200,9 @@ mod tests {
             .into_owned();
         let summaries = workspace
             .engine
-            .list_session_summaries_for_workspace(&workspace_root, 200)
-            .expect("list_sessions_for_workspace");
+            .list_sessions_for_workspace_paged(&workspace_root, None, 200)
+            .expect("list_sessions_for_workspace")
+            .items;
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].session_id, session_id);
 
@@ -3218,8 +3219,12 @@ mod tests {
             .items;
         assert_eq!(exact.len(), 1);
 
-        // List all sessions (not workspace-filtered) with conversation enrichment.
-        let all_sessions = workspace.engine.list_sessions().expect("list_sessions");
+        // List workspace sessions with conversation enrichment.
+        let all_sessions = workspace
+            .engine
+            .list_sessions_for_workspace_paged(&workspace_root, None, 200)
+            .expect("list_sessions")
+            .items;
         assert!(!all_sessions.is_empty());
 
         // Get session metadata.

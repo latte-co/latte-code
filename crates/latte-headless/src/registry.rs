@@ -1,7 +1,9 @@
+#[cfg(test)]
+use crate::provider::ProviderCapabilities;
 use crate::provider::{
     ANTHROPIC_RESERVED_HEADERS, AnthropicProvider, Message, OpenAiProvider, Provider,
-    ProviderCapabilities, ProviderContext, ProviderError, ProviderFuture, ProviderRequest,
-    RESERVED_HEADERS, SESSION_ID_PLACEHOLDER,
+    ProviderContext, ProviderError, ProviderFuture, ProviderRequest, RESERVED_HEADERS,
+    SESSION_ID_PLACEHOLDER,
 };
 use latte_core::{SessionProviderBinding, ToolPresentationStyle};
 use latte_engine::ToolDescriptor;
@@ -420,6 +422,7 @@ impl ProviderRegistry {
         self.default_selection().ok().map(|selection| selection.0)
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn default_model(&self) -> Option<&str> {
         self.default_selection().ok().map(|selection| selection.1)
@@ -1021,6 +1024,7 @@ impl<P: Provider> Provider for AliasedProvider<P> {
             Ok(outcome)
         })
     }
+    #[cfg(test)]
     fn capabilities(&self) -> ProviderCapabilities {
         self.inner.capabilities()
     }

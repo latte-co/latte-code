@@ -275,22 +275,22 @@ async fn public_session_effects_verification_and_follow_up_render_through_final_
         .unwrap();
 
     let follow_up_id = turn_id();
-    let follow_up = engine
-        .create_session_follow_up_v2(
+    let latte_core::CreateOutcome::Created(follow_up) = engine
+        .create_started_session_follow_up_v2_with_mode(
+            None,
             success_session_id,
             follow_up_id,
             completed_parent.session_revision,
             "public immutable follow-up",
-            now + 8,
+            None,
+            None,
+            &success_lease,
+            now + 9,
         )
-        .unwrap();
-    let follow_up = start_session(
-        &engine,
-        &success_lease,
-        &follow_up,
-        "public:follow-up:start",
-        now + 9,
-    );
+        .unwrap()
+    else {
+        panic!("expected fresh follow-up");
+    };
     let follow_up = commit_session(
         &engine,
         &success_lease,
@@ -520,11 +520,13 @@ fn public_lease_takeover_recovers_unknown_and_final_tui_reconciles_it() {
             projection
                 .effect_status("public-unknown-effect")
                 .is_ok_and(|status| status == latte_engine::EffectStatus::ObservedFailed)
-                && projection.list_sessions().is_ok_and(|sessions| {
-                    sessions.len() == 1
-                        && sessions[0].lifecycle == latte_core::SessionLifecycle::Failed
-                        && sessions[0].pending.is_none()
-                })
+                && crate::e2e_suite::support::list_engine_sessions(&projection).is_ok_and(
+                    |sessions| {
+                        sessions.len() == 1
+                            && sessions[0].lifecycle == latte_core::SessionLifecycle::Failed
+                            && sessions[0].pending.is_none()
+                    },
+                )
         }),
         "final TUI did not reconcile public fixture: {}",
         String::from_utf8_lossy(&pty.output())

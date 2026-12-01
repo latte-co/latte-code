@@ -2493,8 +2493,9 @@ fn final_binary_imports_legacy_workspace_sessions_once_and_exports_jsonl() {
         .unwrap();
     let workspace = std::fs::canonicalize(scenario.root()).unwrap();
     let sessions = imported
-        .list_session_summaries_for_workspace(workspace.to_str().unwrap(), 10)
-        .unwrap();
+        .list_sessions_for_workspace_paged(workspace.to_str().unwrap(), None, 10)
+        .unwrap()
+        .items;
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].session_id, session_id);
     let session_files = scenario.session_files();
@@ -14912,7 +14913,8 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
     let home_path = scen.home().clone();
     let root_path = scen.root().to_path_buf();
     let cli_runner = std::thread::spawn(move || {
-        std::process::Command::new(bin_path)
+        let mut command = std::process::Command::new(bin_path);
+        command
             .current_dir(&root_path)
             .env("HOME", &home_path)
             .env("LATTE_CODE_HOME", home_path.join(".latte"))
@@ -14926,9 +14928,9 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
                 "--token",
                 &tok_a,
                 "run two rounds with reused id then cross-process mode switch",
-            ])
-            .output()
-            .unwrap()
+            ]);
+        crate::support::preserve_coverage_profiles(&mut command);
+        command.output().unwrap()
     });
 
     // Wait until Round 3 request arrives at provider (after Round 1 & Round 2 both ran `call_dup`).

@@ -39,14 +39,15 @@ fn handoff(status: VerificationStatus) -> Handoff {
 fn public_core_state_context_and_registry_boundaries_are_final_cli_compatible() {
     let ids = SystemIdSource::default();
     let session_command_id = SessionCommandId::from_uuid(ids.next_uuid_v7());
-    let session_envelope = SessionCommandEnvelope::new(
-        session_command_id,
-        SessionCommand::Cancel {
+    let session_envelope = SessionCommandEnvelope {
+        protocol_version: latte_core::SESSION_PROTOCOL_VERSION,
+        command_id: session_command_id,
+        command: SessionCommand::Cancel {
             session_id: latte_core::SessionId::from_uuid(ids.next_uuid_v7()),
             expected_session_revision: 1,
             expected_turn_revision: 1,
         },
-    );
+    };
     assert_eq!(session_envelope.command_id, session_command_id);
     assert_eq!(
         session_envelope.protocol_version,
@@ -262,7 +263,14 @@ fn public_core_state_context_and_registry_boundaries_are_final_cli_compatible() 
         }"#,
     )
     .unwrap();
-    assert_eq!(registry.default_model(), Some("local-a"));
+    assert_eq!(
+        registry
+            .model_catalog()
+            .iter()
+            .find(|entry| entry.is_default)
+            .map(|entry| entry.model.as_str()),
+        Some("local-a")
+    );
     assert_eq!(registry.model_catalog().len(), 2);
     let _resolved = registry.resolve_model("primary", "local-b", &[]).unwrap();
     assert!(registry.resolve_model("missing", "local-a", &[]).is_err());

@@ -244,6 +244,16 @@ pub fn json(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+pub fn list_engine_sessions(
+    engine: &latte_engine::EngineHandle,
+) -> Result<Vec<latte_core::SessionSnapshot>, latte_engine::StorageError> {
+    let page = engine.search_sessions_paged("", None, 500)?;
+    page.items
+        .into_iter()
+        .map(|summary| engine.session_snapshot_tail_v2(summary.session_id, 500))
+        .collect()
+}
+
 pub fn preserve_coverage_profiles(command: &mut Command) {
     if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
         command.env(

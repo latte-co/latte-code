@@ -1447,21 +1447,29 @@ fn public_engine_session_creation_catalog_and_binding_preconditions_fail_closed(
     .unwrap();
     assert_eq!(running.lifecycle, SessionLifecycle::Running);
     assert!(matches!(
-        engine.create_session_follow_up_v2(
+        engine.create_started_session_follow_up_v2_with_mode(
+            None,
             session_id,
             TurnId::from_uuid(SystemIdSource::default().next_uuid_v7()),
             running.session_revision,
             "",
+            None,
+            None,
+            &lease,
             now + 4,
         ),
         Err(StorageError::InvalidData(message)) if message.contains("follow-up must not be empty")
     ));
     assert!(matches!(
-        engine.create_session_follow_up_v2(
+        engine.create_started_session_follow_up_v2_with_mode(
+            None,
             session_id,
             TurnId::from_uuid(SystemIdSource::default().next_uuid_v7()),
             running.session_revision,
             "not ready",
+            None,
+            None,
+            &lease,
             now + 4,
         ),
         Err(StorageError::InvalidData(message)) if message.contains("ready session")
@@ -1478,8 +1486,9 @@ fn public_engine_session_creation_catalog_and_binding_preconditions_fail_closed(
     ));
     assert!(
         engine
-            .list_session_summaries_for_workspace(scenario.root().to_str().unwrap(), 0)
+            .list_sessions_for_workspace_paged(scenario.root().to_str().unwrap(), None, 0)
             .unwrap()
+            .items
             .is_empty()
     );
     assert!(
@@ -1593,22 +1602,35 @@ fn public_engine_session_creation_catalog_and_binding_preconditions_fail_closed(
         .unwrap();
     assert_eq!(switched.binding.model, "alternate-model");
 
+    let missing_follow_id = SessionId::from_uuid(SystemIdSource::default().next_uuid_v7());
+    let missing_follow_lease = engine
+        .acquire_session_lease(missing_follow_id, now + 8, 60_000)
+        .unwrap();
     assert!(matches!(
-        engine.create_session_follow_up_v2(
-            SessionId::from_uuid(SystemIdSource::default().next_uuid_v7()),
+        engine.create_started_session_follow_up_v2_with_mode(
+            None,
+            missing_follow_id,
             TurnId::from_uuid(SystemIdSource::default().next_uuid_v7()),
             0,
             "missing session",
+            None,
+            None,
+            &missing_follow_lease,
             now + 8,
         ),
         Err(StorageError::SessionNotFound(_))
     ));
+    engine.release_lease(&missing_follow_lease).unwrap();
     assert!(matches!(
-        engine.create_session_follow_up_v2(
+        engine.create_started_session_follow_up_v2_with_mode(
+            None,
             session_id,
             TurnId::from_uuid(SystemIdSource::default().next_uuid_v7()),
             switched.session_revision.saturating_add(1),
             "stale follow-up",
+            None,
+            None,
+            &lease,
             now + 8,
         ),
         Err(StorageError::StaleSessionRevision { .. })
@@ -2298,22 +2320,22 @@ fn failed_effect_verification_and_interrupted_child_tree_are_final_binary_visibl
         .unwrap();
     let immutable_parent = parent.turns[0].clone();
     let interrupted_turn_id = turn_id();
-    let child = engine
-        .create_session_follow_up_v2(
+    let latte_core::CreateOutcome::Created(child) = engine
+        .create_started_session_follow_up_v2_with_mode(
+            None,
             tree_session_id,
             interrupted_turn_id,
             parent.session_revision,
             "boundary interrupted follow-up",
-            now + 10,
+            None,
+            None,
+            &tree_lease,
+            now + 11,
         )
-        .unwrap();
-    let child = start(
-        &engine,
-        &tree_lease,
-        &child,
-        "boundary:child:start",
-        now + 11,
-    );
+        .unwrap()
+    else {
+        panic!("expected fresh follow-up");
+    };
     let child = commit(
         &engine,
         &tree_lease,
@@ -3087,15 +3109,17 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
         .into_owned();
     assert_eq!(
         engine
-            .list_session_summaries_for_workspace(&workspace, 10)
+            .list_sessions_for_workspace_paged(&workspace, None, 10)
             .unwrap()
+            .items
             .len(),
         1
     );
     assert!(
         engine
-            .list_session_summaries_for_workspace("/definitely/not/this/workspace", 10)
+            .list_sessions_for_workspace_paged("/definitely/not/this/workspace", None, 10)
             .unwrap()
+            .items
             .is_empty()
     );
     assert_eq!(
@@ -3165,21 +3189,33 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
         .unwrap();
     assert_eq!(renamed.title, "Renamed atomic boundary");
     assert_eq!(
-        engine.search_sessions("renamed atomic", 10).unwrap()[0].session_id,
+        engine
+            .search_sessions_paged("renamed atomic", None, 10)
+            .unwrap()
+            .items[0]
+            .session_id,
         session_id
     );
     assert_eq!(
         engine
-            .search_sessions(&session_id.to_string()[..12], 10)
-            .unwrap()[0]
+            .search_sessions_paged(&session_id.to_string()[..12], None, 10)
+            .unwrap()
+            .items[0]
             .session_id,
         session_id
     );
-    assert!(engine.search_sessions("", 0).unwrap().is_empty());
     assert!(
         engine
-            .search_sessions("definitely absent", 10)
+            .search_sessions_paged("", None, 0)
             .unwrap()
+            .items
+            .is_empty()
+    );
+    assert!(
+        engine
+            .search_sessions_paged("definitely absent", None, 10)
+            .unwrap()
+            .items
             .is_empty()
     );
 
@@ -3213,7 +3249,11 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
             })
     );
     assert_eq!(
-        engine.search_sessions("forked atomic", 10).unwrap()[0].session_id,
+        engine
+            .search_sessions_paged("forked atomic", None, 10)
+            .unwrap()
+            .items[0]
+            .session_id,
         fork_session_id
     );
     assert!(
@@ -3240,7 +3280,14 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
         .unwrap();
     assert!(bounded_title.title.ends_with('…'));
     assert!(bounded_title.title.len() <= 123);
-    assert_eq!(engine.search_sessions("   ", 10).unwrap().len(), 3);
+    assert_eq!(
+        engine
+            .search_sessions_paged("   ", None, 10)
+            .unwrap()
+            .items
+            .len(),
+        3
+    );
     assert!(matches!(
         engine.fork_session_v2(
             missing_source,
@@ -3583,7 +3630,11 @@ async fn public_change_feeds_require_snapshot_reload_after_lag_and_close_cleanly
     let engine = build_engine(&scenario);
     let now = latte_core::wall_time_ms();
     let mut session_events = engine.subscribe_sessions();
-    assert_eq!(session_events.try_recv().unwrap(), None);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(5), session_events.recv())
+            .await
+            .is_err()
+    );
 
     let session_id = session_id();
     let session_turn_id = turn_id();
@@ -3602,7 +3653,7 @@ async fn public_change_feeds_require_snapshot_reload_after_lag_and_close_cleanly
         None,
     )
     .unwrap();
-    let created_event = session_events.try_recv().unwrap().unwrap();
+    let created_event = session_events.recv().await.unwrap();
     assert_eq!(created_event.session_id, session_id);
     assert_eq!(created_event.session_revision, snapshot.session_revision);
 
@@ -3637,7 +3688,7 @@ async fn public_change_feeds_require_snapshot_reload_after_lag_and_close_cleanly
         );
     }
     assert!(matches!(
-        session_events.try_recv(),
+        session_events.recv().await,
         Err(SubscriptionError::Lagged(count)) if count >= 6
     ));
     let authoritative_tail = engine.session_snapshot_tail_v2(session_id, 5).unwrap();
@@ -3661,7 +3712,7 @@ async fn public_change_feeds_require_snapshot_reload_after_lag_and_close_cleanly
 
     let mut closed_sessions = engine.subscribe_sessions();
     drop(engine);
-    assert_eq!(closed_sessions.try_recv(), Err(SubscriptionError::Closed));
+    assert_eq!(closed_sessions.recv().await, Err(SubscriptionError::Closed));
 
     let shown = scenario.output(&["--json", "show", &session_id.to_string()], |_| {});
     assert!(shown.status.success());

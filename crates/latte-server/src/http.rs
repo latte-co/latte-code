@@ -1585,8 +1585,37 @@ pub async fn shutdown_signal() {
 mod tests {
     use super::*;
     use crate::new_state;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
     use std::time::Duration;
     use tower::util::ServiceExt;
+
+    struct FakeProvider {
+        responses: Mutex<VecDeque<latte_headless::provider::ProviderResponse>>,
+    }
+
+    impl FakeProvider {
+        fn scripted(
+            values: impl IntoIterator<Item = latte_headless::provider::ProviderResponse>,
+        ) -> Self {
+            Self {
+                responses: Mutex::new(values.into_iter().collect()),
+            }
+        }
+    }
+
+    impl latte_headless::provider::Provider for FakeProvider {
+        fn complete(
+            &self,
+            _: latte_headless::provider::ProviderRequest,
+            _: latte_headless::provider::ProviderContext,
+        ) -> latte_headless::provider::ProviderFuture<'_> {
+            let result = self.responses.lock().unwrap().pop_front().ok_or_else(|| {
+                latte_headless::provider::ProviderError::Malformed("fake provider exhausted".into())
+            });
+            Box::pin(async move { result })
+        }
+    }
 
     /// Serializes tests that send process-wide signals (SIGINT/SIGTERM) so a
     /// concurrent signal from one test cannot resolve another test's
@@ -1687,7 +1716,7 @@ mod tests {
     /// completes the turn in one step, so a created session reaches a durable
     /// idle state and the follow-up/switch/read success paths are reachable.
     fn completing_state() -> Arc<ServerState> {
-        use latte_headless::provider::{FakeProvider, ProviderResponse, ProviderUsage};
+        use latte_headless::provider::{ProviderResponse, ProviderUsage};
         use latte_headless::registry::{ProviderModelBinding, ResolvedProvider};
 
         let factory: latte_headless::session::SessionProviderFactory =
@@ -1743,7 +1772,7 @@ mod tests {
     /// created session parks at `WaitingPermission` and the permission-resolve
     /// path is reachable.
     fn permission_state() -> Arc<ServerState> {
-        use latte_headless::provider::{FakeProvider, ProviderResponse, ProviderUsage, ToolCall};
+        use latte_headless::provider::{ProviderResponse, ProviderUsage, ToolCall};
         use latte_headless::registry::{ProviderModelBinding, ResolvedProvider};
 
         let factory: latte_headless::session::SessionProviderFactory =
@@ -1829,9 +1858,7 @@ mod tests {
     /// Server state whose provider requests non-secret input, so a created
     /// session parks at `WaitingInput` and the provide-input path is reachable.
     fn input_state() -> Arc<ServerState> {
-        use latte_headless::provider::{
-            FakeProvider, InputRequest, ProviderResponse, ProviderUsage,
-        };
+        use latte_headless::provider::{InputRequest, ProviderResponse, ProviderUsage};
         use latte_headless::registry::{ProviderModelBinding, ResolvedProvider};
 
         let factory: latte_headless::session::SessionProviderFactory =
@@ -3859,13 +3886,6 @@ mod tests {
                 })
             })
         }
-        fn capabilities(&self) -> latte_headless::provider::ProviderCapabilities {
-            latte_headless::provider::ProviderCapabilities {
-                tools: true,
-                parallel_tool_calls: true,
-                input_request: true,
-            }
-        }
     }
 
     fn blocking_state(gate: std::sync::Arc<tokio::sync::Notify>) -> Arc<ServerState> {
@@ -4028,9 +4048,7 @@ mod tests {
     /// is consumed in order even though the runtime rebuilds the provider for
     /// the follow-up turn after provide_input.
     fn shared_input_state() -> Arc<ServerState> {
-        use latte_headless::provider::{
-            FakeProvider, InputRequest, ProviderResponse, ProviderUsage,
-        };
+        use latte_headless::provider::{InputRequest, ProviderResponse, ProviderUsage};
         use latte_headless::registry::{ProviderModelBinding, ResolvedProvider};
 
         let provider = std::sync::Arc::new(FakeProvider::scripted([
@@ -4163,7 +4181,7 @@ mod tests {
     /// enters ReconciliationRequired, so the reconcile Ok path is reachable.
     #[cfg(unix)]
     fn process_reconciliation_state() -> Arc<ServerState> {
-        use latte_headless::provider::{FakeProvider, ProviderResponse, ProviderUsage, ToolCall};
+        use latte_headless::provider::{ProviderResponse, ProviderUsage, ToolCall};
         use latte_headless::registry::{ProviderModelBinding, ResolvedProvider};
 
         let factory: latte_headless::session::SessionProviderFactory =
@@ -5042,18 +5060,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(completed, "session did not complete after gate release");
-    }
-
-    #[test]
-    fn blocking_provider_capabilities() {
-        // The Blocking provider advertises the default capability set (covers
-        // its capabilities override).
-        use latte_headless::provider::Provider;
-        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
-        let caps = Blocking(gate).capabilities();
-        assert!(caps.tools);
-        assert!(caps.parallel_tool_calls);
-        assert!(caps.input_request);
     }
 
     #[tokio::test]

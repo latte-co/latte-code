@@ -1679,6 +1679,7 @@ impl EngineHandle {
         }
     }
     /// Creates an immutable child run for a ready completed session.
+    #[cfg(test)]
     pub fn create_session_follow_up_v2(
         &self,
         session_id: SessionId,
@@ -1918,6 +1919,7 @@ impl EngineHandle {
         self.storage.tool_round_count_for_turn(turn_id)
     }
     /// Lists session sessions with bounded recent transcript cards.
+    #[cfg(test)]
     pub fn list_sessions(&self) -> Result<Vec<SessionSnapshot>, StorageError> {
         let mut snapshots = self.storage.list_sessions()?;
         if self.conversation_store.is_some() {
@@ -1953,6 +1955,7 @@ impl EngineHandle {
         Ok(snapshots)
     }
     /// Searches the current workspace's local Session catalog.
+    #[cfg(test)]
     pub fn search_sessions(
         &self,
         query: &str,
@@ -2055,6 +2058,7 @@ impl EngineHandle {
         Ok(imported)
     }
     /// Lists bounded Session metadata for one exact workspace identity.
+    #[cfg(test)]
     pub fn list_session_summaries_for_workspace(
         &self,
         workspace_root: &str,
@@ -3305,6 +3309,7 @@ pub struct SessionSubscription {
 }
 impl SessionSubscription {
     /// Polls without blocking a terminal renderer.
+    #[cfg(test)]
     pub fn try_recv(&mut self) -> Result<Option<SessionEventEnvelope>, SubscriptionError> {
         match self.receiver.try_recv() {
             Ok(event) => Ok(Some(event)),

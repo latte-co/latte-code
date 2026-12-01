@@ -481,6 +481,7 @@ pub struct SessionCommandEnvelope {
     pub command: SessionCommand,
 }
 
+#[cfg(test)]
 impl SessionCommandEnvelope {
     #[must_use]
     pub const fn new(command_id: SessionCommandId, command: SessionCommand) -> Self {

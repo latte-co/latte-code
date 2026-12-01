@@ -383,6 +383,7 @@ impl ResolvedProfile {
     }
 
     /// The profile's wire-level tool presentation style.
+    #[cfg(test)]
     #[must_use]
     pub fn tool_presentation(&self) -> ToolPresentationStyle {
         self.profile.tools

@@ -296,7 +296,7 @@ fn final_tui_executes_every_read_only_tool_and_persists_the_ordered_round() {
         .database_path(scenario.database_path())
         .build()
         .unwrap();
-    let sessions = engine.list_sessions().unwrap();
+    let sessions = crate::e2e_suite::support::list_engine_sessions(&engine).unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].lifecycle, latte_core::SessionLifecycle::Ready);
     assert!(sessions[0].transcript.entries.iter().any(|entry| {
@@ -444,7 +444,7 @@ fn typed_read_only_tool_failures_are_bounded_and_do_not_reenter_provider() {
             .database_path(scenario.database_path())
             .build()
             .unwrap();
-        let sessions = engine.list_sessions().unwrap();
+        let sessions = crate::e2e_suite::support::list_engine_sessions(&engine).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_ne!(
             sessions[0].turns[0].status,
@@ -752,7 +752,7 @@ fn edit_file_allow_uses_a_fresh_read_then_verifies_the_durable_change() {
         .unwrap();
     assert!(
         wait_until(Duration::from_secs(5), || {
-            engine.list_sessions().is_ok_and(|sessions| {
+            crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
                 sessions.len() == 1
                     && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
                     && sessions[0].turns[0].status == latte_core::SessionTurnStatus::Completed
@@ -777,7 +777,7 @@ fn edit_file_allow_uses_a_fresh_read_then_verifies_the_durable_change() {
     assert_eq!(tool_results.len(), 2);
     assert_eq!(tool_results[0]["tool_call_id"], "edit-read");
     assert_eq!(tool_results[1]["tool_call_id"], "edit-apply");
-    let sessions = engine.list_sessions().unwrap();
+    let sessions = crate::e2e_suite::support::list_engine_sessions(&engine).unwrap();
     assert!(sessions[0].transcript.entries.iter().any(|entry| {
         entry.kind == latte_core::TranscriptKind::Completion
             && entry
@@ -832,7 +832,7 @@ fn process_argv_allow_returns_bounded_output_and_completes_once() {
         .build()
         .unwrap();
     assert!(wait_until(Duration::from_secs(5), || {
-        engine.list_sessions().is_ok_and(|sessions| {
+        crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
             sessions.len() == 1 && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
         })
     }));
@@ -897,7 +897,7 @@ fn process_shell_deny_never_spawns_or_reenters_provider() {
         .build()
         .unwrap();
     assert!(wait_until(Duration::from_secs(5), || {
-        engine.list_sessions().is_ok_and(|sessions| {
+        crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
             sessions.len() == 1
                 && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
                 && sessions[0].pending.is_none()
@@ -985,15 +985,17 @@ fn multi_write_permission_queue_survives_restarts_and_completes_in_order() {
         .build()
         .unwrap();
     let pending_request = || {
-        engine.list_sessions().ok().and_then(|sessions| {
-            let session = sessions.first()?;
-            match session.pending.as_ref()? {
-                latte_core::SessionPendingRequest::Permission { request_id, .. } => {
-                    Some(request_id.clone())
+        crate::e2e_suite::support::list_engine_sessions(&engine)
+            .ok()
+            .and_then(|sessions| {
+                let session = sessions.first()?;
+                match session.pending.as_ref()? {
+                    latte_core::SessionPendingRequest::Permission { request_id, .. } => {
+                        Some(request_id.clone())
+                    }
+                    latte_core::SessionPendingRequest::Input { .. } => None,
                 }
-                latte_core::SessionPendingRequest::Input { .. } => None,
-            }
-        })
+            })
     };
 
     let mut first_command = scenario.command(&["tui"]);
@@ -1012,11 +1014,12 @@ fn multi_write_permission_queue_survives_restarts_and_completes_in_order() {
             pending_request().is_some_and(|request_id| request_id.ends_with(":queued-write-1"))
         }),
         "unexpected first permission projection: {:?}",
-        engine.list_sessions()
+        crate::e2e_suite::support::list_engine_sessions(&engine)
     );
     assert!(!scenario.root().join("first-created.txt").exists());
     assert!(!scenario.root().join("second-created.txt").exists());
-    let session_id = engine.list_sessions().unwrap()[0].session_id;
+    let session_id =
+        crate::e2e_suite::support::list_engine_sessions(&engine).unwrap()[0].session_id;
     first.write(b"\x1b[21~");
     assert!(first.finish(Duration::from_secs(5)).0.success());
 
@@ -1050,7 +1053,7 @@ fn multi_write_permission_queue_survives_restarts_and_completes_in_order() {
     assert!(provider.wait_for_calls(2, Duration::from_secs(5)));
     assert!(
         wait_until(Duration::from_secs(5), || {
-            engine.list_sessions().is_ok_and(|sessions| {
+            crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
                 sessions.len() == 1
                     && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
                     && sessions[0].pending.is_none()
@@ -1058,7 +1061,7 @@ fn multi_write_permission_queue_survives_restarts_and_completes_in_order() {
             })
         }),
         "queued writes did not complete: {:?}; terminal={}",
-        engine.list_sessions(),
+        crate::e2e_suite::support::list_engine_sessions(&engine),
         String::from_utf8_lossy(&third.output())
     );
     assert_eq!(
@@ -1076,7 +1079,7 @@ fn multi_write_permission_queue_survives_restarts_and_completes_in_order() {
     assert_eq!(tool_results.len(), 2);
     assert_eq!(tool_results[0]["tool_call_id"], "queued-write-1");
     assert_eq!(tool_results[1]["tool_call_id"], "queued-write-2");
-    let sessions = engine.list_sessions().unwrap();
+    let sessions = crate::e2e_suite::support::list_engine_sessions(&engine).unwrap();
     assert!(sessions[0].transcript.entries.iter().any(|entry| {
         entry.kind == latte_core::TranscriptKind::Assistant
             && entry.text == "both queued writes verified"

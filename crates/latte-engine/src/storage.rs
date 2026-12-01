@@ -1516,34 +1516,9 @@ impl Storage {
             return Ok(snapshot);
         }
         let state = TurnState::queued(turn_id);
-        let state_json = serde_json::to_string(&state).map_err(invalid_json)?;
-        tx.execute(
-            "INSERT INTO turns(turn_id,state_json,status,revision,last_seq,lease_token,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,0,0,0,?4,?4)",
-            params![turn_id.to_string(), state_json, status_name(state.status), to_i64(now_ms)?],
-        )?;
-        tx.execute(
-            "INSERT INTO turn_read_model(turn_id,revision,last_seq,state_json) VALUES(?1,0,0,?2)",
-            params![turn_id.to_string(), state_json],
-        )?;
-        tx.execute(
-            "INSERT INTO turn_baselines(turn_id,manifest_json,captured) VALUES(?1,?2,?3)",
-            params![
-                turn_id.to_string(),
-                serde_json::to_string(baseline).map_err(invalid_json)?,
-                i64::from(!baseline.is_empty())
-            ],
-        )?;
         tx.execute(
             "INSERT INTO sessions(session_id,revision,last_seq,lifecycle,permission_mode,binding_json,latest_turn_id,created_at_ms,updated_at_ms,title,workspace_root,focus) VALUES(?1,0,1,'running',?2,?3,?4,?5,?5,?6,?7,NULL)",
             params![session_id.to_string(), effective_mode.as_str(), serde_json::to_string(binding).map_err(invalid_json)?, turn_id.to_string(), to_i64(now_ms)?, title, workspace_root],
-        )?;
-        tx.execute(
-            "INSERT INTO session_turns(turn_id,session_id,parent_turn_id,ordinal) VALUES(?1,?2,NULL,0)",
-            params![turn_id.to_string(), session_id.to_string()],
-        )?;
-        tx.execute(
-            "INSERT INTO session_active_turns(session_id,turn_id,lease_token) VALUES(?1,?2,0)",
-            params![session_id.to_string(), turn_id.to_string()],
         )?;
         let entry = TranscriptEntry {
             entry_id: TranscriptEntryId::from_uuid(Uuid::now_v7()),
@@ -1555,14 +1530,77 @@ impl Storage {
             source_key: "session:create:user".into(),
             created_at_ms: now_ms,
         };
-        tx.execute(
-            "INSERT INTO conversation_outbox(session_id,seq,entry_id,turn_id,kind,source_key,entry_json,created_at_ms) VALUES(?1,1,?2,?3,'user',?4,?5,?6)",
-            params![session_id.to_string(), entry.entry_id.to_string(), turn_id.to_string(), entry.source_key, serde_json::to_string(&entry).map_err(invalid_json)?, to_i64(now_ms)?],
+        Self::insert_initial_session_turn_rows(
+            &tx,
+            session_id,
+            turn_id,
+            &state,
+            0,
+            baseline,
+            !baseline.is_empty(),
+            &entry,
+            now_ms,
         )?;
         let snapshot =
             current_session_snapshot(&tx, session_id, SESSION_PROJECTION_TRANSCRIPT_LIMIT)?;
         tx.commit()?;
         Ok(snapshot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_initial_session_turn_rows(
+        tx: &rusqlite::Transaction<'_>,
+        session_id: latte_core::SessionId,
+        turn_id: TurnId,
+        state: &TurnState,
+        lease_token: u64,
+        baseline: &std::collections::BTreeMap<String, String>,
+        baseline_captured: bool,
+        user_entry: &TranscriptEntry,
+        now_ms: u64,
+    ) -> Result<(), StorageError> {
+        let state_json = serde_json::to_string(state).map_err(invalid_json)?;
+        let rev = to_i64(state.revision)?;
+        let token = to_i64(lease_token)?;
+        let ts = to_i64(now_ms)?;
+        tx.execute(
+            "INSERT INTO turns(turn_id,state_json,status,revision,last_seq,lease_token,created_at_ms,updated_at_ms) \
+             VALUES(?1,?2,?3,?4,?4,?5,?6,?6)",
+            params![turn_id.to_string(), state_json, status_name(state.status), rev, token, ts],
+        )?;
+        tx.execute(
+            "INSERT INTO turn_read_model(turn_id,revision,last_seq,state_json) VALUES(?1,?2,?2,?3)",
+            params![turn_id.to_string(), rev, state_json],
+        )?;
+        tx.execute(
+            "INSERT INTO turn_baselines(turn_id,manifest_json,captured) VALUES(?1,?2,?3)",
+            params![
+                turn_id.to_string(),
+                serde_json::to_string(baseline).map_err(invalid_json)?,
+                i64::from(baseline_captured)
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO session_turns(turn_id,session_id,parent_turn_id,ordinal) VALUES(?1,?2,NULL,0)",
+            params![turn_id.to_string(), session_id.to_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO session_active_turns(session_id,turn_id,lease_token) VALUES(?1,?2,?3)",
+            params![session_id.to_string(), turn_id.to_string(), token],
+        )?;
+        tx.execute(
+            "INSERT INTO conversation_outbox(session_id,seq,entry_id,turn_id,kind,source_key,entry_json,created_at_ms) \
+             VALUES(?1,1,?2,?3,'user',?4,?5,?6)",
+            params![
+                session_id.to_string(),
+                user_entry.entry_id.to_string(),
+                turn_id.to_string(),
+                user_entry.source_key,
+                serde_json::to_string(user_entry).map_err(invalid_json)?,
+                ts
+            ],
+        )?;
+        Ok(())
     }
 
     /// Pre-acquire durable dedup lookup for a session-create command. Returns
@@ -2184,6 +2222,7 @@ impl Storage {
         Ok((latte_core::CreateOutcome::Created(snapshot), session_event))
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_lines)]
     pub(crate) fn create_session_follow_up_v2(
         &self,
@@ -3084,30 +3123,6 @@ impl Storage {
         let state = TurnState::queued(turn_id)
             .transition(0, Transition::Start)
             .map_err(|error| StorageError::InvalidData(error.to_string()))?;
-        let state_json = serde_json::to_string(&state).map_err(invalid_json)?;
-        tx.execute(
-            "INSERT INTO turns(turn_id,state_json,status,revision,last_seq,lease_token,created_at_ms,updated_at_ms) \
-             VALUES(?1,?2,?3,1,1,?4,?5,?5)",
-            params![
-                turn_id.to_string(),
-                state_json,
-                status_name(state.status),
-                to_i64(lease.fencing_token)?,
-                to_i64(now_ms)?
-            ],
-        )?;
-        tx.execute(
-            "INSERT INTO turn_read_model(turn_id,revision,last_seq,state_json) VALUES(?1,1,1,?2)",
-            params![turn_id.to_string(), state_json],
-        )?;
-        tx.execute(
-            "INSERT INTO turn_baselines(turn_id,manifest_json,captured) VALUES(?1,?2,?3)",
-            params![
-                turn_id.to_string(),
-                serde_json::to_string(baseline).map_err(invalid_json)?,
-                i64::from(baseline_captured)
-            ],
-        )?;
         let updated = tx.execute(
             "UPDATE sessions SET revision=1,last_seq=2,lifecycle='running',latest_turn_id=?1,updated_at_ms=?2,create_command_id=NULL,create_command_digest=NULL \
              WHERE session_id=?3 AND lifecycle='materializing'",
@@ -3116,29 +3131,16 @@ impl Storage {
         if updated != 1 {
             return Err(StorageError::SessionNotFound(session_id));
         }
-        tx.execute(
-            "INSERT INTO session_turns(turn_id,session_id,parent_turn_id,ordinal) VALUES(?1,?2,NULL,0)",
-            params![turn_id.to_string(), session_id.to_string()],
-        )?;
-        tx.execute(
-            "INSERT INTO session_active_turns(session_id,turn_id,lease_token) VALUES(?1,?2,?3)",
-            params![
-                session_id.to_string(),
-                turn_id.to_string(),
-                to_i64(lease.fencing_token)?
-            ],
-        )?;
-        tx.execute(
-            "INSERT INTO conversation_outbox(session_id,seq,entry_id,turn_id,kind,source_key,entry_json,created_at_ms) \
-             VALUES(?1,1,?2,?3,'user',?4,?5,?6)",
-            params![
-                session_id.to_string(),
-                user_entry.entry_id.to_string(),
-                turn_id.to_string(),
-                user_entry.source_key,
-                serde_json::to_string(user_entry).map_err(invalid_json)?,
-                to_i64(now_ms)?
-            ],
+        Self::insert_initial_session_turn_rows(
+            &tx,
+            session_id,
+            turn_id,
+            &state,
+            lease.fencing_token,
+            baseline,
+            baseline_captured,
+            user_entry,
+            now_ms,
         )?;
         let turn_event = EventEnvelope {
             protocol_version: PROTOCOL_VERSION,
@@ -3916,6 +3918,7 @@ impl Storage {
         Ok(staged_any)
     }
 
+    #[cfg(test)]
     pub(crate) fn list_sessions(&self) -> Result<Vec<SessionSnapshot>, StorageError> {
         let conn = self.connection.lock().expect("storage mutex poisoned");
         let mut statement = conn.prepare(
@@ -4274,6 +4277,7 @@ impl Storage {
         .map_err(Into::into)
     }
 
+    #[cfg(test)]
     pub(crate) fn search_sessions(
         &self,
         workspace_root: &str,

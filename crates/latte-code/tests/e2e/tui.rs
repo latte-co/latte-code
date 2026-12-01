@@ -25,7 +25,7 @@ fn has_one_durable_terminal_tool_result(
     engine: &latte_engine::EngineHandle,
     tool_call_id: &str,
 ) -> bool {
-    engine.list_sessions().is_ok_and(|sessions| {
+    crate::e2e_suite::support::list_engine_sessions(engine).is_ok_and(|sessions| {
         sessions.len() == 1
             && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
             && sessions[0]
@@ -165,7 +165,7 @@ fn tui_without_provider_opens_and_guides_before_first_submission() {
             .workspace_root(scenario.root())
             .database_path(scenario.database_path())
             .build()
-            .and_then(|engine| engine.list_sessions())
+            .and_then(|engine| crate::e2e_suite::support::list_engine_sessions(&engine))
             .is_ok_and(|sessions| sessions.is_empty())
     }));
 
@@ -216,8 +216,7 @@ fn tui_runs_inside_a_real_pty_and_restores_terminal_modes() {
         .database_path(scenario.database_path())
         .build()
         .unwrap();
-    let user_entries = engine
-        .list_sessions()
+    let user_entries = crate::e2e_suite::support::list_engine_sessions(&engine)
         .unwrap()
         .into_iter()
         .flat_map(|session| session.transcript.entries)
@@ -264,7 +263,7 @@ fn tui_provider_configuration_failure_is_durable_and_keeps_multiline_input_usabl
             .database_path(scenario.database_path())
             .build()
             .ok()
-            .and_then(|engine| engine.list_sessions().ok())
+            .and_then(|engine| crate::e2e_suite::support::list_engine_sessions(&engine).ok())
             .is_some_and(|sessions| {
                 sessions.len() == 1
                     && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
@@ -292,7 +291,7 @@ fn tui_provider_configuration_failure_is_durable_and_keeps_multiline_input_usabl
             .database_path(scenario.database_path())
             .build()
             .ok()
-            .and_then(|engine| engine.list_sessions().ok())
+            .and_then(|engine| crate::e2e_suite::support::list_engine_sessions(&engine).ok())
             .is_some_and(|sessions| {
                 sessions.len() == 1
                     && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
@@ -355,7 +354,7 @@ fn tui_wrong_model_request_is_durable_retryable_and_never_restores_the_prompt() 
         .build()
         .unwrap();
     assert!(wait_until(Duration::from_secs(5), || {
-        engine.list_sessions().is_ok_and(|sessions| {
+        crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
             sessions.len() == 1
                 && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
                 && sessions[0].turns[0].status == latte_core::SessionTurnStatus::Failed
@@ -375,7 +374,7 @@ fn tui_wrong_model_request_is_durable_retryable_and_never_restores_the_prompt() 
     pty.write(b"retry-second\r");
     assert!(provider.wait_for_calls(2, Duration::from_secs(5)));
     assert!(wait_until(Duration::from_secs(5), || {
-        engine.list_sessions().is_ok_and(|sessions| {
+        crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
             sessions.len() == 1
                 && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
                 && sessions[0].turns.len() == 2
@@ -467,7 +466,7 @@ fn tui_model_picker_switches_provider_and_model_for_the_next_child() {
         .unwrap();
     assert!(
         wait_until(Duration::from_secs(5), || {
-            engine.list_sessions().is_ok_and(|sessions| {
+            crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
                 sessions.len() == 1
                     && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
                     && sessions[0].binding.provider_name == "alpha"
@@ -495,7 +494,7 @@ fn tui_model_picker_switches_provider_and_model_for_the_next_child() {
     let before_switch = pty.output().len();
     pty.write(ENTER);
     assert!(wait_until(Duration::from_secs(5), || {
-        engine.list_sessions().is_ok_and(|sessions| {
+        crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
             sessions.len() == 1
                 && sessions[0].binding.provider_name == "beta"
                 && sessions[0].binding.model == "beta-reasoning"
@@ -506,7 +505,7 @@ fn tui_model_picker_switches_provider_and_model_for_the_next_child() {
     pty.write(b"follow up on beta\r");
     assert!(beta.wait_for_calls(1, Duration::from_secs(5)));
     assert!(wait_until(Duration::from_secs(5), || {
-        engine.list_sessions().is_ok_and(|sessions| {
+        crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
             sessions.len() == 1
                 && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
                 && sessions[0].transcript.entries.iter().any(|entry| {
@@ -519,7 +518,7 @@ fn tui_model_picker_switches_provider_and_model_for_the_next_child() {
     assert_eq!(request.body["reasoning_effort"], "high");
     assert_eq!(request.body["max_tokens"], 4096);
 
-    let sessions = engine.list_sessions().unwrap();
+    let sessions = crate::e2e_suite::support::list_engine_sessions(&engine).unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].binding.provider_name, "beta");
     assert_eq!(sessions[0].binding.model, "beta-reasoning");
@@ -535,24 +534,24 @@ fn tui_model_picker_switches_provider_and_model_for_the_next_child() {
 fn rename_and_fork_from_tui(
     tui: &mut PtySession,
     engine: &latte_engine::EngineHandle,
-    workspace: &std::path::Path,
+    _workspace: &std::path::Path,
     parent_session_id: SessionId,
 ) {
     tui.write(b"/rename Renamed TUI source\r");
     assert!(wait_until(Duration::from_secs(5), || {
         engine
-            .search_sessions("renamed tui source", 10)
-            .is_ok_and(|sessions| {
-                sessions.len() == 1 && sessions[0].session_id == parent_session_id
+            .search_sessions_paged("renamed tui source", None, 10)
+            .is_ok_and(|page| {
+                page.items.len() == 1 && page.items[0].session_id == parent_session_id
             })
     }));
     tui.write(b"/fork TUI fork session\r");
     assert!(wait_until(Duration::from_secs(5), || {
         engine
-            .list_session_summaries_for_workspace(workspace.to_str().unwrap(), 10)
-            .is_ok_and(|sessions| {
-                sessions.len() == 2
-                    && sessions.iter().any(|session| {
+            .search_sessions_paged("", None, 10)
+            .is_ok_and(|page| {
+                page.items.len() == 2
+                    && page.items.iter().any(|session| {
                         session.parent_session_id == Some(parent_session_id)
                             && session.title == "TUI fork session"
                     })
@@ -589,7 +588,7 @@ fn tui_new_and_resume_use_workspace_session_catalog_without_calling_provider() {
             .database_path(scenario.database_path())
             .build()
             .ok()
-            .and_then(|engine| engine.list_sessions().ok())
+            .and_then(|engine| crate::e2e_suite::support::list_engine_sessions(&engine).ok())
             .is_some_and(|sessions| {
                 sessions.len() == 1 && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
             })
@@ -613,12 +612,14 @@ fn tui_new_and_resume_use_workspace_session_catalog_without_calling_provider() {
         .database_path(scenario.database_path())
         .build()
         .unwrap();
-    let session_id = engine.list_sessions().unwrap()[0].session_id;
+    let session_id =
+        crate::e2e_suite::support::list_engine_sessions(&engine).unwrap()[0].session_id;
     let workspace = std::fs::canonicalize(scenario.root()).unwrap();
     assert_eq!(
         engine
-            .list_session_summaries_for_workspace(workspace.to_str().unwrap(), 10)
+            .list_sessions_for_workspace_paged(workspace.to_str().unwrap(), None, 10)
             .unwrap()
+            .items
             .len(),
         1
     );
@@ -687,7 +688,12 @@ fn tui_new_and_resume_use_workspace_session_catalog_without_calling_provider() {
         .requests()
         .len()
         == 1));
-    assert_eq!(engine.list_sessions().unwrap().len(), 2);
+    assert_eq!(
+        crate::e2e_suite::support::list_engine_sessions(&engine)
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(provider.requests().len(), 1);
     resumed.write(F10);
     assert!(resumed.finish(Duration::from_secs(5)).0.success());
@@ -841,7 +847,7 @@ fn tui_dispatches_prompt_and_consumes_runtime_feedback_without_fixed_sleeps() {
         .database_path(scenario.database_path())
         .build()
         .unwrap();
-    let sessions = engine.list_sessions().unwrap();
+    let sessions = crate::e2e_suite::support::list_engine_sessions(&engine).unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].lifecycle, latte_core::SessionLifecycle::Ready);
     assert!(sessions[0].transcript.entries.iter().any(|entry| {
@@ -909,7 +915,7 @@ fn running_tui_queues_and_automatically_runs_the_next_multiline_turn() {
         .build()
         .unwrap();
     assert!(wait_until(Duration::from_secs(5), || {
-        engine.list_sessions().is_ok_and(|sessions| {
+        crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
             sessions.len() == 1
                 && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
                 && ["first answer", "queued answer"].iter().all(|answer| {
@@ -965,7 +971,7 @@ fn input_request_survives_tui_restart_and_exact_value_completes_the_same_child()
         .unwrap();
     assert!(
         wait_until(Duration::from_secs(5), || {
-            engine.list_sessions().is_ok_and(|sessions| {
+            crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
                 sessions.len() == 1
                     && sessions[0].lifecycle == latte_core::SessionLifecycle::WaitingInput
                     && matches!(
@@ -981,7 +987,8 @@ fn input_request_survives_tui_restart_and_exact_value_completes_the_same_child()
         "input request was not durable: {}",
         String::from_utf8_lossy(&first.output())
     );
-    let session_id = engine.list_sessions().unwrap()[0].session_id;
+    let session_id =
+        crate::e2e_suite::support::list_engine_sessions(&engine).unwrap()[0].session_id;
     first.write(F10);
     let (status, _) = first.finish(Duration::from_secs(5));
     assert!(status.success());
@@ -999,7 +1006,7 @@ fn input_request_survives_tui_restart_and_exact_value_completes_the_same_child()
     assert!(provider.wait_for_calls(2, Duration::from_secs(5)));
     assert!(
         wait_until(Duration::from_secs(5), || {
-            engine.list_sessions().is_ok_and(|sessions| {
+            crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
                 sessions.len() == 1
                     && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
                     && sessions[0].pending.is_none()
@@ -1057,7 +1064,8 @@ fn failed_input_submission_restores_multiline_value_without_committing_a_user_ca
         .database_path(scenario.database_path())
         .build()
         .unwrap();
-    let session_id = engine.list_sessions().unwrap()[0].session_id;
+    let session_id =
+        crate::e2e_suite::support::list_engine_sessions(&engine).unwrap()[0].session_id;
 
     // Changing the immutable binding makes provider resolution fail before
     // ProvideInput can commit its user card.
@@ -1094,7 +1102,7 @@ fn failed_input_submission_restores_multiline_value_without_committing_a_user_ca
         String::from_utf8_lossy(&resumed.output())
     );
 
-    let sessions = engine.list_sessions().unwrap();
+    let sessions = crate::e2e_suite::support::list_engine_sessions(&engine).unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(
         sessions[0].lifecycle,
@@ -1154,7 +1162,7 @@ fn invalid_input_request_id_fails_before_any_pending_card_is_persisted() {
         .unwrap();
     assert!(
         wait_until(Duration::from_secs(5), || {
-            engine.list_sessions().is_ok_and(|sessions| {
+            crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
                 sessions.len() == 1
                     && sessions[0].lifecycle == latte_core::SessionLifecycle::Failed
                     && sessions[0].pending.is_none()
@@ -1163,7 +1171,7 @@ fn invalid_input_request_id_fails_before_any_pending_card_is_persisted() {
         "invalid input id did not fail closed: {}",
         String::from_utf8_lossy(&pty.output())
     );
-    let sessions = engine.list_sessions().unwrap();
+    let sessions = crate::e2e_suite::support::list_engine_sessions(&engine).unwrap();
     assert!(
         !sessions[0]
             .transcript
@@ -1203,7 +1211,7 @@ fn completed_tui_session_accepts_a_follow_up_as_an_immutable_child_with_history(
         .database_path(scenario.database_path())
         .build()
         .unwrap();
-    let first = engine.list_sessions().unwrap();
+    let first = crate::e2e_suite::support::list_engine_sessions(&engine).unwrap();
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].turns.len(), 1);
     let parent_id = first[0].turns[0].turn_id;
@@ -1212,7 +1220,7 @@ fn completed_tui_session_accepts_a_follow_up_as_an_immutable_child_with_history(
     assert!(provider.wait_for_calls(2, Duration::from_secs(5)));
     assert!(
         wait_until(Duration::from_secs(5), || {
-            engine.list_sessions().is_ok_and(|sessions| {
+            crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
                 sessions.len() == 1
                     && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
                     && sessions[0].turns.len() == 2
@@ -1226,7 +1234,7 @@ fn completed_tui_session_accepts_a_follow_up_as_an_immutable_child_with_history(
         String::from_utf8_lossy(&pty.output())
     );
     provider.assert_consumed();
-    let sessions = engine.list_sessions().unwrap();
+    let sessions = crate::e2e_suite::support::list_engine_sessions(&engine).unwrap();
     assert_eq!(sessions[0].turns[0].turn_id, parent_id);
     assert_eq!(sessions[0].turns[1].parent_turn_id, Some(parent_id));
     assert_eq!(sessions[0].turns[1].turn_ordinal, 1);
@@ -1278,13 +1286,15 @@ fn tui_resumes_the_newest_500_cards_and_reconciles_a_follow_up_after_the_boundar
         .build()
         .unwrap();
     assert!(wait_until(Duration::from_secs(5), || {
-        engine.list_sessions().is_ok_and(|sessions| {
+        crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
             sessions.len() == 1
                 && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
                 && sessions[0].turns.len() == 1
         })
     }));
-    let initial = engine.list_sessions().unwrap().remove(0);
+    let initial = crate::e2e_suite::support::list_engine_sessions(&engine)
+        .unwrap()
+        .remove(0);
     let session_id = initial.session_id;
     let parent_turn_id = initial.turns[0].turn_id;
     first.write(F10);
@@ -1378,7 +1388,7 @@ fn tui_resumes_the_newest_500_cards_and_reconciles_a_follow_up_after_the_boundar
     resumed.write(b"follow up beyond the 500-card boundary\r");
     assert!(provider.wait_for_calls(2, Duration::from_secs(5)));
     assert!(wait_until(Duration::from_secs(5), || {
-        engine.list_sessions().is_ok_and(|sessions| {
+        crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
             sessions.len() == 1
                 && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
                 && sessions[0].pending.is_none()
@@ -1445,7 +1455,7 @@ fn permission_card_requires_exact_keys_and_resolves_once() {
             .database_path(denied_scenario.database_path())
             .build()
             .unwrap();
-        let sessions = engine.list_sessions().unwrap();
+        let sessions = crate::e2e_suite::support::list_engine_sessions(&engine).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(
             sessions[0].lifecycle,
@@ -1454,13 +1464,14 @@ fn permission_card_requires_exact_keys_and_resolves_once() {
         assert!(sessions[0].pending.is_some());
     };
     assert_still_waiting();
-    let denied_session_id = latte_engine::EngineBuilder::new()
-        .workspace_root(denied_scenario.root())
-        .database_path(denied_scenario.database_path())
-        .build()
-        .unwrap()
-        .list_sessions()
-        .unwrap()[0]
+    let denied_session_id = crate::e2e_suite::support::list_engine_sessions(
+        &latte_engine::EngineBuilder::new()
+            .workspace_root(denied_scenario.root())
+            .database_path(denied_scenario.database_path())
+            .build()
+            .unwrap(),
+    )
+    .unwrap()[0]
         .session_id;
     assert!(!denied_scenario.root().join("new.txt").exists());
     assert_eq!(denied_provider.requests().len(), 1);
@@ -1497,13 +1508,14 @@ fn permission_card_requires_exact_keys_and_resolves_once() {
         "TUI did not render the post-denial follow-up: {}",
         String::from_utf8_lossy(&deny_pty.output())
     );
-    let denied_sessions = latte_engine::EngineBuilder::new()
-        .workspace_root(denied_scenario.root())
-        .database_path(denied_scenario.database_path())
-        .build()
-        .unwrap()
-        .list_sessions()
-        .unwrap();
+    let denied_sessions = crate::e2e_suite::support::list_engine_sessions(
+        &latte_engine::EngineBuilder::new()
+            .workspace_root(denied_scenario.root())
+            .database_path(denied_scenario.database_path())
+            .build()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         denied_sessions[0].lifecycle,
         latte_core::SessionLifecycle::Ready
@@ -1612,7 +1624,7 @@ fn ctrl_c_cancels_the_active_process_group_before_the_second_press_exits() {
         .database_path(scenario.database_path())
         .build()
         .unwrap();
-    let sessions = engine.list_sessions().unwrap();
+    let sessions = crate::e2e_suite::support::list_engine_sessions(&engine).unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(
         sessions[0].lifecycle,
@@ -1679,7 +1691,7 @@ fn ctrl_c_cancels_the_active_process_group_before_the_second_press_exits() {
         latte_engine::EffectStatus::Unknown
     );
     assert_eq!(
-        engine.list_sessions().unwrap()[0].lifecycle,
+        crate::e2e_suite::support::list_engine_sessions(&engine).unwrap()[0].lifecycle,
         latte_core::SessionLifecycle::ReconciliationRequired
     );
 
@@ -1689,7 +1701,7 @@ fn ctrl_c_cancels_the_active_process_group_before_the_second_press_exits() {
             engine
                 .effect_status(&effect_ids[0])
                 .is_ok_and(|status| status == latte_engine::EffectStatus::ObservedFailed)
-                && engine.list_sessions().is_ok_and(|sessions| {
+                && crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
                     sessions.len() == 1
                         && sessions[0].lifecycle == latte_core::SessionLifecycle::Failed
                         && sessions[0].pending.is_none()
@@ -1784,7 +1796,7 @@ fn process_timeout_reaps_the_group_and_returns_one_terminal_tool_result() {
     pty.write(F10);
     let (status, _) = pty.finish(Duration::from_secs(5));
     assert!(status.success());
-    let sessions = engine.list_sessions().unwrap();
+    let sessions = crate::e2e_suite::support::list_engine_sessions(&engine).unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].lifecycle, latte_core::SessionLifecycle::Ready);
     assert_eq!(
@@ -1993,7 +2005,7 @@ fn tui_slash_compact_validates_availability_compacts_history_and_refreshes_conte
         .build()
         .unwrap();
     assert!(wait_until(Duration::from_secs(5), || {
-        engine.list_sessions().is_ok_and(|sessions| {
+        crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
             sessions.len() == 1 && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
         })
     }));
@@ -2009,7 +2021,7 @@ fn tui_slash_compact_validates_availability_compacts_history_and_refreshes_conte
     pty.write(b"second turn before manual compact\r");
     assert!(provider.wait_for_calls(2, Duration::from_secs(5)));
     assert!(wait_until(Duration::from_secs(5), || {
-        engine.list_sessions().is_ok_and(|sessions| {
+        crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
             sessions.len() == 1
                 && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
                 && sessions[0].turns.len() == 2
@@ -2035,7 +2047,7 @@ fn tui_slash_compact_validates_availability_compacts_history_and_refreshes_conte
         pty_screen_text(&pty.output(), 40, 120)
     );
     assert!(wait_until(Duration::from_secs(5), || {
-        engine.list_sessions().is_ok_and(|sessions| {
+        crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
             sessions[0]
                 .transcript
                 .entries
@@ -2143,7 +2155,7 @@ fn tui_slash_cancel_and_batch4_permission_outcomes_preserve_session_safety() {
     pty.write(b"/cancel\r");
     assert!(
         wait_until(Duration::from_secs(5), || {
-            cancel_engine.list_sessions().is_ok_and(|sessions| {
+            crate::e2e_suite::support::list_engine_sessions(&cancel_engine).is_ok_and(|sessions| {
                 sessions.len() == 1
                     && sessions[0].lifecycle == latte_core::SessionLifecycle::Interrupted
                     && sessions[0].turns[0].status == latte_core::SessionTurnStatus::Interrupted
@@ -2224,7 +2236,7 @@ fn tui_slash_cancel_and_batch4_permission_outcomes_preserve_session_safety() {
         .build()
         .unwrap();
     assert!(wait_until(Duration::from_secs(5), || {
-        perm_engine.list_sessions().is_ok_and(|sessions| {
+        crate::e2e_suite::support::list_engine_sessions(&perm_engine).is_ok_and(|sessions| {
             sessions.len() == 1
                 && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
                 && sessions[0].turns.len() == 1
@@ -2246,7 +2258,7 @@ fn tui_slash_cancel_and_batch4_permission_outcomes_preserve_session_safety() {
     ));
     perm_pty.write(CTRL_C);
     assert!(wait_until(Duration::from_secs(5), || {
-        perm_engine.list_sessions().is_ok_and(|sessions| {
+        crate::e2e_suite::support::list_engine_sessions(&perm_engine).is_ok_and(|sessions| {
             sessions.len() == 1
                 && sessions[0].lifecycle == latte_core::SessionLifecycle::Failed
                 && sessions[0].turns.len() == 2
@@ -4604,4 +4616,73 @@ fn tui_welcome_error_restore_exact_title_disambiguation_and_queued_follow_up() {
     pty.write(F10);
     assert!(pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(15)));
     assert!(pty.finish(Duration::from_secs(20)).0.success());
+
+    // 4. Anthropic SSE streaming in TUI (`thinking_delta` + `text_delta` chunked delivery):
+    //    exercises `spawn_sse_bridge` `StreamEvent::Progress`, `record_progress` (`ThinkingDelta`
+    //    + `AssistantDelta`), `append_bounded`, and in-flight progress rendering.
+    let stream_scen = Scenario::new();
+    let stream_sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":0}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Analyzing streaming progress Part A. \"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Part B reasoning complete.\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_tui_stream\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"TUI-STREAM-DELTA-ONE \"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"TUI-STREAM-DELTA-FINAL\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":20}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let stream_prov =
+        ScriptedProvider::start([ProviderReply::raw(200, "text/event-stream", stream_sse)
+            .chunked(64, Duration::from_millis(20))]);
+    let stream_base = stream_prov
+        .endpoint()
+        .trim_end_matches("/chat/completions")
+        .to_owned();
+    std::fs::create_dir_all(stream_scen.home().join(".latte")).unwrap();
+    std::fs::write(
+        stream_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"claude/stream-model",providers:{{claude:{{type:"anthropic-messages",models:{{"stream-model":{{options:{{reasoning_effort:"high",max_tokens:4096}}}}}},base_url:{stream_base:?},api_key:{{source:"env",name:"TEST_ANTHROPIC_TOKEN"}}}}}},database:{{path:".latte/latte-code.db"}},verification:{{argv:["/usr/bin/true"]}}}}"#,
+        ),
+    )
+    .unwrap();
+    let mut stream_cmd = stream_scen.command(&["tui"]);
+    stream_cmd.env("TEST_ANTHROPIC_TOKEN", "tui-anth-stream-key");
+    let mut stream_pty = PtySession::spawn_with_size(stream_cmd, 28, 120);
+    assert!(stream_pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    stream_pty.write(b"stream thinking and text deltas\r");
+    assert!(
+        wait_for_screen_text(
+            &stream_pty,
+            28,
+            120,
+            "TUI-STREAM-DELTA-FINAL",
+            Duration::from_secs(10)
+        ),
+        "expected Anthropic streamed text completion in TUI:\n{}",
+        pty_screen_text(&stream_pty.output(), 28, 120)
+    );
+    stream_prov.assert_consumed();
+    stream_pty.write(F10);
+    if !stream_pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(3)) {
+        stream_pty.write(F10);
+        assert!(stream_pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(12)));
+    }
+    assert!(stream_pty.finish(Duration::from_secs(20)).0.success());
 }

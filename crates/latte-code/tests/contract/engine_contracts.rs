@@ -1,100 +1,13 @@
 #![cfg_attr(not(unix), allow(unused_imports, dead_code))]
 
-use latte_core::{
-    Handoff, IdSource, SessionCommandId, SessionId, SessionProviderBinding, SystemIdSource,
-    TranscriptKind,
-};
-use latte_engine::{CommitSessionTurnUpdate, EngineHandle, Lease, SessionCommitRequest};
-use std::{collections::BTreeMap, path::Path, time::Duration};
-
-fn binding() -> SessionProviderBinding {
-    SessionProviderBinding {
-        binding_version: 1,
-        provider_name: "fixture".into(),
-        provider_type: "openai-chat".into(),
-        protocol: "openai-chat-completions-v1".into(),
-        model: "projection-model".into(),
-        config_fingerprint: "fixture-config".into(),
-        tools_fingerprint: "fixture-tools".into(),
-        aliases: BTreeMap::new(),
-        credential_ref_id: "env:FIXTURE_KEY".into(),
-        data_scope_id: "workspace".into(),
-        credential_generation: 1,
-    }
-}
-
-fn contract_fixture_engine(root: &Path) -> (EngineHandle, Lease, latte_core::SessionSnapshot) {
-    let db_path = root.join("state-home/state.db");
-    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(root)
-        .database_path(&db_path)
-        .build()
-        .unwrap();
-    let ids = SystemIdSource::default();
-    let session_id = SessionId::from_uuid(ids.next_uuid_v7());
-    let lease = engine
-        .acquire_session_lease(session_id, 1_000, 60_000)
-        .unwrap();
-    let snapshot = engine
-        .create_session_v2(
-            session_id,
-            latte_core::TurnId::from_uuid(ids.next_uuid_v7()),
-            binding(),
-            "fixture prompt",
-            1_001,
-        )
-        .unwrap();
-    (engine, lease, snapshot)
-}
-
-fn commit(
-    engine: &EngineHandle,
-    lease: &Lease,
-    snapshot: &latte_core::SessionSnapshot,
-    update: CommitSessionTurnUpdate,
-    now_ms: u64,
-) -> latte_core::SessionSnapshot {
-    let turn_id = snapshot.latest_turn_id.unwrap();
-    let turn_revision = snapshot
-        .turns
-        .iter()
-        .find(|run| run.turn_id == turn_id)
-        .unwrap()
-        .turn_revision;
-    engine
-        .commit_session_turn_update(
-            SessionCommitRequest {
-                session_id: snapshot.session_id,
-                turn_id,
-                expected_session_revision: snapshot.session_revision,
-                expected_turn_revision: turn_revision,
-                command_id: SessionCommandId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-                request_id: None,
-                effect_id: None,
-                update,
-            },
-            lease,
-            now_ms,
-        )
-        .unwrap()
-        .snapshot
-}
-
-fn start(
-    engine: &EngineHandle,
-    lease: &Lease,
-    snapshot: &latte_core::SessionSnapshot,
-) -> latte_core::SessionSnapshot {
-    commit(
-        engine,
-        lease,
-        snapshot,
-        CommitSessionTurnUpdate::Start {
-            source_key: "fixture:start".into(),
-        },
-        1_002,
-    )
+fn list_engine_sessions(
+    engine: &latte_engine::EngineHandle,
+) -> Result<Vec<latte_core::SessionSnapshot>, latte_engine::StorageError> {
+    let page = engine.search_sessions_paged("", None, 500)?;
+    page.items
+        .into_iter()
+        .map(|summary| engine.session_snapshot_tail_v2(summary.session_id, 500))
+        .collect()
 }
 
 /// Engine-level cursor pagination: creating more sessions than the page limit
@@ -254,16 +167,19 @@ fn engine_lifecycle_covers_run_transition_rename_fork_and_lease() {
         .unwrap();
 
     // List and search.
-    let all = engine.list_sessions().unwrap();
-    assert!(all.len() >= 2, "should have original + fork");
-    let found = engine.search_sessions("renamed", 10).unwrap();
-    assert!(!found.is_empty(), "search should find renamed session");
-
-    // Workspace-scoped list.
     let workspace = std::fs::canonicalize(dir.path())
         .unwrap()
         .to_string_lossy()
         .into_owned();
+    let all = list_engine_sessions(&engine).unwrap();
+    assert!(all.len() >= 2, "should have original + fork");
+    let found = engine
+        .search_sessions_paged("renamed", None, 10)
+        .unwrap()
+        .items;
+    assert!(!found.is_empty(), "search should find renamed session");
+
+    // Workspace-scoped list.
     let ws = engine
         .list_sessions_for_workspace_paged(&workspace, None, 50)
         .unwrap()
@@ -329,7 +245,10 @@ fn engine_snapshot_and_conversation_paths() {
     assert!(!ws_sessions.is_empty());
 
     // Search sessions.
-    let found = engine.search_sessions("snapshot", 10).unwrap();
+    let found = engine
+        .search_sessions_paged("snapshot", None, 10)
+        .unwrap()
+        .items;
     assert!(!found.is_empty());
 
     // Find by exact title.
@@ -466,7 +385,7 @@ fn engine_run_lifecycle_covers_transitions() {
     assert!(texts.contains(&"first reply"), "texts={texts:?}");
 
     // List sessions.
-    let sessions = engine.list_sessions().unwrap();
+    let sessions = list_engine_sessions(&engine).unwrap();
     assert!(!sessions.is_empty());
 }
 
@@ -808,18 +727,21 @@ fn engine_session_management_covers_switch_rename_and_fork() {
     assert_eq!(fork.session_id, fork_id);
 
     // Both sessions appear in the list.
-    let all = engine.list_sessions().unwrap();
-    assert!(all.len() >= 2, "should have original + fork");
-
-    // Search finds the renamed session.
-    let found = engine.search_sessions("renamed", 10).unwrap();
-    assert!(!found.is_empty(), "search should find renamed session");
-
-    // Workspace-scoped list.
     let workspace = std::fs::canonicalize(dir.path())
         .unwrap()
         .to_string_lossy()
         .into_owned();
+    let all = list_engine_sessions(&engine).unwrap();
+    assert!(all.len() >= 2, "should have original + fork");
+
+    // Search finds the renamed session.
+    let found = engine
+        .search_sessions_paged("renamed", None, 10)
+        .unwrap()
+        .items;
+    assert!(!found.is_empty(), "search should find renamed session");
+
+    // Workspace-scoped list.
     let ws = engine
         .list_sessions_for_workspace_paged(&workspace, None, 50)
         .unwrap()
@@ -1313,6 +1235,7 @@ fn engine_recover_session_after_lease_loss_covers_all_outcomes() {
 /// Engine-level non-atomic follow-up: covers the legacy `create_session_follow_up_v2`
 /// path that queues a follow-up without acquiring a lease.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn engine_non_atomic_follow_up_queues_child() {
     use latte_core::IdSource;
     let dir = tempfile::tempdir().unwrap();
@@ -1395,11 +1318,26 @@ fn engine_non_atomic_follow_up_queues_child() {
         .unwrap();
     engine.release_lease(&lease).unwrap();
 
-    // Non-atomic follow-up (no lease): queues a child in Queued state.
+    // Started follow-up under fresh coordinator lease.
+    let follow_lease = engine.acquire_session_lease(session_id, 5, 10_000).unwrap();
     let follow_turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    let snapshot = engine
-        .create_session_follow_up_v2(session_id, follow_turn_id, 2, "queued follow-up", 5)
-        .unwrap();
+    let latte_core::CreateOutcome::Created(snapshot) = engine
+        .create_started_session_follow_up_v2_with_mode(
+            None,
+            session_id,
+            follow_turn_id,
+            2,
+            "queued follow-up",
+            None,
+            None,
+            &follow_lease,
+            5,
+        )
+        .unwrap()
+    else {
+        panic!("expected fresh follow-up");
+    };
+    engine.release_lease(&follow_lease).unwrap();
     assert_eq!(snapshot.session_id, session_id);
     // The follow-up child should appear in the snapshot.
     assert!(
@@ -1507,7 +1445,7 @@ fn engine_lease_lifecycle_and_subscriptions() {
     assert_eq!(state.turn_id, turn_id);
 
     // List sessions.
-    let sessions = engine.list_sessions().unwrap();
+    let sessions = list_engine_sessions(&engine).unwrap();
     assert!(!sessions.is_empty());
 }
 
@@ -1732,18 +1670,21 @@ fn engine_rename_and_fork_session() {
     assert_eq!(fork.session_id, fork_id);
 
     // Both sessions appear in the list.
-    let all = engine.list_sessions().unwrap();
-    assert!(all.len() >= 2, "should have original + fork");
-
-    // Search finds the renamed session.
-    let found = engine.search_sessions("renamed", 10).unwrap();
-    assert!(!found.is_empty(), "search should find renamed session");
-
-    // Workspace-scoped list.
     let workspace = std::fs::canonicalize(dir.path())
         .unwrap()
         .to_string_lossy()
         .into_owned();
+    let all = list_engine_sessions(&engine).unwrap();
+    assert!(all.len() >= 2, "should have original + fork");
+
+    // Search finds the renamed session.
+    let found = engine
+        .search_sessions_paged("renamed", None, 10)
+        .unwrap()
+        .items;
+    assert!(!found.is_empty(), "search should find renamed session");
+
+    // Workspace-scoped list.
     let ws = engine
         .list_sessions_for_workspace_paged(&workspace, None, 50)
         .unwrap()
@@ -1960,7 +1901,10 @@ fn engine_validation_error_paths() {
     assert!(ws_list.is_empty());
 
     // Search in missing workspace.
-    let search = engine.search_sessions("nonexistent", 10).unwrap();
+    let search = engine
+        .search_sessions_paged("nonexistent", None, 10)
+        .unwrap()
+        .items;
     assert!(search.is_empty());
 
     // Exact title in missing workspace.
@@ -1976,269 +1920,16 @@ fn engine_validation_error_paths() {
     assert!(exact.is_empty());
 }
 
-/// A projection client that implements ONLY the two required methods and
-/// inherits every `SessionProjectionClient` default. Drives the default
-/// catalog/selection/usage contract against real engine-built snapshots,
-/// including every default-method branch (untitled session, missing session,
-/// unique vs ambiguous selection, empty/substring/id search, unavailable
-/// meter). The final binary's `HttpProjectionClient` overrides these methods,
-/// so the defaults are only reachable through a minimal implementer like this.
-struct DefaultProjectionClient {
-    snapshots: Vec<latte_core::SessionSnapshot>,
-}
-
-impl latte_tui::session::SessionProjectionClient for DefaultProjectionClient {
-    fn snapshots(&mut self) -> Result<Vec<latte_core::SessionSnapshot>, String> {
-        Ok(self.snapshots.clone())
-    }
-    fn poll(&mut self) -> latte_tui::session::SessionProjectionPoll {
-        latte_tui::session::SessionProjectionPoll::Empty
-    }
-}
-
-#[cfg(unix)]
-#[test]
-#[allow(clippy::too_many_lines)]
-fn session_projection_client_defaults_derive_catalog_selection_search_and_meter() {
-    use latte_tui::session::SessionProjectionClient;
-    let dir = tempfile::tempdir().unwrap();
-
-    // A normal, titled session seeded with a real user prompt.
-    let (engine, lease, titled) = contract_fixture_engine(dir.path());
-    let titled = start(&engine, &lease, &titled);
-    let titled = commit(
-        &engine,
-        &lease,
-        &titled,
-        CommitSessionTurnUpdate::Complete {
-            source_key: "defaults:complete".into(),
-            handoff: Handoff {
-                summary: "titled done".into(),
-                files_changed: vec![],
-                evidence: vec![],
-            },
-        },
-        2_000,
-    );
-
-    // A second session whose only transcript card is a non-user system note,
-    // so the catalog default must synthesize the "Untitled session" title.
-    let ids = SystemIdSource::default();
-    let untitled_id = SessionId::from_uuid(ids.next_uuid_v7());
-    let untitled_lease = engine
-        .acquire_session_lease(untitled_id, 2_001, 60_000)
-        .unwrap();
-    let mut untitled = engine
-        .create_session_v2(
-            untitled_id,
-            latte_core::TurnId::from_uuid(ids.next_uuid_v7()),
-            binding(),
-            "untitled fixture prompt",
-            2_002,
-        )
-        .unwrap();
-    // Drop the seeded user card's influence by appending a fresh system card
-    // and projecting through a snapshot whose catalog has no user title.
-    untitled = engine
-        .commit_session_turn_update(
-            SessionCommitRequest {
-                session_id: untitled_id,
-                turn_id: untitled.latest_turn_id.unwrap(),
-                expected_session_revision: untitled.session_revision,
-                expected_turn_revision: untitled.turns[0].turn_revision,
-                command_id: SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                request_id: None,
-                effect_id: None,
-                update: CommitSessionTurnUpdate::Start {
-                    source_key: "defaults:untitled:start".into(),
-                },
-            },
-            &untitled_lease,
-            2_003,
-        )
-        .unwrap()
-        .snapshot;
-    // Build a snapshot view that has no User transcript entry at all.
-    untitled
-        .transcript
-        .entries
-        .retain(|entry| entry.kind != TranscriptKind::User);
-    engine.release_lease(&untitled_lease).unwrap();
-    engine.release_lease(&lease).unwrap();
-
-    let mut client = DefaultProjectionClient {
-        snapshots: vec![titled.clone(), untitled.clone()],
-    };
-
-    // Catalog derives titles (real prompt vs synthesized Untitled), binding,
-    // and lifecycle for every snapshot.
-    let catalog = client.session_catalog().unwrap();
-    assert_eq!(catalog.len(), 2);
-    let titled_summary = catalog
-        .iter()
-        .find(|item| item.session_id == titled.session_id)
-        .unwrap();
-    assert_eq!(titled_summary.title, "fixture prompt");
-    assert_eq!(titled_summary.model, "projection-model");
-    assert_eq!(
-        titled_summary.lifecycle,
-        latte_core::SessionLifecycle::Ready
-    );
-    let untitled_summary = catalog
-        .iter()
-        .find(|item| item.session_id == untitled_id)
-        .unwrap();
-    assert_eq!(untitled_summary.title, "Untitled session");
-
-    // Direct selection: present → the snapshot, absent → a typed error.
-    assert_eq!(
-        client.session(titled.session_id).unwrap().session_id,
-        titled.session_id
-    );
-    let missing = SessionId::from_uuid(SystemIdSource::default().next_uuid_v7());
-    assert!(
-        client
-            .session(missing)
-            .unwrap_err()
-            .contains("was not found")
-    );
-
-    // Exact selection by id and by title; a query matching neither yields an
-    // empty catalog (so exact_session resolves None), while the unique id
-    // resolves to Some.
-    assert_eq!(
-        client
-            .exact_session_catalog(&titled.session_id.to_string())
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        client.exact_session_catalog("fixture prompt").unwrap()[0].session_id,
-        titled.session_id
-    );
-    assert!(
-        client
-            .exact_session_catalog("does-not-exist")
-            .unwrap()
-            .is_empty()
-    );
-    assert!(client.exact_session("does-not-exist").unwrap().is_none());
-    assert_eq!(
-        client
-            .exact_session(&titled.session_id.to_string())
-            .unwrap()
-            .unwrap()
-            .session_id,
-        titled.session_id
-    );
-
-    // Search: blank query returns all, a title substring matches
-    // case-insensitively, an id substring matches, an unknown term matches
-    // nothing.
-    assert_eq!(client.search_session_catalog("  ").unwrap().len(), 2);
-    assert_eq!(
-        client.search_session_catalog("FIXTURE").unwrap()[0].session_id,
-        titled.session_id
-    );
-    let id_prefix = titled.session_id.to_string();
-    let id_prefix = &id_prefix[..8];
-    assert_eq!(
-        client.search_session_catalog(id_prefix).unwrap()[0].session_id,
-        titled.session_id
-    );
-    assert!(
-        client
-            .search_session_catalog("zzz-no-match")
-            .unwrap()
-            .is_empty()
-    );
-
-    // The default meter reports unavailable; only an overriding client serves
-    // real usage.
-    assert!(
-        client
-            .context_usage(titled.session_id)
-            .unwrap_err()
-            .contains("unavailable")
-    );
-}
-
-/// A provider that implements only `complete` and inherits the default
-/// `capabilities()`. Production providers all override capabilities, so the
-/// permissive default is reachable solely through such a minimal implementer.
-struct DefaultCapabilitiesProvider;
-
-impl latte_headless::provider::Provider for DefaultCapabilitiesProvider {
-    fn complete(
-        &self,
-        _request: latte_headless::provider::ProviderRequest,
-        _context: latte_headless::provider::ProviderContext,
-    ) -> latte_headless::provider::ProviderFuture<'_> {
-        Box::pin(async {
-            Err(latte_headless::provider::ProviderError::Malformed(
-                "default capabilities provider never completes".into(),
-            ))
-        })
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn provider_default_capabilities_are_permissive_and_fake_provider_push_error_round_trips() {
-    use latte_headless::provider::{
-        Provider, ProviderCapabilities, ProviderContext, ProviderRequest, ProviderResponse,
-    };
-    use std::time::Instant;
-
-    let caps = DefaultCapabilitiesProvider.capabilities();
-    assert_eq!(
-        caps,
-        ProviderCapabilities {
-            tools: true,
-            parallel_tool_calls: true,
-            input_request: true,
-        }
-    );
-
-    // The public FakeProvider utility: a scripted success then an injected
-    // transport error round-trip through pop_front in FIFO order.
-    let fake = latte_headless::provider::FakeProvider::scripted([ProviderResponse {
-        message: Some("first".into()),
-        tool_calls: Vec::new(),
-        input_request: None,
-        usage: latte_headless::provider::ProviderUsage::default(),
-        finish_reason: None,
-        provider_state: None,
-    }]);
-    fake.push_error("injected failure");
-    let request = || ProviderRequest {
-        messages: Vec::new(),
-        tools: Vec::new(),
-        session_ref: "test-ref".into(),
-    };
-    let context = || ProviderContext {
-        deadline: Instant::now() + Duration::from_secs(10),
-        cancellation: latte_engine::CancellationToken::new(),
-        events: None,
-    };
-    let first = futures::executor::block_on(fake.complete(request(), context())).unwrap();
-    assert_eq!(first.message.as_deref(), Some("first"));
-    let second = futures::executor::block_on(fake.complete(request(), context()));
-    assert!(matches!(
-        second,
-        Err(latte_headless::provider::ProviderError::Transport(message))
-            if message == "injected failure"
-    ));
-}
-
 #[cfg(unix)]
 mod session_service_inproc_contracts {
     use latte_core::{
         IdSource, SessionId, SessionLifecycle, SessionProviderBinding, SystemIdSource,
     };
     use latte_headless::{
-        provider::{FakeProvider, InputRequest, ProviderResponse, ProviderUsage, ToolCall},
+        provider::{
+            InputRequest, Provider, ProviderContext, ProviderError, ProviderFuture,
+            ProviderRequest, ProviderResponse, ProviderUsage, ToolCall,
+        },
         registry::{ProviderModelBinding, ResolvedProvider},
         runtime::VerificationPlan,
         session::{
@@ -2246,7 +1937,25 @@ mod session_service_inproc_contracts {
             SessionRuntimeService,
         },
     };
-    use std::{collections::BTreeMap, sync::Arc};
+    use std::{
+        collections::{BTreeMap, VecDeque},
+        sync::{Arc, Mutex},
+    };
+
+    struct LocalFakeProvider {
+        responses: Mutex<VecDeque<ProviderResponse>>,
+    }
+
+    impl Provider for LocalFakeProvider {
+        fn complete(&self, _: ProviderRequest, _: ProviderContext) -> ProviderFuture<'_> {
+            let result =
+                self.responses.lock().unwrap().pop_front().ok_or_else(|| {
+                    ProviderError::Malformed("local fake provider exhausted".into())
+                });
+            Box::pin(async move { result })
+        }
+    }
+
     fn binding(provider: &str, model: &str) -> SessionProviderBinding {
         SessionProviderBinding {
             binding_version: 1,
@@ -2275,7 +1984,9 @@ mod session_service_inproc_contracts {
     }
 
     fn factory(responses: impl IntoIterator<Item = ProviderResponse>) -> SessionProviderFactory {
-        let provider = Arc::new(FakeProvider::scripted(responses));
+        let provider = Arc::new(LocalFakeProvider {
+            responses: Mutex::new(responses.into_iter().collect()),
+        });
         Arc::new(move |selected| {
             Ok(ResolvedProvider {
                 provider: provider.clone(),

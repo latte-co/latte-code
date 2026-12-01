@@ -2,11 +2,12 @@ use latte_core::valid_openai_chat_tool_call_id;
 use latte_engine::ToolDescriptor;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(test)]
+use std::{collections::VecDeque, sync::Mutex};
 use std::{
-    collections::VecDeque,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use thiserror::Error;
@@ -60,6 +61,7 @@ impl Message {
                 | (Self::Tool { .. }, "tool")
         )
     }
+    #[cfg(test)]
     #[must_use]
     pub fn content(&self) -> Option<&str> {
         match self {
@@ -182,6 +184,7 @@ pub struct ProviderContext {
     pub events: Option<Arc<dyn ProviderEventSink>>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderCapabilities {
     pub tools: bool,
@@ -245,6 +248,7 @@ pub type ProviderFuture<'a> =
     Pin<Box<dyn Future<Output = Result<ProviderResponse, ProviderError>> + Send + 'a>>;
 pub trait Provider: Send + Sync + 'static {
     fn complete(&self, request: ProviderRequest, context: ProviderContext) -> ProviderFuture<'_>;
+    #[cfg(test)]
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             tools: true,
@@ -254,10 +258,12 @@ pub trait Provider: Send + Sync + 'static {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct FakeProvider {
     responses: Mutex<VecDeque<Result<ProviderResponse, String>>>,
 }
+#[cfg(test)]
 impl FakeProvider {
     #[must_use]
     pub fn scripted(values: impl IntoIterator<Item = ProviderResponse>) -> Self {
@@ -269,6 +275,7 @@ impl FakeProvider {
         self.responses.lock().unwrap().push_back(Err(error.into()));
     }
 }
+#[cfg(test)]
 impl Provider for FakeProvider {
     fn complete(&self, _: ProviderRequest, _: ProviderContext) -> ProviderFuture<'_> {
         let result = self
@@ -646,6 +653,7 @@ impl Provider for OpenAiProvider {
             decode_wire(wire, this.compatibility_input_request)
         })
     }
+    #[cfg(test)]
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             tools: true,
@@ -1895,6 +1903,7 @@ impl Provider for AnthropicProvider {
         })
     }
 
+    #[cfg(test)]
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             tools: true,

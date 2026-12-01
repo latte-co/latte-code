@@ -412,7 +412,7 @@ fn constrained_idle_view_and_retry_progress_render_in_real_ptys() {
         .build()
         .unwrap();
     assert!(wait_until(Duration::from_secs(5), || {
-        engine.list_sessions().is_ok_and(|sessions| {
+        crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
             sessions.len() == 1
                 && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
                 && sessions[0].transcript.entries.iter().any(|entry| {
