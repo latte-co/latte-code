@@ -2382,6 +2382,38 @@ fn final_binary_git_diff_uses_isolated_git_dir_immune_to_concurrent_filter_confi
         "{last_body}"
     );
 
+    // Split-index `.git/index` whose `sharedindex.<oid>` was pruned fails closed after bounded retries.
+    for entry in std::fs::read_dir(scenario.root().join(".git"))
+        .unwrap()
+        .flatten()
+    {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("sharedindex.")
+        {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    let rotated_provider = ScriptedProvider::start([
+        ProviderReply::tool_call("gd-rot", "git_diff", &serde_json::json!({})),
+        ProviderReply::completion("rotated split-index rejected"),
+    ]);
+    let rotated_out = scenario.output(&["--json", "run", "rotated split index"], |cmd| {
+        scenario.configure_provider(
+            cmd,
+            rotated_provider.endpoint(),
+            r#"["/usr/bin/true"]"#,
+            "iso-secret",
+        );
+    });
+    assert!(rotated_out.status.success());
+    assert!(
+        serde_json::to_string(&rotated_provider.requests()[1].body)
+            .unwrap()
+            .contains("git split-index rotated repeatedly during snapshot")
+    );
+
     // Missing `.git/index` succeeds cleanly; symlinked `.git/index` fails closed before spawning `git diff`.
     let idx_path = scenario.root().join(".git/index");
     std::fs::remove_file(&idx_path).unwrap();
@@ -2418,5 +2450,77 @@ fn final_binary_git_diff_uses_isolated_git_dir_immune_to_concurrent_filter_confi
         serde_json::to_string(&sym_reqs[1].body)
             .unwrap()
             .contains("git index must be a regular bounded file")
+    );
+
+    // Conversation store filesystem guards: non-regular directory, symlinked `.jsonl`,
+    // orphan symlink `.jsonl`, and symlinked workspace conversation directory fail closed.
+    let conv_scen = Scenario::new();
+    let conv_prov = ScriptedProvider::start([ProviderReply::completion("conv guard ok")]);
+    conv_scen.write_config(conv_prov.endpoint(), r#"["/usr/bin/true"]"#);
+    let created = conv_scen.output(&["--json", "run", "seed conv file"], |cmd| {
+        cmd.env("TEST_OPENAI_KEY", "conv-k");
+    });
+    assert!(created.status.success());
+    let created_sid = json(&created)["data"]["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let conv_root = conv_scen.home().join(".latte/latte-code/sessions");
+    let ws_conv_dir = std::fs::read_dir(&conv_root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .unwrap();
+    let jsonl_path = ws_conv_dir.join(format!("{created_sid}.jsonl"));
+    let backup_path = conv_scen.home().join("backup.jsonl");
+    std::fs::copy(&jsonl_path, &backup_path).unwrap();
+
+    std::fs::remove_file(&jsonl_path).unwrap();
+    std::fs::create_dir(&jsonl_path).unwrap();
+    assert!(
+        !conv_scen
+            .output(&["--json", "show", &created_sid], |_| {})
+            .status
+            .success()
+    );
+
+    std::fs::remove_dir(&jsonl_path).unwrap();
+    std::os::unix::fs::symlink(&backup_path, &jsonl_path).unwrap();
+    assert!(
+        !conv_scen
+            .output(&["--json", "show", &created_sid], |_| {})
+            .status
+            .success()
+    );
+    assert!(
+        !conv_scen
+            .output(&["--json", "resume", &created_sid, "next"], |cmd| {
+                cmd.env("TEST_OPENAI_KEY", "conv-k");
+            })
+            .status
+            .success()
+    );
+
+    std::fs::remove_file(&jsonl_path).unwrap();
+    std::fs::copy(&backup_path, &jsonl_path).unwrap();
+    let orphan_sym = ws_conv_dir.join("01900000-0000-7000-8000-000000000999.jsonl");
+    std::os::unix::fs::symlink(&backup_path, &orphan_sym).unwrap();
+    assert!(
+        !conv_scen
+            .output(&["--json", "list"], |_| {})
+            .status
+            .success()
+    );
+
+    std::fs::remove_dir_all(&ws_conv_dir).unwrap();
+    let alt_dir = conv_scen.home().join("alt-conv-dir");
+    std::fs::create_dir_all(&alt_dir).unwrap();
+    std::os::unix::fs::symlink(&alt_dir, &ws_conv_dir).unwrap();
+    assert!(
+        !conv_scen
+            .output(&["--json", "list"], |_| {})
+            .status
+            .success()
     );
 }

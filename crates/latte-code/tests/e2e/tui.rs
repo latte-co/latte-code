@@ -5106,4 +5106,23 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
         assert!(pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(10)));
     }
     assert!(pty.finish(Duration::from_secs(10)).0.success());
+
+    // Resuming a valid UUID from a different workspace sharing the same global store
+    // rejects cross-workspace access cleanly (`exact_session_catalog`).
+    let other_ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir(other_ws.path().join(".git")).unwrap();
+    let mut foreign_cmd = scen.command(&["tui"]);
+    foreign_cmd
+        .current_dir(other_ws.path())
+        .env("TEST_OPENAI_KEY", "queued-perm-secret");
+    let mut foreign_pty = PtySession::spawn_with_size(foreign_cmd, 28, 120);
+    assert!(foreign_pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    foreign_pty.write(format!("/resume {sess_id_str}\r").as_bytes());
+    let (foreign_status, foreign_out) = foreign_pty.finish(Duration::from_secs(10));
+    assert!(!foreign_status.success());
+    assert!(
+        String::from_utf8_lossy(&foreign_out).contains("belongs to another workspace"),
+        "output={}",
+        String::from_utf8_lossy(&foreign_out)
+    );
 }

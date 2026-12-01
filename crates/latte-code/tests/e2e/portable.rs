@@ -6103,6 +6103,7 @@ fn final_binary_server_rejects_only_stale_queued_item_and_runs_matching_tail_onc
             line.clear();
         }
         let mut current_event = String::new();
+        let mut forwarded_status = 0_usize;
         line.clear();
         while reader.read_line(&mut line).unwrap_or(0) > 0 {
             let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
@@ -6111,9 +6112,14 @@ fn final_binary_server_rejects_only_stale_queued_item_and_runs_matching_tail_onc
             } else if let Some(data) = trimmed.strip_prefix("data: ")
                 && current_event == "queue_status"
                 && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data)
-                && sse_status_tx.send(parsed).is_err()
             {
-                return;
+                if sse_status_tx.send(parsed).is_err() {
+                    return;
+                }
+                forwarded_status += 1;
+                if forwarded_status >= 3 {
+                    return;
+                }
             }
             line.clear();
         }
@@ -8884,11 +8890,15 @@ impl MockRichSseServer {
         let port = listener.local_addr().unwrap().port();
         let snapshot_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = std::sync::Arc::clone(&snapshot_count);
+        let active_sid = std::sync::Arc::new(std::sync::Mutex::new(
+            "01a0194a-0000-7000-8000-000000000001".to_owned(),
+        ));
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let count = std::sync::Arc::clone(&count);
+                let active_sid = std::sync::Arc::clone(&active_sid);
                 std::thread::spawn(move || {
-                    handle_rich_sse_request(stream, &count);
+                    handle_rich_sse_request(stream, &count, &active_sid);
                 });
             }
         });
@@ -8903,6 +8913,7 @@ impl MockRichSseServer {
 fn handle_rich_sse_request(
     mut stream: std::net::TcpStream,
     count: &std::sync::atomic::AtomicUsize,
+    active_sid: &std::sync::Mutex<String>,
 ) {
     use std::io::{BufRead, BufReader, Read, Write};
     let mut reader = BufReader::new(match stream.try_clone() {
@@ -8935,13 +8946,21 @@ fn handle_rich_sse_request(
             content_length = len.trim().parse().unwrap_or(0);
         }
     }
+    let mut req_body = Vec::new();
     if content_length > 0 {
-        let mut body = vec![0u8; content_length];
-        let _ = reader.read_exact(&mut body);
+        req_body.resize(content_length, 0u8);
+        let _ = reader.read_exact(&mut req_body);
+    }
+    if method == "POST"
+        && path.ends_with("/sessions")
+        && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&req_body)
+        && let Some(client_sid) = parsed.get("session_id").and_then(|v| v.as_str())
+    {
+        client_sid.clone_into(&mut active_sid.lock().unwrap());
     }
 
     let binding = r#"{"version":1,"provider_name":"main","provider_type":"openai-chat","protocol":"openai-chat","model":"mock","config_fingerprint":"fp","tools_fingerprint":"fp","aliases":{},"credential_ref_id":"ref","data_scope_id":"scope","credential_generation":1}"#;
-    let session_id = "01a0194a-0000-7000-8000-000000000001";
+    let session_id = active_sid.lock().unwrap().clone();
     let running_snapshot = format!(
         r#"{{"snapshot":{{"session_id":"{session_id}","revision":1,"sequence":1,"lifecycle":"running","binding":{binding},"latest_turn_id":null,"active_turn_id":null,"pending":null,"turns":[],"transcript":{{"entries":[],"next_after":null,"has_more":false}},"focus":null}}}}"#
     );
@@ -8980,16 +8999,16 @@ fn handle_rich_sse_request(
                     ": keepalive comment\n",
                     "\n",
                     "event: progress\n",
-                    "data: {{\"session_id\":\"{sid}\",\"turn_id\":\"r1\",\"progress\":{{\"type\":\"assistant_delta\",\"turn_id\":\"r1\",\"text\":\"hello\"}}}}\n",
+                    "data: {{\"session_id\":\"{sid}\",\"turn_id\":\"{tid}\",\"progress\":{{\"type\":\"assistant_delta\",\"turn_id\":\"{tid}\",\"text\":\"hello\"}}}}\n",
                     "\n",
                     "event: progress\n",
-                    "data: {{\"session_id\":\"{sid}\",\"turn_id\":\"r1\",\"progress\":{{\"type\":\"tool_progress\",\"turn_id\":\"r1\",\"name\":\"read_file\",\"detail\":\"reading\"}}}}\n",
+                    "data: {{\"session_id\":\"{sid}\",\"turn_id\":\"{tid}\",\"progress\":{{\"type\":\"tool_progress\",\"turn_id\":\"{tid}\",\"name\":\"read_file\",\"detail\":\"reading\"}}}}\n",
                     "\n",
                     "event: progress\n",
-                    "data: {{\"session_id\":\"{sid}\",\"turn_id\":\"r1\",\"progress\":{{\"type\":\"provider_attempt\",\"turn_id\":\"r1\",\"number\":1}}}}\n",
+                    "data: {{\"session_id\":\"{sid}\",\"turn_id\":\"{tid}\",\"progress\":{{\"type\":\"provider_attempt\",\"turn_id\":\"{tid}\",\"number\":1}}}}\n",
                     "\n",
                     "event: progress\n",
-                    "data: {{\"session_id\":\"other-session\",\"turn_id\":\"r2\",\"progress\":{{\"type\":\"assistant_delta\",\"turn_id\":\"r2\",\"text\":\"other\"}}}}\n",
+                    "data: {{\"session_id\":\"other-session\",\"turn_id\":\"{tid}\",\"progress\":{{\"type\":\"assistant_delta\",\"turn_id\":\"{tid}\",\"text\":\"other\"}}}}\n",
                     "\n",
                     "event: session_changed\n",
                     "data: {{\"session_id\":\"{sid}\",\"revision\":2}}\n",
@@ -9007,18 +9026,21 @@ fn handle_rich_sse_request(
                     "data: not valid json\n",
                     "\n",
                     "event: progress\n",
-                    "data: {{\"session_id\":\"{sid}\",\"turn_id\":\"r1\",\"progress\":{{\"type\":\"assistant_delta\",\"turn_id\":\"r1\",\"text\":\"multi\"}}}}\n",
-                    "data: {{\"session_id\":\"{sid}\",\"turn_id\":\"r1\",\"progress\":{{\"type\":\"assistant_delta\",\"turn_id\":\"r1\",\"text\":\"line\"}}}}\n",
+                    "data: {{\"session_id\":\"{sid}\",\"turn_id\":\"{tid}\",\"progress\":{{\"type\":\"assistant_delta\",\"turn_id\":\"{tid}\",\"text\":\"multi\"}}}}\n",
+                    "data: {{\"session_id\":\"{sid}\",\"turn_id\":\"{tid}\",\"progress\":{{\"type\":\"assistant_delta\",\"turn_id\":\"{tid}\",\"text\":\"line\"}}}}\n",
                     "\n",
                 ),
                 sid = session_id,
+                tid = "01a0194a-0000-7000-8000-000000000002",
             );
+            let mut raw_body = body.into_bytes();
+            raw_body.extend_from_slice(b"data: \xff\n\n");
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
+                raw_body.len()
             );
             let _ = stream.write_all(header.as_bytes());
-            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.write_all(&raw_body);
             return; // Close the connection to signal stream-end.
         }
         _ => mock_http_response(404, "text/plain", b"not found"),
@@ -9065,6 +9087,220 @@ fn final_binary_cli_run_streams_all_sse_event_variants() {
             >= 5,
         "expected at least 5 snapshot requests (event resyncs + reconnect)"
     );
+
+    // Human-readable `run` streams `[tool] read_file: reading` to stderr and prints the session summary.
+    server
+        .snapshot_count
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    let human = Scenario::new().output(
+        &[
+            "run",
+            "sse variants human",
+            "--server",
+            &url,
+            "--token",
+            "mock-token",
+        ],
+        |_| {},
+    );
+    assert!(
+        human.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&human.stdout),
+        String::from_utf8_lossy(&human.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&human.stderr).contains("[tool] read_file: reading"),
+        "stderr={}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&human.stdout).contains("completed"),
+        "stdout={}",
+        String::from_utf8_lossy(&human.stdout)
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn final_binary_cli_reports_malformed_server_contracts() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    };
+
+    let mode = Arc::new(AtomicU8::new(0));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_mode = Arc::clone(&mode);
+    std::thread::spawn(move || {
+        let binding = r#"{"version":1,"provider_name":"main","provider_type":"openai-chat","protocol":"openai-chat","model":"mock","config_fingerprint":"fp","tools_fingerprint":"fp","aliases":{},"credential_ref_id":"ref","data_scope_id":"scope","credential_generation":1}"#;
+        let sid = "01a0194a-0000-7000-8000-000000000001";
+        let ready_snap = format!(
+            r#"{{"session_id":"{sid}","revision":1,"sequence":1,"lifecycle":"ready","binding":{binding},"latest_turn_id":"01a0194a-0000-7000-8000-000000000002","active_turn_id":null,"pending":null,"turns":[{{"turn_id":"01a0194a-0000-7000-8000-000000000002","parent_turn_id":null,"ordinal":0,"status":"completed","turn_revision":1,"completed_at_ms":1,"failure_code":null}}],"transcript":{{"entries":[],"next_after":null,"has_more":false}},"focus":null}}"#
+        );
+        for mut stream in listener.incoming().flatten() {
+            let cur = server_mode.load(Ordering::SeqCst);
+            let Ok(cloned) = stream.try_clone() else {
+                continue;
+            };
+            let mut reader = BufReader::new(cloned);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let parts: Vec<&str> = req_line.split_whitespace().collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let method = parts[0];
+            let path = parts[1].split_once('?').map_or(parts[1], |(p, _)| p);
+            let mut clen = 0usize;
+            loop {
+                let mut hdr = String::new();
+                if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = hdr
+                    .trim()
+                    .to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                {
+                    clen = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if clen > 0 {
+                let mut buf = vec![0u8; clen];
+                let _ = reader.read_exact(&mut buf);
+            }
+            let resp = match (method, path, cur) {
+                ("GET", "/health", _) => mock_http_response(200, "text/plain", b"ok"),
+                ("POST", "/v1/workspaces", _) => {
+                    mock_http_response(200, "application/json", br#"{"workspace_id":"ws-1"}"#)
+                }
+                ("GET", p, 1) if p.ends_with("/sessions") => mock_http_response(
+                    200,
+                    "application/json",
+                    br#"{"sessions":[],"next_cursor":"loop"}"#,
+                ),
+                ("GET", p, 2) if p.ends_with("/sessions") => {
+                    mock_http_response(200, "application/json", br#"{"sessions":[123]}"#)
+                }
+                ("GET", p, 3) if p.starts_with("/v1/sessions/") => {
+                    mock_http_response(200, "application/json", b"{}")
+                }
+                ("POST", p, 4) if p.ends_with("/compact") => mock_http_response(
+                    200,
+                    "application/json",
+                    format!(r#"{{"snapshot":{ready_snap},"state":"bad"}}"#).as_bytes(),
+                ),
+                ("GET", p, 5) if p.ends_with("/bindings") => {
+                    mock_http_response(200, "application/json", b"{}")
+                }
+                ("GET", p, _) if p.ends_with("/bindings") => mock_http_response(
+                    200,
+                    "application/json",
+                    format!(r#"{{"bindings":[{{"is_default":true,"binding":{binding}}}]}}"#)
+                        .as_bytes(),
+                ),
+                ("POST", p, 6) if p.ends_with("/sessions") => {
+                    mock_http_response(202, "application/json", b"{}")
+                }
+                ("POST", p, 9) if p.ends_with("/sessions") => {
+                    mock_http_response(202, "application/json", br#"{"accepted_revision":1}"#)
+                }
+                ("GET", p, 9) if p.starts_with("/v1/sessions/") => mock_http_response(
+                    200,
+                    "application/json",
+                    format!(
+                        r#"{{"snapshot":{{"session_id":"{sid}","revision":1,"sequence":1,"lifecycle":"running","binding":{binding},"latest_turn_id":null,"active_turn_id":null,"pending":null,"turns":[],"transcript":{{"entries":[],"next_after":null,"has_more":false}},"focus":null}}}}"#
+                    )
+                    .as_bytes(),
+                ),
+                ("GET", p, 7..=8) if p.starts_with("/v1/sessions/") => mock_http_response(
+                    200,
+                    "application/json",
+                    format!(r#"{{"snapshot":{ready_snap}}}"#).as_bytes(),
+                ),
+                ("POST", p, 7) if p.ends_with("/follow-up") => {
+                    mock_http_response(202, "application/json", b"{}")
+                }
+                ("POST", p, 8) if p.ends_with("/follow-up") => {
+                    mock_http_response(202, "application/json", br#"{"accepted_revision":2}"#)
+                }
+                ("GET", p, 9) if p.ends_with("/events") => mock_http_response(
+                    500,
+                    "application/json",
+                    br#"{"error":{"code":"internal","category":"internal","message":"sse down"}}"#,
+                ),
+                _ => mock_http_response(404, "application/json", b"{}"),
+            };
+            let _ = stream.write_all(&resp);
+        }
+    });
+
+    let url = format!("http://127.0.0.1:{port}");
+    let sid = "01a0194a-0000-7000-8000-000000000001";
+    let scen = Scenario::new();
+    let cases: &[(u8, &[&str], &str)] = &[
+        (
+            1,
+            &["--json", "list", "--server", &url, "--token", "t"],
+            "exceeded 64 pages",
+        ),
+        (
+            2,
+            &["--json", "list", "--server", &url, "--token", "t"],
+            "invalid sessions list",
+        ),
+        (
+            3,
+            &["--json", "show", sid, "--server", &url, "--token", "t"],
+            "missing snapshot",
+        ),
+        (
+            4,
+            &["--json", "compact", sid, "--server", &url, "--token", "t"],
+            "invalid compact state",
+        ),
+        (
+            5,
+            &["--json", "run", "hi", "--server", &url, "--token", "t"],
+            "missing bindings",
+        ),
+        (
+            6,
+            &["--json", "run", "hi", "--server", &url, "--token", "t"],
+            "missing accepted_revision",
+        ),
+        (
+            7,
+            &[
+                "--json", "resume", sid, "hi", "--server", &url, "--token", "t",
+            ],
+            "missing accepted_revision",
+        ),
+        (
+            8,
+            &[
+                "--json", "resume", sid, "hi", "--server", &url, "--token", "t",
+            ],
+            "missing workspace_id",
+        ),
+        (
+            9,
+            &["--json", "run", "hi", "--server", &url, "--token", "t"],
+            "sse down",
+        ),
+    ];
+    for &(m, args, needle) in cases {
+        mode.store(m, Ordering::SeqCst);
+        let out = scen.output(args, |_| {});
+        assert!(!out.status.success(), "mode {m} unexpectedly succeeded");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(needle), "mode {m}: stdout={text}");
+    }
 }
 
 /// A minimal mock HTTP server that returns a terminal snapshot with a

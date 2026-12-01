@@ -2724,11 +2724,7 @@ fn dispatch_confirmed_session_submission(
                     && queue_free))
     });
     if !runnable || model.pending_submission.is_some() {
-        if !model.composer.is_empty() {
-            model.deferred_composer_text = Some(std::mem::take(&mut model.composer));
-        }
-        model.composer = prompt;
-        model.composer_tail_offset = 0;
+        restore_prompt_to_composer(model, prompt);
         set_notice(
             model,
             "Session state changed while updating permission mode; prompt restored",
