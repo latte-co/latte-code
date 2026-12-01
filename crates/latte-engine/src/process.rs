@@ -1776,11 +1776,11 @@ async fn supervise(
     let deadline = sleep(Duration::from_millis(i.timeout_ms));
     tokio::pin!(deadline);
     let status = tokio::select! {biased;
-        result=child.wait()=>{termination=ProcessTermination::Exited;let status=result.map_err(|e|ProcessError::Supervision(e.to_string()))?;match group_probe(pid,probe_override)?{GroupProbe::Present=>shutdown_group(pid,i.grace_ms,probe_override).await?,GroupProbe::Absent=>{},GroupProbe::Uncertain=>return Err(ProcessError::Supervision("process group existence is uncertain".into()))}status},
+        result=child.wait()=>{termination=ProcessTermination::Exited;let status=result.map_err(|e|ProcessError::Supervision(e.to_string()))?;match settled_group_probe(pid,probe_override).await?{GroupProbe::Present=>shutdown_group(pid,i.grace_ms,probe_override).await?,GroupProbe::Absent=>{},GroupProbe::Uncertain=>return Err(ProcessError::Supervision("process group existence is uncertain".into()))}status},
         ()=cancel.cancelled()=>{termination=ProcessTermination::Cancelled;terminate_and_reap(pid,&mut child,i.grace_ms,probe_override).await?},
         ()=&mut deadline=>{termination=ProcessTermination::TimedOut;terminate_and_reap(pid,&mut child,i.grace_ms,probe_override).await?}
     };
-    let join_bound = Duration::from_millis(i.grace_ms.saturating_add(500));
+    let join_bound = Duration::from_millis(i.grace_ms.saturating_add(2_000));
     let (stdout, stdout_truncated) = timeout(join_bound, out_task)
         .await
         .map_err(|_| ProcessError::Supervision("stdout drain did not reach EOF".into()))?
@@ -1819,6 +1819,49 @@ fn group_probe(pid: u32, override_value: Option<GroupProbe>) -> Result<GroupProb
         Err(e) => Err(ProcessError::Supervision(e.to_string())),
     }
 }
+/// Probes process-group liveness while allowing BSD/macOS XNU `killpg(..., 0)`
+/// transient `EPERM` on newly exited zombie orphans to settle once `launchd`
+/// reaps them. Injected `probe_override` values return immediately for tests.
+#[cfg(unix)]
+async fn settled_group_probe(
+    pid: u32,
+    override_value: Option<GroupProbe>,
+) -> Result<GroupProbe, ProcessError> {
+    if let Some(value) = override_value {
+        return Ok(value);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let probe = group_probe(pid, None)?;
+        if probe != GroupProbe::Uncertain || tokio::time::Instant::now() >= deadline {
+            return Ok(probe);
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+#[cfg(unix)]
+async fn kill_remaining_group(
+    pid: u32,
+    grace: u64,
+    probe_override: Option<GroupProbe>,
+) -> Result<(), ProcessError> {
+    use nix::sys::signal::{Signal, killpg};
+    match settled_group_probe(pid, probe_override).await? {
+        GroupProbe::Absent => Ok(()),
+        GroupProbe::Uncertain => Err(ProcessError::Supervision(
+            "process group existence is uncertain".into(),
+        )),
+        GroupProbe::Present => {
+            let _ = killpg(group_pid(pid)?, Signal::SIGKILL);
+            if !await_group_absent(pid, grace, probe_override).await? {
+                return Err(ProcessError::Supervision(
+                    "process group survived SIGKILL".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
 #[cfg(unix)]
 async fn shutdown_group(
     pid: u32,
@@ -1834,20 +1877,7 @@ async fn shutdown_group(
     {
         sleep(Duration::from_millis(10)).await;
     }
-    if matches!(group_probe(pid, probe_override)?, GroupProbe::Uncertain) {
-        return Err(ProcessError::Supervision(
-            "process group existence is uncertain".into(),
-        ));
-    }
-    if matches!(group_probe(pid, probe_override)?, GroupProbe::Present) {
-        let _ = killpg(group, Signal::SIGKILL);
-        if !await_group_absent(pid, grace, probe_override).await? {
-            return Err(ProcessError::Supervision(
-                "process group survived SIGKILL".into(),
-            ));
-        }
-    }
-    Ok(())
+    kill_remaining_group(pid, grace, probe_override).await
 }
 #[cfg(unix)]
 async fn terminate_and_reap(
@@ -1868,19 +1898,7 @@ async fn terminate_and_reap(
             .await
             .map_err(|e| ProcessError::Supervision(e.to_string()))?
     };
-    if matches!(group_probe(pid, probe_override)?, GroupProbe::Uncertain) {
-        return Err(ProcessError::Supervision(
-            "process group existence is uncertain".into(),
-        ));
-    }
-    if matches!(group_probe(pid, probe_override)?, GroupProbe::Present) {
-        let _ = killpg(group, Signal::SIGKILL);
-        if !await_group_absent(pid, grace, probe_override).await? {
-            return Err(ProcessError::Supervision(
-                "descendant process group survived SIGKILL".into(),
-            ));
-        }
-    }
+    kill_remaining_group(pid, grace, probe_override).await?;
     Ok(status)
 }
 

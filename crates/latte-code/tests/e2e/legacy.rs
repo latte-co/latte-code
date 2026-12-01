@@ -716,6 +716,12 @@ fn final_binary_header_validation_git_staged_diff_and_failed_verification_stdout
         cmd.env("TEST_OPENAI_KEY", "k");
     });
     assert_eq!(run.status.code(), Some(1));
+    assert!(
+        provider.requests().len() >= 2,
+        "expected Round 2 provider request; stdout={} stderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
     let req2 = serde_json::to_string(&provider.requests()[1].body).unwrap();
     assert!(
         req2.contains("v2-staged"),

@@ -4536,10 +4536,6 @@ fn raw_http_request(
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
     let payload = body.map(|value| serde_json::to_vec(value).unwrap());
     let mut request =
         format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
@@ -4552,16 +4548,49 @@ fn raw_http_request(
     if let Some(payload) = &payload {
         request.push_str("Content-Type: application/json\r\n");
         let _ = write!(request, "Content-Length: {}\r\n", payload.len());
+    } else if matches!(method, "POST" | "PUT" | "PATCH") {
+        request.push_str("Content-Length: 0\r\n");
     }
     request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).unwrap();
-    if let Some(payload) = &payload {
-        stream.write_all(payload).unwrap();
-    }
-    stream.flush().unwrap();
 
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).unwrap();
+    for attempt in 0..4 {
+        raw.clear();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(15)))
+            .unwrap();
+        if let Err(err) = stream
+            .write_all(request.as_bytes())
+            .and_then(|()| {
+                if let Some(payload) = &payload {
+                    stream.write_all(payload)?;
+                }
+                stream.flush()
+            })
+            .and_then(|()| stream.read_to_end(&mut raw).map(|_| ()))
+        {
+            if err.kind() == std::io::ErrorKind::ConnectionReset
+                && raw.windows(4).any(|w| w == b"\r\n\r\n")
+            {
+                break;
+            }
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) && raw.is_empty()
+                && attempt < 3
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
+            panic!(
+                "http_request {method} {path} failed on attempt {attempt} (len={}): {err}",
+                raw.len()
+            );
+        }
+        break;
+    }
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
