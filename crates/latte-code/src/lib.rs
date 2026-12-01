@@ -728,20 +728,14 @@ impl latte_tui::session::SessionProjectionClient for HttpProjectionClient {
     }
 
     fn poll(&mut self) -> latte_tui::session::SessionProjectionPoll {
-        let mut changed = false;
-        loop {
-            match self.event_rx.try_recv() {
-                Ok(ProjectionEvent::SessionChanged) => changed = true,
-                Ok(ProjectionEvent::Closed) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return latte_tui::session::SessionProjectionPoll::Closed;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    return if changed {
-                        latte_tui::session::SessionProjectionPoll::Event
-                    } else {
-                        latte_tui::session::SessionProjectionPoll::Empty
-                    };
-                }
+        match self.event_rx.try_recv() {
+            Ok(ProjectionEvent::SessionChanged) => latte_tui::session::SessionProjectionPoll::Event,
+            Ok(ProjectionEvent::Closed) => latte_tui::session::SessionProjectionPoll::Closed,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                latte_tui::session::SessionProjectionPoll::Empty
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                latte_tui::session::SessionProjectionPoll::Closed
             }
         }
     }
@@ -4544,9 +4538,8 @@ mod tests {
     async fn http_projection_client_poll_forwards_session_changed() {
         let (mut projection, tx) = http_projection_client("http://127.0.0.1:0", "ws-1");
         tx.send(super::ProjectionEvent::SessionChanged).unwrap();
-        tx.send(super::ProjectionEvent::SessionChanged).unwrap();
         assert!(matches!(projection.poll(), SessionProjectionPoll::Event));
-        // Coalesced burst consumed → back to Empty.
+        // Event consumed → back to Empty.
         assert!(matches!(projection.poll(), SessionProjectionPoll::Empty));
     }
 
