@@ -1421,13 +1421,11 @@ type GitSnapshotSource = (Vec<u8>, Option<std::time::SystemTime>);
 #[cfg(unix)]
 fn read_regular_git_snapshot_source(
     src: &std::path::Path,
+    max_bytes: u64,
     label: &str,
 ) -> Result<Option<GitSnapshotSource>, ProcessError> {
-    const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
     let mtime = match std::fs::symlink_metadata(src) {
-        Ok(meta) if meta.file_type().is_file() && meta.len() <= MAX_INDEX_BYTES => {
-            meta.modified().ok()
-        }
+        Ok(meta) if meta.file_type().is_file() && meta.len() <= max_bytes => meta.modified().ok(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         _ => {
             return Err(ProcessError::Supervision(format!(
@@ -1468,17 +1466,21 @@ fn snapshot_isolated_git_index(
     git_dir: &std::path::Path,
     oid_len: usize,
 ) -> Result<(), ProcessError> {
+    const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
     let index_src = git_dir.join("index");
     for _ in 0..4 {
         let Some((index_bytes, index_mtime)) =
-            read_regular_git_snapshot_source(&index_src, "index")?
+            read_regular_git_snapshot_source(&index_src, MAX_INDEX_BYTES, "index")?
         else {
             return Ok(());
         };
         if let Some(shared_hex) = parse_split_index_shared_oid(&index_bytes, oid_len) {
             let shared_name = format!("sharedindex.{shared_hex}");
-            let Some((shared_bytes, shared_mtime)) =
-                read_regular_git_snapshot_source(&git_dir.join(&shared_name), "sharedindex")?
+            let Some((shared_bytes, shared_mtime)) = read_regular_git_snapshot_source(
+                &git_dir.join(&shared_name),
+                MAX_INDEX_BYTES,
+                "sharedindex",
+            )?
             else {
                 continue;
             };
@@ -1508,16 +1510,8 @@ fn populate_isolated_git_dir(
     common_dir: &std::path::Path,
     sanitized_cfg: &str,
 ) -> Result<(), ProcessError> {
-    let head_src = git_dir.join("HEAD");
-    let head_meta = std::fs::symlink_metadata(&head_src)
-        .map_err(|e| ProcessError::Supervision(format!("cannot stat git HEAD: {e}")))?;
-    if !head_meta.file_type().is_file() || head_meta.len() > 4096 {
-        return Err(ProcessError::Supervision(
-            "git HEAD must be a regular bounded file".into(),
-        ));
-    }
-    let head_bytes = std::fs::read(&head_src)
-        .map_err(|e| ProcessError::Supervision(format!("cannot read git HEAD: {e}")))?;
+    let (head_bytes, _) = read_regular_git_snapshot_source(&git_dir.join("HEAD"), 4096, "HEAD")?
+        .ok_or_else(|| ProcessError::Supervision("cannot stat git HEAD: not found".into()))?;
 
     std::fs::create_dir_all(iso_path.join("info"))
         .map_err(|e| ProcessError::Supervision(format!("cannot prepare isolated git info: {e}")))?;

@@ -1234,18 +1234,16 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             if let Some((queued_id, tracker)) = model.queued_submission.as_mut()
                 && *queued_id == submission_id
             {
-                *tracker = queue_id.map_or(QueuedSubmissionTracker::LegacyUntracked, |queue_id| {
-                    QueuedSubmissionTracker::Tracked {
+                if let Some(queue_id) = queue_id {
+                    *tracker = QueuedSubmissionTracker::Tracked {
                         queue_id,
                         dispatched_turn_id: None,
-                    }
-                });
-                if matches!(tracker, QueuedSubmissionTracker::LegacyUntracked) {
-                    reconcile_pending_submission(model);
-                    restore_stranded_legacy_queued_submission(model);
-                    return Vec::new();
+                    };
+                    return pending_queued_follow_up_check_actions(model);
                 }
-                return pending_queued_follow_up_check_actions(model);
+                *tracker = QueuedSubmissionTracker::LegacyUntracked;
+                reconcile_pending_submission(model);
+                restore_stranded_legacy_queued_submission(model);
             }
         }
         SessionUiInput::QueueStatus {
@@ -1253,16 +1251,17 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             queue_id,
             status,
         } => {
-            let matches_tracked = model
-                .pending_submission
-                .as_ref()
-                .zip(model.queued_submission.as_ref())
-                .is_some_and(|(pending, (tracked_id, tracker))| {
-                    pending.submission_id == *tracked_id
-                        && pending.session_id == Some(session_id)
-                        && matches!(tracker, QueuedSubmissionTracker::Tracked { queue_id: stored, .. } if stored == &queue_id)
-                });
-            if matches_tracked {
+            if let Some(pending) = model.pending_submission.as_ref()
+                && pending.session_id == Some(session_id)
+                && let Some((
+                    tracked_id,
+                    QueuedSubmissionTracker::Tracked {
+                        queue_id: stored, ..
+                    },
+                )) = model.queued_submission.as_ref()
+                && *tracked_id == pending.submission_id
+                && stored == &queue_id
+            {
                 match status {
                     QueuedFollowUpStatus::Queued => {}
                     QueuedFollowUpStatus::Dispatched { turn_id } => {
@@ -3047,23 +3046,24 @@ fn restore_queued_submission_with_notice(model: &mut SessionUiModel, notice: imp
 }
 
 fn restore_stranded_legacy_queued_submission(model: &mut SessionUiModel) {
-    let stranded = model
-        .pending_submission
-        .as_ref()
-        .zip(model.queued_submission.as_ref())
-        .is_some_and(|(p, (id, t))| {
-            p.submission_id == *id
-                && matches!(t, QueuedSubmissionTracker::LegacyUntracked)
-                && p.session_id.is_some_and(|sid| {
-                    model.sessions.iter().any(|s| {
-                        s.session_id == sid
-                            && s.active_turn_id.is_none()
-                            && s.pending.is_none()
-                            && s.lifecycle != SessionLifecycle::Ready
-                    })
-                })
-        });
-    if stranded {
+    let Some(pending) = model.pending_submission.as_ref() else {
+        return;
+    };
+    let Some(sid) = pending.session_id else {
+        return;
+    };
+    let Some((id, QueuedSubmissionTracker::LegacyUntracked)) = model.queued_submission.as_ref()
+    else {
+        return;
+    };
+    if *id == pending.submission_id
+        && model.sessions.iter().any(|s| {
+            s.session_id == sid
+                && s.active_turn_id.is_none()
+                && s.pending.is_none()
+                && s.lifecycle != SessionLifecycle::Ready
+        })
+    {
         restore_queued_submission_with_notice(
             model,
             "Active turn ended before queued follow-up could run; prompt restored",

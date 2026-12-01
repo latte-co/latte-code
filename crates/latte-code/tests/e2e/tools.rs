@@ -2382,9 +2382,22 @@ fn final_binary_git_diff_uses_isolated_git_dir_immune_to_concurrent_filter_confi
         "{last_body}"
     );
 
-    // Symlinked `.git/index` fails closed before spawning `git diff`.
+    // Missing `.git/index` succeeds cleanly; symlinked `.git/index` fails closed before spawning `git diff`.
     let idx_path = scenario.root().join(".git/index");
     std::fs::remove_file(&idx_path).unwrap();
+    let no_idx_provider = ScriptedProvider::start([
+        ProviderReply::tool_call("gd-noidx", "git_diff", &serde_json::json!({})),
+        ProviderReply::completion("missing index handled"),
+    ]);
+    let no_idx_out = scenario.output(&["--json", "run", "missing index diff"], |cmd| {
+        scenario.configure_provider(
+            cmd,
+            no_idx_provider.endpoint(),
+            r#"["/usr/bin/true"]"#,
+            "iso-secret",
+        );
+    });
+    assert!(no_idx_out.status.success());
     std::os::unix::fs::symlink(scenario.root().join("src/lib.rs"), &idx_path).unwrap();
     let sym_provider = ScriptedProvider::start([
         ProviderReply::tool_call("gd-sym", "git_diff", &serde_json::json!({})),

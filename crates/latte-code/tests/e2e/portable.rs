@@ -14951,7 +14951,7 @@ fn final_binary_anthropic_sse_stream_lease_loss_recovery_and_catalog_queries() {
         )
         .unwrap();
     }
-    std::thread::sleep(std::time::Duration::from_millis(750));
+    std::thread::sleep(std::time::Duration::from_millis(1200));
 
     // 2d. `acquire_parked` retry settle: park `sid_park` at `waiting_input`, hold lease for 25ms,
     //     and call `POST /v1/sessions/{sid_park}/cancel` -> settles and returns 200!

@@ -529,6 +529,7 @@ impl ScriptedProvider {
         let worker_shared = Arc::clone(&shared);
         let worker_stop = Arc::clone(&stop);
         let worker = thread::spawn(move || {
+            let mut reply_workers = Vec::new();
             while let Ok((mut stream, _)) = listener.accept() {
                 if worker_stop.load(Ordering::Acquire) {
                     break;
@@ -561,14 +562,21 @@ impl ScriptedProvider {
                         inter_chunk_delay: Duration::ZERO,
                     })
                 };
-                if let Err(error) = write_provider_reply(&mut stream, &reply, &worker_stop) {
-                    let mut state = worker_shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.errors.push(error);
-                    worker_shared.changed.notify_all();
-                }
+                let reply_shared = Arc::clone(&worker_shared);
+                let reply_stop = Arc::clone(&worker_stop);
+                reply_workers.push(thread::spawn(move || {
+                    if let Err(error) = write_provider_reply(&mut stream, &reply, &reply_stop) {
+                        let mut state = reply_shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.errors.push(error);
+                        reply_shared.changed.notify_all();
+                    }
+                }));
+            }
+            for handle in reply_workers {
+                let _ = handle.join();
             }
         });
         Self {
@@ -726,7 +734,16 @@ fn write_provider_reply(
         gate.wait_open(stop, Duration::from_secs(10))?;
     }
     if !reply.delay_before_reply.is_zero() {
-        thread::sleep(reply.delay_before_reply);
+        let deadline = Instant::now() + reply.delay_before_reply;
+        while !stop.load(Ordering::Acquire) {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            thread::sleep(rem.min(Duration::from_millis(25)));
+        }
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
     }
     let reason = match reply.status {
         200 => "OK",
