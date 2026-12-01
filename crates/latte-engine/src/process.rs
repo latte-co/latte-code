@@ -1068,6 +1068,7 @@ fn resolve_trusted_git_binary() -> Option<&'static str> {
     .find(|candidate| std::path::Path::new(candidate).is_file())
 }
 
+#[cfg(unix)]
 fn resolve_git_binary() -> &'static str {
     resolve_trusted_git_binary().unwrap_or("git")
 }

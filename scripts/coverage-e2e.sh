@@ -22,12 +22,16 @@ while IFS= read -r -d '' profraw; do
       runner_count=$((runner_count + 1))
       ;;
   esac
-done < <(find "${cov_dir}" -maxdepth 1 -type f -name '*.profraw' -print0)
+done < <(find "${cov_dir}" -type f -name '*.profraw' -print0)
 
-# Remove instrumented test-runner binaries so llvm-cov evaluates strictly the
-# final latte-code executable against child-only profiles.
-find "${cov_dir}/debug/deps" -maxdepth 1 -type f \
-  \( -name 'e2e_portable-*' -o -name 'e2e_unix-*' \) -delete
+# Remove instrumented test-runner binaries (whether Cargo places them under
+# debug/deps/ or Cargo 1.98+ build-dir debug/build/*/out/) so llvm-cov evaluates
+# strictly the final latte-code executable against child-only profiles.
+if [[ -d "${cov_dir}/debug" ]]; then
+  find "${cov_dir}/debug" -type f \
+    \( -name 'e2e_portable-*' -o -name 'e2e_unix-*' \) \
+    ! -name '*.d' ! -name '*.o' ! -name '*.rmeta' -delete
+fi
 
 echo "Final-binary E2E profile isolation: retained ${child_count} latte-code child profiles, excluded ${runner_count} test-runner profiles."
 if [[ "${child_count}" -eq 0 ]]; then
