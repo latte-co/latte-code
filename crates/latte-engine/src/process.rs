@@ -1365,10 +1365,74 @@ async fn build_sanitized_git_config(
 }
 
 #[cfg(unix)]
-fn is_git_shared_index_name(name: &str) -> bool {
-    name.strip_prefix("sharedindex.").is_some_and(|hex| {
-        !hex.is_empty() && hex.len() <= 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
-    })
+fn parse_split_index_shared_oid(data: &[u8], oid_len: usize) -> Option<String> {
+    use std::fmt::Write as _;
+
+    if data.get(..4) != Some(b"DIRC") {
+        return None;
+    }
+    let version = u32::from_be_bytes(data.get(4..8)?.try_into().ok()?);
+    if !matches!(version, 2..=4) {
+        return None;
+    }
+    let count = u32::from_be_bytes(data.get(8..12)?.try_into().ok()?);
+    let end = data.len().checked_sub(oid_len)?;
+    let mut pos = 12_usize;
+    for _ in 0..count {
+        let entry_start = pos;
+        pos = pos.checked_add(40)?.checked_add(oid_len)?;
+        let flags = u16::from_be_bytes(data.get(pos..pos.checked_add(2)?)?.try_into().ok()?);
+        pos = pos.checked_add(2)?;
+        if (flags & 0x4000) != 0 {
+            pos = pos.checked_add(2)?;
+        }
+        if version == 4 {
+            let mut terminated = false;
+            for _ in 0..10 {
+                let byte = *data.get(pos)?;
+                pos = pos.checked_add(1)?;
+                if (byte & 0x80) == 0 {
+                    terminated = true;
+                    break;
+                }
+            }
+            if !terminated {
+                return None;
+            }
+            let nul_rel = data.get(pos..end)?.iter().position(|&b| b == 0)?;
+            pos = pos.checked_add(nul_rel)?.checked_add(1)?;
+        } else {
+            let nul_rel = data.get(pos..end)?.iter().position(|&b| b == 0)?;
+            pos = pos.checked_add(nul_rel)?.checked_add(1)?;
+            let rem = pos.checked_sub(entry_start)? % 8;
+            if rem != 0 {
+                pos = pos.checked_add(8 - rem)?;
+            }
+        }
+    }
+    while let Some(hdr_end) = pos.checked_add(8)
+        && hdr_end <= end
+    {
+        let sig = data.get(pos..pos + 4)?;
+        let ext_len = usize::try_from(u32::from_be_bytes(
+            data.get(pos + 4..hdr_end)?.try_into().ok()?,
+        ))
+        .ok()?;
+        let ext_end = hdr_end.checked_add(ext_len)?;
+        if ext_end > end {
+            return None;
+        }
+        if sig == b"link" {
+            let oid_bytes = data.get(hdr_end..ext_end)?.get(..oid_len)?;
+            let mut hex = String::with_capacity(oid_len * 2);
+            for byte in oid_bytes {
+                let _ = write!(hex, "{byte:02x}");
+            }
+            return Some(hex);
+        }
+        pos = ext_end;
+    }
+    None
 }
 
 #[cfg(unix)]
@@ -1397,14 +1461,23 @@ fn populate_isolated_git_dir(
         .map_err(|e| ProcessError::Supervision(format!("cannot write isolated git config: {e}")))?;
 
     let index_src = git_dir.join("index");
-    if std::fs::symlink_metadata(&index_src).is_ok() {
+    if let Ok(index_meta) = std::fs::symlink_metadata(&index_src) {
         std::os::unix::fs::symlink(&index_src, iso_path.join("index"))
             .map_err(|e| ProcessError::Supervision(format!("cannot link git index: {e}")))?;
-        if let Ok(entries) = std::fs::read_dir(git_dir) {
-            for entry in entries.take(256).flatten() {
-                let name = entry.file_name();
-                if name.to_str().is_some_and(is_git_shared_index_name) {
-                    std::os::unix::fs::symlink(entry.path(), iso_path.join(&name)).map_err(
+        if index_meta.file_type().is_file()
+            && index_meta.len() <= 64 * 1024 * 1024
+            && let Ok(index_bytes) = std::fs::read(&index_src)
+        {
+            let oid_len = if sanitized_cfg.contains("objectformat = sha256") {
+                32
+            } else {
+                20
+            };
+            if let Some(shared_hex) = parse_split_index_shared_oid(&index_bytes, oid_len) {
+                let shared_name = format!("sharedindex.{shared_hex}");
+                let shared_src = git_dir.join(&shared_name);
+                if std::fs::symlink_metadata(&shared_src).is_ok() {
+                    std::os::unix::fs::symlink(&shared_src, iso_path.join(&shared_name)).map_err(
                         |e| ProcessError::Supervision(format!("cannot link sharedindex: {e}")),
                     )?;
                 }
@@ -3376,23 +3449,53 @@ mod tests {
         );
         assert!(is_safe_git_format_entry("filter.evil.clean", "cat").is_none());
         assert!(is_safe_git_format_entry("core.eol", "bad\nval").is_none());
-        assert!(is_git_shared_index_name(&format!(
-            "sharedindex.{}",
-            "a".repeat(40)
-        )));
-        assert!(is_git_shared_index_name(&format!(
-            "sharedindex.{}",
-            "0123456789abcdef".repeat(4)
-        )));
-        assert!(!is_git_shared_index_name("sharedindex."));
-        assert!(!is_git_shared_index_name("sharedindex.lock"));
-        assert!(!is_git_shared_index_name(&format!(
-            "sharedindex.{}",
-            "a".repeat(65)
-        )));
+
+        // Unit-test `parse_split_index_shared_oid` across corrupt headers, v2/v3/v4,
+        // non-link extensions, short link payloads, and sha1/sha256 OIDs.
+        assert!(parse_split_index_shared_oid(b"NOPE", 20).is_none());
+        let mut bad_ver = Vec::from(&b"DIRC"[..]);
+        bad_ver.extend_from_slice(&1_u32.to_be_bytes());
+        bad_ver.extend_from_slice(&0_u32.to_be_bytes());
+        bad_ver.extend_from_slice(&[0_u8; 20]);
+        assert!(parse_split_index_shared_oid(&bad_ver, 20).is_none());
+
+        // Empty-entry v2 index with a non-link `TREE` extension followed by `link` (sha256 = 32B).
+        let mut synth_sha256 = Vec::from(&b"DIRC"[..]);
+        synth_sha256.extend_from_slice(&2_u32.to_be_bytes());
+        synth_sha256.extend_from_slice(&0_u32.to_be_bytes());
+        synth_sha256.extend_from_slice(b"TREE");
+        synth_sha256.extend_from_slice(&4_u32.to_be_bytes());
+        synth_sha256.extend_from_slice(&[1, 2, 3, 4]);
+        synth_sha256.extend_from_slice(b"link");
+        synth_sha256.extend_from_slice(&36_u32.to_be_bytes());
+        synth_sha256.extend_from_slice(&[0xab_u8; 32]);
+        synth_sha256.extend_from_slice(&[0_u8; 4]);
+        synth_sha256.extend_from_slice(&[0xee_u8; 32]); // index checksum
+        assert_eq!(
+            parse_split_index_shared_oid(&synth_sha256, 32).as_deref(),
+            Some("ab".repeat(32).as_str())
+        );
+        // Short `link` extension (`ext_len < oid_len`) and overflowing `ext_len` fail closed.
+        let mut short_link = Vec::from(&b"DIRC"[..]);
+        short_link.extend_from_slice(&2_u32.to_be_bytes());
+        short_link.extend_from_slice(&0_u32.to_be_bytes());
+        short_link.extend_from_slice(b"link");
+        short_link.extend_from_slice(&10_u32.to_be_bytes());
+        short_link.extend_from_slice(&[0_u8; 30]);
+        assert!(parse_split_index_shared_oid(&short_link, 20).is_none());
+
+        // Malformed v4 unterminated varint fails closed.
+        let mut bad_v4 = Vec::from(&b"DIRC"[..]);
+        bad_v4.extend_from_slice(&4_u32.to_be_bytes());
+        bad_v4.extend_from_slice(&1_u32.to_be_bytes());
+        bad_v4.extend_from_slice(&[0_u8; 62]); // 40 + 20 + 2
+        bad_v4.extend_from_slice(&[0x80_u8; 11]); // >10 continuation bytes
+        bad_v4.extend_from_slice(&[0_u8; 20]);
+        assert!(parse_split_index_shared_oid(&bad_v4, 20).is_none());
 
         // Split-index repositories (`sharedindex.<hash>`) remain readable inside the
-        // isolated GIT_DIR while keeping repository filter configs neutralized.
+        // isolated GIT_DIR even when `.git/` contains >280 historical `sharedindex.*`
+        // entries, while keeping repository filter configs neutralized.
         let split_dir = tempfile::tempdir().unwrap();
         std::fs::write(
             split_dir.path().join(".gitattributes"),
@@ -3400,6 +3503,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(split_dir.path().join("doc.txt"), "clean-v1\n").unwrap();
+        std::fs::write(split_dir.path().join("intent.txt"), "intent-v1\n").unwrap();
         for args in [
             vec!["init", "-q"],
             vec!["add", ".gitattributes", "doc.txt"],
@@ -3412,6 +3516,7 @@ mod tests {
                 "-qm",
                 "c1",
             ],
+            vec!["add", "-N", "intent.txt"],
             vec!["config", "core.splitIndex", "true"],
             vec!["update-index", "--split-index"],
             vec!["config", "filter.race.clean", helper.to_str().unwrap()],
@@ -3426,15 +3531,31 @@ mod tests {
                     .success()
             );
         }
+        // Populate 300 stale `sharedindex.*` files so `.git/` has >305 entries and
+        // any fixed 256-entry directory prefix scan would miss the active base index.
+        for idx in 0..300_u32 {
+            let dummy = split_dir
+                .path()
+                .join(".git")
+                .join(format!("sharedindex.{idx:040x}"));
+            std::fs::write(dummy, b"stale").unwrap();
+        }
+        let git_entry_count = std::fs::read_dir(split_dir.path().join(".git"))
+            .unwrap()
+            .count();
+        assert!(
+            git_entry_count > 300,
+            "expected >300 entries in .git/, got {git_entry_count}"
+        );
         std::fs::write(split_dir.path().join("doc.txt"), "clean-v2\n").unwrap();
         assert!(!marker.exists());
-        let has_shared = std::fs::read_dir(split_dir.path().join(".git"))
-            .unwrap()
-            .flatten()
-            .any(|e| e.file_name().to_str().is_some_and(is_git_shared_index_name));
+        let active_shared = parse_split_index_shared_oid(
+            &std::fs::read(split_dir.path().join(".git/index")).unwrap(),
+            20,
+        );
         assert!(
-            has_shared,
-            "expected git update-index --split-index to write sharedindex.<hash>"
+            active_shared.is_some(),
+            "expected split index to carry a `link` extension referencing sharedindex.<hash>"
         );
         let split_session = open_isolated_git_session(split_dir.path()).unwrap();
         let (split_head_patch, _) = supervise_git_in_session(
@@ -3453,6 +3574,33 @@ mod tests {
         )
         .unwrap();
         assert!(split_idx_patch.contains("+clean-v2"), "{split_idx_patch}");
+        // Also verify index v4 split-index (`varint` path prefix compression).
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "filter.race.clean=",
+                    "-c",
+                    "filter.race.required=false",
+                    "update-index",
+                    "--index-version",
+                    "4",
+                    "--split-index",
+                ])
+                .current_dir(split_dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let split_v4_session = open_isolated_git_session(split_dir.path()).unwrap();
+        let (split_v4_patch, _) = supervise_git_in_session(
+            &split_v4_session,
+            split_dir.path(),
+            65_536,
+            GitQuery::UnifiedDiffHeadPaths(vec!["doc.txt".into()]),
+        )
+        .unwrap();
+        assert!(split_v4_patch.contains("+clean-v2"), "{split_v4_patch}");
         assert!(!marker.exists());
 
         let head_path = dir.path().join(".git/HEAD");

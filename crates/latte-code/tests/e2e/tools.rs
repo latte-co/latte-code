@@ -1624,7 +1624,28 @@ fn final_binary_git_diff_neutralizes_repo_filters_and_cjk_paths_work_without_pan
     assert!(diff_tool_msg.contains("eq-v2"), "{diff_tool_msg}");
 
     // 1b. Split-index repository (`sharedindex.<hash>`) keeps working through final-binary
-    //     `git_diff` while preserving repository filter isolation!
+    //     `git_diff` even when `.git/` contains >300 directory entries (exceeding 256), across
+    //     both index v2/v3 (`git add -N` extended flags) and index v4, while preserving
+    //     repository filter isolation!
+    std::fs::write(flt_ws.root().join("intent.txt"), "intent-v1\n").unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "filter.evil.clean=",
+                "-c",
+                "filter.evil.required=false",
+                "-c",
+                "filter.eq=name.clean=",
+                "add",
+                "-N",
+                "intent.txt",
+            ])
+            .current_dir(flt_ws.root())
+            .status()
+            .unwrap()
+            .success()
+    );
     assert!(
         std::process::Command::new("git")
             .args(["config", "core.splitIndex", "true"])
@@ -1650,6 +1671,38 @@ fn final_binary_git_diff_neutralizes_repo_filters_and_cjk_paths_work_without_pan
             .unwrap()
             .success()
     );
+    // Stage a delta entry AFTER `--split-index` so `$GIT_DIR/index` carries non-zero
+    // delta entries (`count >= 1`, including `git add -N` extended flags) alongside `link`!
+    std::fs::write(flt_ws.root().join("delta.bin"), "delta-v1\n").unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "filter.evil.clean=",
+                "-c",
+                "filter.evil.required=false",
+                "-c",
+                "filter.eq=name.clean=",
+                "add",
+                "-N",
+                "delta.bin",
+            ])
+            .current_dir(flt_ws.root())
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Seed 300 stale `sharedindex.*` files so `.git/` has >305 directory entries.
+    for idx in 0..300_u32 {
+        std::fs::write(
+            flt_ws
+                .root()
+                .join(".git")
+                .join(format!("sharedindex.{idx:040x}")),
+            b"stale",
+        )
+        .unwrap();
+    }
     assert!(
         !marker_evil.exists(),
         "test setup update-index must not pre-create marker_evil"
@@ -1657,14 +1710,9 @@ fn final_binary_git_diff_neutralizes_repo_filters_and_cjk_paths_work_without_pan
     assert!(
         std::fs::read_dir(flt_ws.root().join(".git"))
             .unwrap()
-            .flatten()
-            .any(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with("sharedindex."))
-            }),
-        "expected git update-index --split-index to materialize sharedindex.<hash>"
+            .count()
+            > 300,
+        "expected >300 entries in .git/"
     );
     std::fs::write(flt_ws.root().join("tracked.txt"), "tracked-split-v3\n").unwrap();
     let split_prov = ScriptedProvider::start([
@@ -1688,6 +1736,64 @@ fn final_binary_git_diff_neutralizes_repo_filters_and_cjk_paths_work_without_pan
     assert!(
         split_diff_msg.contains("tracked-split-v3"),
         "{split_diff_msg}"
+    );
+    // Also exercise index v4 (`--index-version 4 --split-index`) through final-binary `git_diff`!
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "filter.evil.clean=",
+                "-c",
+                "filter.evil.required=false",
+                "-c",
+                "filter.eq=name.clean=",
+                "update-index",
+                "--index-version",
+                "4",
+                "--split-index",
+            ])
+            .current_dir(flt_ws.root())
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(flt_ws.root().join("delta_v4.bin"), "delta-v4\n").unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "filter.evil.clean=",
+                "-c",
+                "filter.evil.required=false",
+                "-c",
+                "filter.eq=name.clean=",
+                "add",
+                "delta_v4.bin",
+            ])
+            .current_dir(flt_ws.root())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let split_v4_prov = ScriptedProvider::start([
+        ProviderReply::tool_call("gd_split_v4", "git_diff", &serde_json::json!({})),
+        ProviderReply::completion("split-index v4 diff inspected safely"),
+    ]);
+    flt_ws.write_config(split_v4_prov.endpoint(), r#"["/usr/bin/true"]"#);
+    let split_v4_out = flt_ws.output(&["--json", "run", "inspect split-index v4 diff"], |cmd| {
+        cmd.env("TEST_OPENAI_KEY", "flt-key");
+    });
+    assert!(
+        split_v4_out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&split_v4_out.stdout),
+        String::from_utf8_lossy(&split_v4_out.stderr)
+    );
+    assert!(!marker_evil.exists());
+    assert!(
+        serde_json::to_string(&split_v4_prov.requests()[1].body["messages"])
+            .unwrap()
+            .contains("tracked-split-v3")
     );
 
     // 2. Non-ASCII CJK top-level directory (`"文档/说明.md"`) write & edit succeed without

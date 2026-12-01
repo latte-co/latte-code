@@ -112,7 +112,8 @@ server-client-integration 三个阶段合并后，HTTP+SSE 成为唯一的前端
 - `POST /v1/sessions/{id}/follow-up` → `FollowUpResponse { accepted_revision: u64, workspace_id: String }`（`workspace_id` 是客户端订阅正确事件流的必需字段，当前实现已返回）
 - `POST /v1/sessions/{id}/cancel` → `SessionResponse`
 - `POST /v1/sessions/{id}/model` → `SessionResponse`
-- `POST /v1/sessions/{id}/queue` → `QueueResponse { position: u64 }`
+- `POST /v1/sessions/{id}/queue` → `QueueResponse { queue_id: String, position: u64 }`（返回服务端为该排队项签发的 `queue_id` 与队内位置）
+- `GET /v1/sessions/{id}/queue/{queue_id}` → `QueueItemStatusResponse { queue_id: String, status: "queued" | "rejected" | "dispatched_or_expired", ... }`（按 `queue_id` 查询单项状态；若因出队时权限姿态已变化而被拒，则返回 `status: "rejected"` 及 `expected_permission_mode`、`actual_permission_mode`）
 - `POST /v1/sessions/{id}/permissions/{req_id}` → `SessionResponse`
 - `POST /v1/sessions/{id}/input` → `SessionResponse`
 - `POST /v1/sessions/{id}/effects/{effect_id}/reconcile` → `SessionResponse`
@@ -125,7 +126,7 @@ server-client-integration 三个阶段合并后，HTTP+SSE 成为唯一的前端
 新增端点直接按类型化 DTO 落地：
 
 - `POST /v1/sessions/{id}/compact` → `CompactSessionResponse { snapshot: SessionSnapshot, state: ManualCompactionState }`（空闲手动压缩，见 [context-design.md](context-design.md) §4.7；`state` 为 `compacted { tier, revision }` 或 `nothing_to_compact { reason }`，空态是 200 而非错误；非空闲/版本冲突返回 409，未知 session 返回 404）
-- `POST /v1/sessions/{id}/permission-mode`，请求体 `SetPermissionModeRequest { permission_mode: PermissionMode, expected_permission_mode_version: Option<u64> }` → `PermissionModeResponse { session_id: String, permission_mode: PermissionMode, permission_mode_version: u64 }`（持久更新指定会话的权限姿态 `ask` / `auto_edit` / `full_auto`，每次成功写入由服务端在写事务内单调递增 `permission_mode_version`，直接由本次提交事务返回回执并同步暴露于 `SessionSnapshot.{permission_mode, permission_mode_version}`；客户端携带 `expected_permission_mode_version` 做服务端版本 CAS 条件更新时，若与当前持久化版本不一致则返回 409 `conflict` 并回带当前版本，不依赖客户端本机时钟；此外 `FollowUpRequest` 与 `QueueFollowUpRequest` 支持可选 `expected_permission_mode` 校验，`FollowUpRequest` 在建轮事务内原子校验，`QueueFollowUpRequest` 在入队及后续出队建轮事务中均保留并校验该权限姿态，一旦等待期间会话权限姿态被改动便拒绝在偏离姿态下启动新轮次；未知 session 返回 404）
+- `POST /v1/sessions/{id}/permission-mode`，请求体 `SetPermissionModeRequest { permission_mode: PermissionMode, expected_permission_mode_version: Option<u64> }` → `PermissionModeResponse { session_id: String, permission_mode: PermissionMode, permission_mode_version: u64 }`（持久更新指定会话的权限姿态 `ask` / `auto_edit` / `full_auto`，每次成功写入由服务端在写事务内单调递增 `permission_mode_version`，直接由本次提交事务返回回执并同步暴露于 `SessionSnapshot.{permission_mode, permission_mode_version}`；客户端携带 `expected_permission_mode_version` 做服务端版本 CAS 条件更新时，若与当前持久化版本不一致则返回 409 `conflict` 并回带当前版本，不依赖客户端本机时钟；此外 `FollowUpRequest` 与 `QueueFollowUpRequest` 支持可选 `expected_permission_mode` 校验，`FollowUpRequest` 在建轮事务内原子校验，`QueueFollowUpRequest` 在入队及后续出队建轮事务中均保留并校验该权限姿态，若等待期间权限姿态被改动，出队时仅拒绝该失配项、按 `queue_id` 记录并发出 `queue_rejected` 事件，然后继续处理队列中后续条件仍匹配的排队项；未知 session 返回 404）
 - `POST /v1/sessions/{id}/reminder`，请求体 `ArmReminderRequest { text: String }` → `ReminderResponse { session_id: String, bytes: u64 }`（装填一次性、非持久的 `<system-reminder>` 槽，见 [context-design.md](context-design.md) §4.8；`bytes` 为脱敏后 UTF-8 字节数。仅 `Ready` 会话可装填：非空闲返回 409 并回带 `current_revision`；空文本/超 4096 字节/坏 body 返回 400 `rejected`；未知 session 返回 404。装填值只保存在进程内存中，被下一次 turn 构建消费一次，不进 transcript，重启即失；无对应 CLI 命令）
 
 ## 4. 错误契约
@@ -200,6 +201,7 @@ CLI JSON 信封同时表达三个正交状态维度：
 |---|---|---|---|
 | `session_changed` | `{session_id, revision}` | session 的持久状态变更 | 客户端下次 resync 时补齐 |
 | `progress` | `{session_id, turn_id, progress}` | 瞬态流式进度 | 丢失只影响 UI 流畅度，不影响正确性 |
+| `queue_rejected` | `{session_id, queue_id, expected_permission_mode, actual_permission_mode}` | 排队项出队时因权限姿态失配被单项拒绝 | 客户端在 resync 时可通过 `GET /v1/sessions/{id}/queue/{queue_id}` 补齐单项拒绝结果 |
 | `resync_required` | `{}` | 客户端必须全量 resync | 不适用（这就是 resync 信号） |
 
 **未知 event type**：客户端必须忽略（不报错、不断开）。这允许 v1 内新增 event type。

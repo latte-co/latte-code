@@ -99,7 +99,23 @@ impl WorkspaceInstance {
                     });
                 },
             );
-        let runtime = runtime.with_progress_sink(progress_sink);
+        let rejection_event_tx = event_tx.clone();
+        let rejection_sink: std::sync::Arc<
+            dyn latte_headless::session::SessionQueueRejectionSink,
+        > = std::sync::Arc::new(
+            move |session_id: latte_core::SessionId,
+                  rejection: &latte_headless::session::QueuedFollowUpRejection| {
+                let _ = rejection_event_tx.send(ServerEvent::QueueRejected {
+                    session_id: session_id.to_string(),
+                    queue_id: rejection.queue_id.clone(),
+                    expected_permission_mode: rejection.expected_permission_mode,
+                    actual_permission_mode: rejection.actual_permission_mode,
+                });
+            },
+        );
+        let runtime = runtime
+            .with_progress_sink(progress_sink)
+            .with_queue_rejection_sink(rejection_sink);
 
         let instance = Self {
             id,

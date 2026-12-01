@@ -4811,10 +4811,10 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
     assert_eq!(persisted_mode, "auto_edit");
     assert_eq!(persisted_ver, 3);
 
-    // Interleaved concurrent client write placed between switch #1 (`full_auto`, v4)
-    // and receipt assembly: switch #1 returns its own `(full_auto, 4)` rather than
-    // the concurrent client's `('ask', 5)`, so TUI's chained switch #2 (`auto_edit`,
-    // `expected = 4`) fails closed with 409 and preserves the concurrent client's `ask`!
+    // Late receipt vs newer snapshot (`v5` observed via SSE while switch #1's `v4`
+    // receipt settles): TUI must preserve the newer `('ask', 5)` state instead of
+    // regressing to `('full_auto', 4)`, so a subsequent `/mode auto-edit` uses
+    // `expected_permission_mode_version = 5` and commits `v6` cleanly!
     ext_db
         .execute_batch(
             "CREATE TRIGGER concurrent_client_ask_after_v4 \
@@ -4826,7 +4826,50 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
              END;",
         )
         .unwrap();
-    pty.write(b"/mode full-auto\r/mode auto-edit\r");
+    pty.write(b"/mode full-auto\r");
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "Ready for follow-up · mock · Ask",
+            Duration::from_secs(10)
+        ),
+        "TUI must preserve newer v5 Ask snapshot over v4 FullAuto receipt:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    pty.write(b"/mode auto-edit\r");
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "Permission mode set to Auto-edit mode",
+            Duration::from_secs(10)
+        ),
+        "subsequent switch from preserved v5 must commit v6 cleanly:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    let (v6_mode, v6_ver): (String, i64) = ext_db
+        .query_row(
+            "SELECT permission_mode, permission_mode_version FROM sessions LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(v6_mode, "auto_edit");
+    assert_eq!(v6_ver, 6);
+
+    // Unobserved concurrent client write (`v6 -> ('ask', 7)` without SSE refresh):
+    // TUI's `/mode full-auto` (`expected = 6`) fails closed with 409 and preserves `ask`!
+    let bumped = ext_db
+        .execute(
+            "UPDATE sessions SET permission_mode = 'ask', permission_mode_version = 7 WHERE permission_mode_version = 6",
+            [],
+        )
+        .unwrap();
+    assert_eq!(bumped, 1);
+    pty.write(b"/mode full-auto\r");
     assert!(
         wait_for_screen_text(
             &pty,
@@ -4835,7 +4878,7 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
             "Permission mode rejected",
             Duration::from_secs(10)
         ),
-        "chained stale choice after interleaved client write must receive 409:\n{}",
+        "stale switch against unobserved concurrent write must receive 409:\n{}",
         pty_screen_text(&pty.output(), 28, 120)
     );
     let (final_mode, final_ver): (String, i64) = ext_db
@@ -4849,7 +4892,7 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
         final_mode, "ask",
         "concurrent client's Ask choice must not be overwritten"
     );
-    assert_eq!(final_ver, 5);
+    assert_eq!(final_ver, 7);
 
     provider.assert_consumed();
     pty.write(F10);

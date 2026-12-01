@@ -371,10 +371,19 @@ async fn response_schema_snapshots() {
         "queue unexpected status {status}: {body:?}"
     );
     if status == StatusCode::ACCEPTED {
-        assert_keys(&body, &["position"]);
+        assert_keys(&body, &["queue_id", "position"]);
     } else {
         assert_keys(&body["error"], &["type", "message"]);
     }
+    let (qstatus_code, qstatus_body) = call(
+        &state,
+        Method::GET,
+        &format!("/v1/sessions/{session_id}/queue/nonexistent-q"),
+        None,
+    )
+    .await;
+    assert_eq!(qstatus_code, StatusCode::OK);
+    assert_keys(&qstatus_body, &["queue_id", "status"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -540,6 +549,16 @@ async fn sse_event_type_completeness() {
     })
     .unwrap();
     assert_eq!(progress["type"].as_str(), Some("progress"));
+
+    let queue_rejected = serde_json::to_value(latte_server::http::ServerEvent::QueueRejected {
+        session_id: "s".into(),
+        queue_id: "q1".into(),
+        expected_permission_mode: latte_core::PermissionMode::Ask,
+        actual_permission_mode: latte_core::PermissionMode::FullAuto,
+    })
+    .unwrap();
+    assert_eq!(queue_rejected["type"].as_str(), Some("queue_rejected"));
+    assert_eq!(queue_rejected["queue_id"].as_str(), Some("q1"));
 
     let resync = serde_json::to_value(latte_server::http::ServerEvent::ResyncRequired).unwrap();
     assert_eq!(resync["type"].as_str(), Some("resync_required"));

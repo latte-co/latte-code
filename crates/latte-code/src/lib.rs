@@ -747,11 +747,22 @@ impl latte_tui::session::SessionProjectionClient for HttpProjectionClient {
 /// The task reconnects automatically on stream end or read error (§8.1:
 /// resync → reconnect → resync). Session change events go to `event_tx`;
 /// progress events go to `progress_tx`.
+#[cfg(test)]
 fn spawn_sse_bridge(
+    client: server_client::ServerClient,
+    workspace_id: String,
+    event_tx: std::sync::mpsc::Sender<ProjectionEvent>,
+    progress_tx: std::sync::mpsc::Sender<latte_core::SessionTransientProgress>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_sse_bridge_with_feedback(client, workspace_id, event_tx, progress_tx, None)
+}
+
+fn spawn_sse_bridge_with_feedback(
     mut client: server_client::ServerClient,
     workspace_id: String,
     event_tx: std::sync::mpsc::Sender<ProjectionEvent>,
     progress_tx: std::sync::mpsc::Sender<latte_core::SessionTransientProgress>,
+    feedback_tx: Option<std::sync::mpsc::Sender<latte_tui::session::SessionUiFeedback>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut first = true;
@@ -795,6 +806,28 @@ fn spawn_sse_bridge(
                             serde_json::from_value::<latte_core::SessionTransientProgress>(progress)
                         {
                             let _ = progress_tx.send(progress);
+                        }
+                    }
+                    Ok(Some(server_client::StreamEvent::QueueRejected {
+                        session_id,
+                        queue_id,
+                        actual_permission_mode,
+                        ..
+                    })) => {
+                        if let Some(feedback) = &feedback_tx
+                            && let Ok(parsed_session_id) =
+                                server_client::parse_session_id(&session_id)
+                        {
+                            let _ = feedback.send(
+                                latte_tui::session::SessionUiFeedback::queue_rejected(
+                                    parsed_session_id,
+                                    queue_id,
+                                    actual_permission_mode,
+                                ),
+                            );
+                        }
+                        if event_tx.send(ProjectionEvent::SessionChanged).is_err() {
+                            return; // TUI dropped the receiver
                         }
                     }
                     // Stream ended or read error: signal the TUI to refresh
@@ -1270,15 +1303,21 @@ async fn tui_setup_with_mode(
     let (event_tx, event_rx) = std::sync::mpsc::channel::<ProjectionEvent>();
     let (progress_tx, progress_rx) =
         std::sync::mpsc::channel::<latte_core::SessionTransientProgress>();
-    let sse_task = spawn_sse_bridge(client, workspace_id.clone(), event_tx, progress_tx);
+    let (feedback_tx, feedback_rx) =
+        std::sync::mpsc::channel::<latte_tui::session::SessionUiFeedback>();
+    let sse_task = spawn_sse_bridge_with_feedback(
+        client,
+        workspace_id.clone(),
+        event_tx,
+        progress_tx,
+        Some(feedback_tx.clone()),
+    );
     let projection = HttpProjectionClient {
         handle: server_handle.clone(),
         workspace_id: workspace_id.clone(),
         event_rx,
         runtime: tokio::runtime::Handle::current(),
     };
-    let (feedback_tx, feedback_rx) =
-        std::sync::mpsc::channel::<latte_tui::session::SessionUiFeedback>();
     Ok(TuiSetup {
         projection,
         startup_binding,
@@ -1565,12 +1604,45 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                     let handle = server_handle.clone();
                     let feedback = feedback_tx.clone();
                     tokio::spawn(async move {
-                        let result = handle
+                        match handle
                             .queue_follow_up(&session_id, &prompt, expected_permission_mode)
                             .await
-                            .map(|position| format!("follow-up queued at position {position}"))
-                            .map_err(|error| error.to_string());
-                        let _ = feedback.send(SessionUiFeedback::submission(submission_id, result));
+                        {
+                            Ok((queue_id, position)) => {
+                                let _ = feedback.send(SessionUiFeedback::queue_accepted(
+                                    submission_id,
+                                    queue_id,
+                                ));
+                                let _ = feedback.send(SessionUiFeedback::submission(
+                                    submission_id,
+                                    Ok(format!("follow-up queued at position {position}")),
+                                ));
+                            }
+                            Err(error) => {
+                                let _ = feedback.send(SessionUiFeedback::submission(
+                                    submission_id,
+                                    Err(error.to_string()),
+                                ));
+                            }
+                        }
+                    });
+                }
+                SessionUiAction::CheckQueuedFollowUp {
+                    session_id,
+                    queue_id,
+                } => {
+                    let handle = server_handle.clone();
+                    let feedback = feedback_tx.clone();
+                    tokio::spawn(async move {
+                        if let Ok(Some(actual_mode)) =
+                            handle.queued_follow_up_status(&session_id, &queue_id).await
+                        {
+                            let _ = feedback.send(SessionUiFeedback::queue_rejected(
+                                session_id,
+                                queue_id,
+                                actual_mode,
+                            ));
+                        }
                     });
                 }
                 SessionUiAction::Cancel { session_id } => {
@@ -5282,6 +5354,64 @@ mod tests {
                 .is_err(),
             "unparseable progress must be dropped"
         );
+        bridge.abort();
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sse_bridge_forwards_queue_rejected_feedback() {
+        use axum::response::sse::{Event, Sse};
+        use futures::stream;
+
+        async fn events() -> Sse<impl stream::Stream<Item = Result<Event, std::convert::Infallible>>>
+        {
+            let stream = stream::iter(vec![Ok(Event::default().event("queue_rejected").data(
+                r#"{"session_id":"01900000-0000-7000-8000-000000000001","queue_id":"q-99","expected_permission_mode":"ask","actual_permission_mode":"full_auto"}"#,
+            ))]);
+            Sse::new(stream)
+        }
+        let sid = "01900000-0000-7000-8000-000000000001";
+
+        let app =
+            axum::Router::new().route("/v1/workspaces/ws-1/events", axum::routing::get(events));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://127.0.0.1:{port}");
+
+        let client = crate::server_client::ServerClient::new(url, "token".into());
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<super::ProjectionEvent>();
+        let (progress_tx, _progress_rx) =
+            std::sync::mpsc::channel::<latte_core::SessionTransientProgress>();
+        let (feedback_tx, feedback_rx) =
+            std::sync::mpsc::channel::<latte_tui::session::SessionUiFeedback>();
+        let bridge = super::spawn_sse_bridge_with_feedback(
+            client,
+            "ws-1".into(),
+            event_tx,
+            progress_tx,
+            Some(feedback_tx),
+        );
+
+        let fb = feedback_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected QueueRejected feedback");
+        assert_eq!(
+            fb,
+            latte_tui::session::SessionUiFeedback::queue_rejected(
+                crate::server_client::parse_session_id(sid).unwrap(),
+                "q-99".into(),
+                latte_core::PermissionMode::FullAuto,
+            )
+        );
+        let ev = event_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected SessionChanged wakeup");
+        assert!(matches!(ev, super::ProjectionEvent::SessionChanged));
         bridge.abort();
         server.abort();
     }

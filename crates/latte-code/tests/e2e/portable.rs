@@ -6032,6 +6032,7 @@ fn final_binary_server_queues_follow_up_during_an_active_turn() {
             &[],
         );
         if status == 202 {
+            assert!(body["queue_id"].as_str().is_some());
             assert!(body["position"].as_u64().is_some());
             queued = true;
             break;
@@ -6041,6 +6042,219 @@ fn final_binary_server_queues_follow_up_during_an_active_turn() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(queued, "queue was never accepted during the active turn");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn final_binary_server_rejects_only_stale_queued_item_and_runs_matching_tail_once() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let scenario = Scenario::new();
+    let turn1_gate = crate::support::ReplyGate::new();
+    let provider = ScriptedProvider::start([
+        ProviderReply::completion("turn 1 done").gated(&turn1_gate),
+        ProviderReply::completion("item B completed once"),
+    ]);
+    let endpoint = provider.endpoint();
+    std::fs::create_dir_all(scenario.home().join(".latte")).unwrap();
+    std::fs::write(
+        scenario.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"main/mock",providers:{{main:{{type:"openai-chat",models:["mock"],endpoint:{endpoint:?},api_key:{{source:"env",name:"TEST_OPENAI_KEY"}}}}}},database:{{path:".latte/latte-code.db"}},verification:{{argv:["true"]}}}}"#
+        ),
+    )
+    .unwrap();
+    let server = ServeChild::start(&scenario);
+
+    let root = scenario.root().to_string_lossy().into_owned();
+    let (_, ws_body) = server.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&server.token),
+        Some(&serde_json::json!({ "path": root })),
+        &[],
+    );
+    let workspace_id = ws_body["workspace_id"].as_str().unwrap().to_string();
+    let binding = server_binding(&scenario);
+
+    // Subscribe to the workspace SSE stream before Turn 1 finishes so we observe `queue_rejected`.
+    let sse_port = server.port;
+    let sse_token = server.token.clone();
+    let sse_ws = workspace_id.clone();
+    let (sse_ready_tx, sse_ready_rx) = std::sync::mpsc::channel::<()>();
+    let (sse_rejected_tx, sse_rejected_rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    std::thread::spawn(move || {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", sse_port)).unwrap();
+        write!(
+            stream,
+            "GET /v1/workspaces/{sse_ws}/events HTTP/1.1\r\nHost: 127.0.0.1:{sse_port}\r\nAuthorization: Bearer {sse_token}\r\nAccept: text/event-stream\r\n\r\n"
+        )
+        .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if line == "\r\n" {
+                let _ = sse_ready_tx.send(());
+                break;
+            }
+            line.clear();
+        }
+        let mut current_event = String::new();
+        line.clear();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if let Some(ev) = trimmed.strip_prefix("event: ") {
+                current_event = ev.to_owned();
+            } else if let Some(data) = trimmed.strip_prefix("data: ")
+                && current_event == "queue_rejected"
+                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data)
+            {
+                let _ = sse_rejected_tx.send(parsed);
+                return;
+            }
+            line.clear();
+        }
+    });
+    sse_ready_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("SSE stream connected");
+
+    let (create_status, create_body) =
+        server.create_session(&workspace_id, "turn 1 under ask", &binding);
+    assert_eq!(create_status, 202);
+    let session_id = create_body["session_id"].as_str().unwrap().to_string();
+    assert!(provider.wait_for_calls(1, std::time::Duration::from_secs(10)));
+
+    // Client A queues under Ask -> HTTP 202 (`first_queue_id`, `position = 1`).
+    let (first_post_code, first_post_body) = server.request(
+        "POST",
+        &format!("/v1/sessions/{session_id}/queue"),
+        Some(&server.token),
+        Some(&serde_json::json!({
+            "prompt": "item A submitted under Ask",
+            "expected_permission_mode": "ask",
+        })),
+        &[],
+    );
+    assert_eq!(first_post_code, 202, "first_post_body={first_post_body:?}");
+    let first_queue_id = first_post_body["queue_id"].as_str().unwrap().to_string();
+    assert_eq!(first_post_body["position"].as_u64(), Some(1));
+
+    // Switch session mode from `ask` (v0) to `full_auto` (v1) while Turn 1 is still running.
+    let (mode_status, mode_body) = server.request(
+        "POST",
+        &format!("/v1/sessions/{session_id}/permission-mode"),
+        Some(&server.token),
+        Some(&serde_json::json!({
+            "permission_mode": "full_auto",
+            "expected_permission_mode_version": 0,
+        })),
+        &[],
+    );
+    assert_eq!(mode_status, 200, "mode_body={mode_body:?}");
+    assert_eq!(mode_body["permission_mode_version"].as_u64(), Some(1));
+
+    // Client B queues under Full Auto -> HTTP 202 (`second_queue_id`, `position = 2`).
+    let (second_post_code, second_post_body) = server.request(
+        "POST",
+        &format!("/v1/sessions/{session_id}/queue"),
+        Some(&server.token),
+        Some(&serde_json::json!({
+            "prompt": "item B submitted under Full Auto",
+            "expected_permission_mode": "full_auto",
+        })),
+        &[],
+    );
+    assert_eq!(
+        second_post_code, 202,
+        "second_post_body={second_post_body:?}"
+    );
+    let second_queue_id = second_post_body["queue_id"].as_str().unwrap().to_string();
+    assert_eq!(second_post_body["position"].as_u64(), Some(2));
+    assert_ne!(first_queue_id, second_queue_id);
+
+    // Release Turn 1: A must be rejected with `queue_rejected` + `GET /queue/{qA}` == rejected,
+    // and B must execute ONCE!
+    turn1_gate.release();
+
+    let sse_event = sse_rejected_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("expected queue_rejected SSE event for item A");
+    assert_eq!(sse_event["session_id"].as_str(), Some(session_id.as_str()));
+    assert_eq!(
+        sse_event["queue_id"].as_str(),
+        Some(first_queue_id.as_str())
+    );
+    assert_eq!(sse_event["expected_permission_mode"].as_str(), Some("ask"));
+    assert_eq!(
+        sse_event["actual_permission_mode"].as_str(),
+        Some("full_auto")
+    );
+
+    let mut settled_snap = serde_json::Value::Null;
+    for _ in 0..200 {
+        let (st, snap_body) = server.request(
+            "GET",
+            &format!("/v1/sessions/{session_id}"),
+            Some(&server.token),
+            None,
+            &[],
+        );
+        if st == 200
+            && snap_body["snapshot"]["lifecycle"].as_str() == Some("ready")
+            && snap_body["snapshot"]["turns"]
+                .as_array()
+                .is_some_and(|t| t.len() == 2)
+        {
+            settled_snap = snap_body["snapshot"].clone();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        !settled_snap.is_null(),
+        "expected session to settle Ready with 2 completed turns"
+    );
+    assert_eq!(
+        provider.requests().len(),
+        2,
+        "item A must not run and item B must run exactly once"
+    );
+    let transcript_str = serde_json::to_string(&settled_snap["transcript"]).unwrap();
+    assert!(!transcript_str.contains("item A submitted under Ask"));
+    assert!(transcript_str.contains("item B submitted under Full Auto"));
+    assert!(transcript_str.contains("item B completed once"));
+
+    let (first_get_code, first_get_body) = server.request(
+        "GET",
+        &format!("/v1/sessions/{session_id}/queue/{first_queue_id}"),
+        Some(&server.token),
+        None,
+        &[],
+    );
+    assert_eq!(first_get_code, 200);
+    assert_eq!(first_get_body["status"].as_str(), Some("rejected"));
+    assert_eq!(
+        first_get_body["expected_permission_mode"].as_str(),
+        Some("ask")
+    );
+    assert_eq!(
+        first_get_body["actual_permission_mode"].as_str(),
+        Some("full_auto")
+    );
+
+    let (second_get_code, second_get_body) = server.request(
+        "GET",
+        &format!("/v1/sessions/{session_id}/queue/{second_queue_id}"),
+        Some(&server.token),
+        None,
+        &[],
+    );
+    assert_eq!(second_get_code, 200);
+    assert_eq!(
+        second_get_body["status"].as_str(),
+        Some("dispatched_or_expired")
+    );
 }
 
 #[test]

@@ -278,6 +278,8 @@ pub struct SessionRuntimeService {
     provider: SessionProviderFactory,
     active: Arc<Mutex<HashMap<SessionId, CancellationToken>>>,
     mailboxes: Arc<Mutex<HashMap<SessionId, VecDeque<QueuedFollowUp>>>>,
+    rejected_queue_items: Arc<Mutex<HashMap<SessionId, VecDeque<QueuedFollowUpRejection>>>>,
+    queue_rejection: Option<Arc<dyn SessionQueueRejectionSink>>,
     /// Consecutive compaction failures per session. After
     /// [`MAX_COMPACTION_FAILURES`] the loop stops issuing summary requests
     /// for the session (silent-discard fallback) until a restart clears the
@@ -301,8 +303,51 @@ struct SessionLeaseGuard {
     lease: Lease,
 }
 
+/// Receipt returned when an in-memory follow-up is accepted into the session mailbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedFollowUpReceipt {
+    pub queue_id: String,
+    pub position: usize,
+}
+
+/// Recorded rejection when a queued follow-up's `expected_permission_mode` no longer
+/// matches the session's durable mode at drain time.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QueuedFollowUpRejection {
+    pub queue_id: String,
+    pub expected_permission_mode: latte_core::PermissionMode,
+    pub actual_permission_mode: latte_core::PermissionMode,
+}
+
+/// Observable lifecycle of one queued follow-up item.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum QueuedFollowUpStatus {
+    Queued,
+    Rejected {
+        expected_permission_mode: latte_core::PermissionMode,
+        actual_permission_mode: latte_core::PermissionMode,
+    },
+    DispatchedOrExpired,
+}
+
+/// Observer invoked whenever a queued follow-up item is rejected at drain time.
+pub trait SessionQueueRejectionSink: Send + Sync {
+    fn observe(&self, session_id: SessionId, rejection: &QueuedFollowUpRejection);
+}
+
+impl<F> SessionQueueRejectionSink for F
+where
+    F: Fn(SessionId, &QueuedFollowUpRejection) + Send + Sync,
+{
+    fn observe(&self, session_id: SessionId, rejection: &QueuedFollowUpRejection) {
+        self(session_id, rejection);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct QueuedFollowUp {
+    queue_id: String,
     prompt: String,
     expected_permission_mode: Option<latte_core::PermissionMode>,
 }
@@ -311,6 +356,7 @@ struct QueuedFollowUp {
 impl From<&str> for QueuedFollowUp {
     fn from(prompt: &str) -> Self {
         Self {
+            queue_id: format!("test-queue-{prompt}"),
             prompt: prompt.to_owned(),
             expected_permission_mode: None,
         }
@@ -662,6 +708,8 @@ impl SessionRuntimeService {
             provider,
             active: Arc::new(Mutex::new(HashMap::new())),
             mailboxes: Arc::new(Mutex::new(HashMap::new())),
+            rejected_queue_items: Arc::new(Mutex::new(HashMap::new())),
+            queue_rejection: None,
             compaction_failures: Arc::new(Mutex::new(HashMap::new())),
             pending_reminders: Arc::new(Mutex::new(HashMap::new())),
             progress: None,
@@ -1078,6 +1126,43 @@ impl SessionRuntimeService {
     pub fn with_progress_sink(mut self, sink: Arc<dyn SessionProgressSink>) -> Self {
         self.progress = Some(sink);
         self
+    }
+
+    #[must_use]
+    pub fn with_queue_rejection_sink(mut self, sink: Arc<dyn SessionQueueRejectionSink>) -> Self {
+        self.queue_rejection = Some(sink);
+        self
+    }
+
+    /// Queries the current status of a previously accepted mailbox item by `queue_id`.
+    #[must_use]
+    pub fn queued_follow_up_status(
+        &self,
+        session_id: SessionId,
+        queue_id: &str,
+    ) -> QueuedFollowUpStatus {
+        if self
+            .mailboxes
+            .lock()
+            .expect("mailbox mutex poisoned")
+            .get(&session_id)
+            .is_some_and(|queue| queue.iter().any(|item| item.queue_id == queue_id))
+        {
+            return QueuedFollowUpStatus::Queued;
+        }
+        if let Some(rejection) = self
+            .rejected_queue_items
+            .lock()
+            .expect("rejected queue mutex poisoned")
+            .get(&session_id)
+            .and_then(|items| items.iter().find(|item| item.queue_id == queue_id).cloned())
+        {
+            return QueuedFollowUpStatus::Rejected {
+                expected_permission_mode: rejection.expected_permission_mode,
+                actual_permission_mode: rejection.actual_permission_mode,
+            };
+        }
+        QueuedFollowUpStatus::DispatchedOrExpired
     }
 
     /// Adds the workspace-configured verification contract.  A child which
@@ -1680,6 +1765,7 @@ impl SessionRuntimeService {
         prompt: String,
     ) -> Result<usize, SessionRuntimeError> {
         self.queue_follow_up_with_expected_mode(session_id, prompt, None)
+            .map(|receipt| receipt.position)
     }
 
     /// Queues an in-memory follow-up prompt behind an active turn, rejecting
@@ -1690,7 +1776,7 @@ impl SessionRuntimeService {
         session_id: SessionId,
         prompt: String,
         expected_permission_mode: Option<latte_core::PermissionMode>,
-    ) -> Result<usize, SessionRuntimeError> {
+    ) -> Result<QueuedFollowUpReceipt, SessionRuntimeError> {
         // Eager pre-validation against the base policy only; the
         // authoritative binding-aware budget check happens when the runner
         // reaches the next child boundary.
@@ -1723,11 +1809,16 @@ impl SessionRuntimeService {
         if mailbox.len() >= SESSION_MAILBOX_CAPACITY {
             return Err(SessionRuntimeError::MailboxFull);
         }
+        let queue_id = Uuid::now_v7().to_string();
         mailbox.push_back(QueuedFollowUp {
+            queue_id: queue_id.clone(),
             prompt,
             expected_permission_mode,
         });
-        Ok(mailbox.len())
+        Ok(QueuedFollowUpReceipt {
+            queue_id,
+            position: mailbox.len(),
+        })
     }
 
     fn begin_runner(
@@ -1871,6 +1962,7 @@ impl SessionRuntimeService {
                     // still written, while preserving the caller's expected
                     // permission posture into the turn-creation transaction.
                     let command_id = SessionCommandId::from_uuid(Uuid::now_v7());
+                    let queue_id = queued.queue_id;
                     match self
                         .follow_up_one(
                             snapshot.session_id,
@@ -1890,14 +1982,27 @@ impl SessionRuntimeService {
                             snapshot = next;
                         }
                         Err(SessionRuntimeError::Storage(
-                            latte_engine::StorageError::StalePermissionMode { .. },
+                            latte_engine::StorageError::StalePermissionMode { expected, actual },
                         )) => {
-                            self.mailboxes
-                                .lock()
-                                .expect("mailbox mutex poisoned")
-                                .remove(&snapshot.session_id);
-                            runner.mark_closed();
-                            return Ok(snapshot);
+                            let rejection = QueuedFollowUpRejection {
+                                queue_id,
+                                expected_permission_mode: expected,
+                                actual_permission_mode: actual,
+                            };
+                            {
+                                let mut rejected = self
+                                    .rejected_queue_items
+                                    .lock()
+                                    .expect("rejected queue mutex poisoned");
+                                let items = rejected.entry(snapshot.session_id).or_default();
+                                if items.len() >= SESSION_MAILBOX_CAPACITY {
+                                    items.pop_front();
+                                }
+                                items.push_back(rejection.clone());
+                            }
+                            if let Some(sink) = &self.queue_rejection {
+                                sink.observe(snapshot.session_id, &rejection);
+                            }
                         }
                         Err(error) => return Err(error),
                     }
@@ -16301,6 +16406,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn queued_follow_up_preserves_expected_permission_mode_into_drain_transaction() {
         let root = tempfile::tempdir().unwrap();
         let engine = EngineBuilder::new()
@@ -16321,9 +16427,20 @@ mod tests {
                 provider_state: None,
             },
             response(Some("turn 1 done"), vec![]),
-            response(Some("turn 2 after explicit re-confirm"), vec![]),
+            response(Some("item B ran once under FullAuto"), vec![]),
+            response(Some("turn 3 after explicit re-confirm"), vec![]),
         ]));
-        let service = recording_service(root.path(), engine, Arc::clone(&provider));
+        let rejections = Arc::new(std::sync::Mutex::new(Vec::<(
+            SessionId,
+            QueuedFollowUpRejection,
+        )>::new()));
+        let sink_rejections = Arc::clone(&rejections);
+        let sink: Arc<dyn SessionQueueRejectionSink> =
+            Arc::new(move |sid: SessionId, rej: &QueuedFollowUpRejection| {
+                sink_rejections.lock().unwrap().push((sid, rej.clone()));
+            });
+        let service = recording_service(root.path(), engine, Arc::clone(&provider))
+            .with_queue_rejection_sink(sink);
         let session_id = SessionId::from_uuid(Uuid::now_v7());
         let parked = service
             .start(session_id, "turn 1".into(), binding(), None)
@@ -16332,17 +16449,21 @@ mod tests {
         assert_eq!(parked.lifecycle, SessionLifecycle::WaitingInput);
         assert_eq!(parked.permission_mode, latte_core::PermissionMode::Ask);
 
-        // Queue while parked in Ask mode; then another client escalates to FullAuto before drain.
+        // Client A queues under Ask (position 1); then mode switches to FullAuto;
+        // then Client B queues under FullAuto (position 2).
+        let first_receipt = service
+            .queue_follow_up_with_expected_mode(
+                session_id,
+                "item A must not start under FullAuto".into(),
+                Some(latte_core::PermissionMode::Ask),
+            )
+            .unwrap();
+        assert_eq!(first_receipt.position, 1);
         assert_eq!(
-            service
-                .queue_follow_up_with_expected_mode(
-                    session_id,
-                    "must not start under FullAuto".into(),
-                    Some(latte_core::PermissionMode::Ask),
-                )
-                .unwrap(),
-            1
+            service.queued_follow_up_status(session_id, &first_receipt.queue_id),
+            QueuedFollowUpStatus::Queued
         );
+
         let mode_update = service
             .set_permission_mode_versioned(
                 session_id,
@@ -16356,6 +16477,20 @@ mod tests {
         );
         assert_eq!(mode_update.permission_mode_version, 1);
 
+        let second_receipt = service
+            .queue_follow_up_with_expected_mode(
+                session_id,
+                "item B queued under FullAuto".into(),
+                Some(latte_core::PermissionMode::FullAuto),
+            )
+            .unwrap();
+        assert_eq!(second_receipt.position, 2);
+        assert_eq!(
+            service.queued_follow_up_status(session_id, &second_receipt.queue_id),
+            QueuedFollowUpStatus::Queued
+        );
+
+        // Resume Turn 1: A must be rejected individually, and B must still run once!
         let settled = service
             .provide_input(
                 session_id,
@@ -16369,13 +16504,44 @@ mod tests {
         assert_eq!(settled.lifecycle, SessionLifecycle::Ready);
         assert_eq!(
             settled.turns.len(),
-            1,
-            "queued follow-up must not start when permission mode changed before drain"
+            2,
+            "stale item A must be rejected while matching item B executes once"
         );
-        assert_eq!(provider.requests.lock().unwrap().len(), 2);
+        assert_eq!(provider.requests.lock().unwrap().len(), 3);
+        assert!(
+            !settled
+                .transcript
+                .entries
+                .iter()
+                .any(|e| e.text.contains("item A must not start")),
+            "rejected item A must never create a turn"
+        );
+        assert!(
+            settled
+                .transcript
+                .entries
+                .iter()
+                .any(|e| e.text.contains("item B ran once under FullAuto")),
+            "matching item B must execute once"
+        );
+        assert_eq!(
+            service.queued_follow_up_status(session_id, &first_receipt.queue_id),
+            QueuedFollowUpStatus::Rejected {
+                expected_permission_mode: latte_core::PermissionMode::Ask,
+                actual_permission_mode: latte_core::PermissionMode::FullAuto,
+            }
+        );
+        assert_eq!(
+            service.queued_follow_up_status(session_id, &second_receipt.queue_id),
+            QueuedFollowUpStatus::DispatchedOrExpired
+        );
+        let recorded = rejections.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, session_id);
+        assert_eq!(recorded[0].1.queue_id, first_receipt.queue_id);
         assert!(service.mailboxes.lock().unwrap().get(&session_id).is_none());
 
-        // Session remains cleanly reusable once the user explicitly confirms FullAuto.
+        // Session remains cleanly reusable for subsequent turns.
         let (accept_tx, _accept_rx) = oneshot::channel();
         let confirmed = match service
             .follow_up_accepted_with_mode(
@@ -16394,6 +16560,6 @@ mod tests {
             | latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
         };
         assert_eq!(confirmed.lifecycle, SessionLifecycle::Ready);
-        assert_eq!(confirmed.turns.len(), 2);
+        assert_eq!(confirmed.turns.len(), 3);
     }
 }

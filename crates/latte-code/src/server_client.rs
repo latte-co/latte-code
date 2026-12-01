@@ -468,6 +468,13 @@ pub enum StreamEvent {
         turn_id: String,
         progress: Value,
     },
+    /// A previously queued follow-up item was rejected at drain time.
+    QueueRejected {
+        session_id: String,
+        queue_id: String,
+        expected_permission_mode: latte_core::PermissionMode,
+        actual_permission_mode: latte_core::PermissionMode,
+    },
     /// The client fell behind or the server signalled a resync.
     ResyncRequired,
 }
@@ -489,6 +496,22 @@ pub fn parse_sse_frame(event_type: Option<&str>, data: &str) -> Option<StreamEve
             turn_id: value.get("turn_id")?.as_str()?.to_string(),
             progress: value.get("progress")?.clone(),
         }),
+        Some("queue_rejected") => {
+            #[derive(serde::Deserialize)]
+            struct Payload {
+                session_id: String,
+                queue_id: String,
+                expected_permission_mode: latte_core::PermissionMode,
+                actual_permission_mode: latte_core::PermissionMode,
+            }
+            let p: Payload = serde_json::from_value(value).ok()?;
+            Some(StreamEvent::QueueRejected {
+                session_id: p.session_id,
+                queue_id: p.queue_id,
+                expected_permission_mode: p.expected_permission_mode,
+                actual_permission_mode: p.actual_permission_mode,
+            })
+        }
         Some("resync_required") => Some(StreamEvent::ResyncRequired),
         _ => None,
     }
@@ -997,7 +1020,11 @@ async fn observe_session(
                     Some(StreamEvent::Progress { .. }) => {
                         // Progress for another session in the same workspace.
                     }
-                    Some(StreamEvent::SessionChanged { .. } | StreamEvent::ResyncRequired) => {
+                    Some(
+                        StreamEvent::SessionChanged { .. }
+                        | StreamEvent::QueueRejected { .. }
+                        | StreamEvent::ResyncRequired,
+                    ) => {
                         let changed_terminal = tokio::select! {
                             result = check_terminal(server, session_id) => result?,
                             () = &mut cancel => return Ok(cancel_session(server, session_id).await),
@@ -1590,13 +1617,14 @@ impl ServerHandle {
         Ok(())
     }
 
-    /// Queues a follow-up prompt while asserting `expected_permission_mode` when provided.
+    /// Queues a follow-up prompt while asserting `expected_permission_mode` when provided,
+    /// returning `(queue_id, position)`.
     pub async fn queue_follow_up(
         &self,
         session_id: &SessionId,
         prompt: &str,
         expected_permission_mode: Option<latte_core::PermissionMode>,
-    ) -> Result<u64, ClientError> {
+    ) -> Result<(String, u64), ClientError> {
         let mut body = json!({ "prompt": prompt });
         if let Some(expected_mode) = expected_permission_mode
             && let Some(obj) = body.as_object_mut()
@@ -1606,10 +1634,43 @@ impl ServerHandle {
         let value = self
             .post(&format!("/v1/sessions/{session_id}/queue"), body, None)
             .await?;
-        value
+        let queue_id = value
+            .get("queue_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ClientError::Unclassified("queue response missing queue_id".into()))?
+            .to_owned();
+        let position = value
             .get("position")
             .and_then(Value::as_u64)
-            .ok_or_else(|| ClientError::Unclassified("queue response missing position".into()))
+            .ok_or_else(|| ClientError::Unclassified("queue response missing position".into()))?;
+        Ok((queue_id, position))
+    }
+
+    /// Queries the status of a queued follow-up item, returning `Some(actual_mode)`
+    /// if the item was rejected due to a permission-mode change before drain.
+    pub async fn queued_follow_up_status(
+        &self,
+        session_id: &SessionId,
+        queue_id: &str,
+    ) -> Result<Option<latte_core::PermissionMode>, ClientError> {
+        let value = self
+            .get(&format!("/v1/sessions/{session_id}/queue/{queue_id}"))
+            .await?;
+        if value.get("status").and_then(Value::as_str) != Some("rejected") {
+            return Ok(None);
+        }
+        let actual_raw = value
+            .get("actual_permission_mode")
+            .cloned()
+            .ok_or_else(|| {
+                ClientError::Unclassified(
+                    "rejected queue status missing actual_permission_mode".into(),
+                )
+            })?;
+        let actual_mode = serde_json::from_value(actual_raw).map_err(|error| {
+            ClientError::Unclassified(format!("invalid actual_permission_mode: {error}"))
+        })?;
+        Ok(Some(actual_mode))
     }
 
     /// Provides input for a waiting-input session.
@@ -3338,7 +3399,7 @@ mod tests {
             assert!(body.get("prompt").is_some(), "queue requires prompt");
             (
                 axum::http::StatusCode::ACCEPTED,
-                axum::Json(json!({ "position": 1 })),
+                axum::Json(json!({ "queue_id": "q-1", "position": 1 })),
             )
         }
 
@@ -3542,7 +3603,7 @@ mod tests {
             .queue_follow_up(&session_id, "queued", Some(latte_core::PermissionMode::Ask))
             .await
             .unwrap();
-        assert_eq!(position, 1);
+        assert_eq!(position, ("q-1".to_owned(), 1));
         client
             .handle()
             .provide_input(&session_id, 1, 1, "req-1", "answer")
@@ -3869,9 +3930,9 @@ mod tests {
         // fork_session: missing snapshot field.
         let error = handle.fork_session(&id, None).await.unwrap_err();
         assert!(error.to_string().contains("missing snapshot"), "{error}");
-        // queue_follow_up: missing position.
+        // queue_follow_up: missing queue_id.
         let error = handle.queue_follow_up(&id, "p", None).await.unwrap_err();
-        assert!(error.to_string().contains("missing position"), "{error}");
+        assert!(error.to_string().contains("missing queue_id"), "{error}");
         let _ = mock;
     }
 
@@ -5071,6 +5132,97 @@ mod tests {
                 .await
                 .is_err()
         );
+        let _ = mock;
+    }
+
+    #[tokio::test]
+    async fn queue_follow_up_and_status_and_sse_queue_rejected_round_trip() {
+        assert_eq!(
+            parse_sse_frame(
+                Some("queue_rejected"),
+                r#"{"session_id":"s1","queue_id":"q1","expected_permission_mode":"ask","actual_permission_mode":"full_auto"}"#,
+            ),
+            Some(StreamEvent::QueueRejected {
+                session_id: "s1".into(),
+                queue_id: "q1".into(),
+                expected_permission_mode: latte_core::PermissionMode::Ask,
+                actual_permission_mode: latte_core::PermissionMode::FullAuto,
+            })
+        );
+        assert!(parse_sse_frame(Some("queue_rejected"), r#"{"session_id":"s1"}"#).is_none());
+
+        let app = axum::Router::new()
+            .route(
+                "/v1/sessions/{id}/queue",
+                axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                    if body.get("prompt").and_then(Value::as_str) == Some("no-pos") {
+                        axum::Json(json!({ "queue_id": "q-no-pos" }))
+                    } else {
+                        axum::Json(json!({ "queue_id": "q-ok", "position": 1 }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/sessions/{id}/queue/{qid}",
+                axum::routing::get(|axum::extract::Path((_id, qid)): axum::extract::Path<(String, String)>| async move {
+                    match qid.as_str() {
+                        "q-queued" => axum::Json(json!({ "queue_id": qid, "status": "queued" })),
+                        "q-rej" => axum::Json(json!({
+                            "queue_id": qid,
+                            "status": "rejected",
+                            "expected_permission_mode": "ask",
+                            "actual_permission_mode": "full_auto",
+                        })),
+                        _ => axum::Json(json!({ "queue_id": qid, "status": "rejected" })),
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.wait_for(|stop| *stop).await;
+                })
+                .await;
+        });
+        let mock = MockHttp {
+            base_url: format!("http://127.0.0.1:{port}"),
+            _server: server,
+            shutdown: shutdown_tx,
+        };
+        let handle = mock.client("token").handle();
+        let sid = SessionId::from_uuid(Uuid::now_v7());
+        assert_eq!(
+            handle
+                .queue_follow_up(&sid, "hi", Some(latte_core::PermissionMode::Ask))
+                .await
+                .unwrap(),
+            ("q-ok".to_owned(), 1)
+        );
+        assert!(
+            handle
+                .queue_follow_up(&sid, "no-pos", None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("missing position")
+        );
+        assert_eq!(
+            handle
+                .queued_follow_up_status(&sid, "q-queued")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            handle.queued_follow_up_status(&sid, "q-rej").await.unwrap(),
+            Some(latte_core::PermissionMode::FullAuto)
+        );
+        assert!(handle.queued_follow_up_status(&sid, "q-bad").await.is_err());
         let _ = mock;
     }
 }

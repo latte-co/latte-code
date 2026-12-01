@@ -161,6 +161,12 @@ pub enum ServerEvent {
         turn_id: String,
         progress: serde_json::Value,
     },
+    QueueRejected {
+        session_id: String,
+        queue_id: String,
+        expected_permission_mode: latte_core::PermissionMode,
+        actual_permission_mode: latte_core::PermissionMode,
+    },
     ResyncRequired,
 }
 
@@ -204,6 +210,10 @@ pub fn router(state: Arc<ServerState>) -> Router {
         )
         .route("/v1/sessions/{session_id}/cancel", post(cancel_session))
         .route("/v1/sessions/{session_id}/queue", post(queue_follow_up))
+        .route(
+            "/v1/sessions/{session_id}/queue/{queue_id}",
+            get(get_queued_follow_up_status),
+        )
         .route(
             "/v1/sessions/{session_id}/permissions/{request_id}",
             post(resolve_permission),
@@ -435,7 +445,15 @@ pub struct SearchQuery {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct QueueResponse {
+    pub queue_id: String,
     pub position: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct QueueItemStatusResponse {
+    pub queue_id: String,
+    #[serde(flatten)]
+    pub status: latte_headless::session::QueuedFollowUpStatus,
 }
 
 /// One page of sessions. `next_cursor` is an opaque server token; `null` means
@@ -1125,10 +1143,16 @@ async fn queue_follow_up(
         req.prompt,
         req.expected_permission_mode,
     ) {
-        Ok(position) => {
-            let position =
-                u64::try_from(position).map_err(|_| failed("queue position exceeds u64"))?;
-            Ok((StatusCode::ACCEPTED, Json(QueueResponse { position })))
+        Ok(receipt) => {
+            let position = u64::try_from(receipt.position)
+                .map_err(|_| failed("queue position exceeds u64"))?;
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(QueueResponse {
+                    queue_id: receipt.queue_id,
+                    position,
+                }),
+            ))
         }
         Err(SessionRuntimeError::MailboxFull) => Err((
             StatusCode::CONFLICT,
@@ -1142,6 +1166,18 @@ async fn queue_follow_up(
         )),
         Err(_) => Err(conflict("session is not accepting queued input", None)),
     }
+}
+
+async fn get_queued_follow_up_status(
+    State(state): State<Arc<ServerState>>,
+    Path((id, queue_id)): Path<(String, String)>,
+) -> Result<Json<QueueItemStatusResponse>, HandlerError> {
+    let session_id = parse_session_id(&id)?;
+    let workspace = lookup_workspace(&state, session_id).await?;
+    let status = workspace
+        .runtime
+        .queued_follow_up_status(session_id, &queue_id);
+    Ok(Json(QueueItemStatusResponse { queue_id, status }))
 }
 
 /// Resolves a permission request. Both session and turn revision fences are
@@ -1494,6 +1530,7 @@ async fn workspace_events(
             let event_type = match &event {
                 ServerEvent::SessionChanged { .. } => "session_changed",
                 ServerEvent::Progress { .. } => "progress",
+                ServerEvent::QueueRejected { .. } => "queue_rejected",
                 ServerEvent::ResyncRequired => "resync_required",
             };
             let data = serde_json::to_string(&event).unwrap_or_default();
