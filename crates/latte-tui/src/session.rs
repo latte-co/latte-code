@@ -487,6 +487,12 @@ pub struct SessionUiModel {
     /// same session is durably confirmed by the server. If the mode update
     /// fails, the prompt is restored to the composer without ever being sent.
     gated_permission_submission: Option<(SessionId, String)>,
+    /// Expected permission posture bound to an in-flight `QueueFollowUp`
+    /// (`(submission_id, expected_mode)`). If the active turn finishes while
+    /// another client changed the session's permission mode, the server refuses
+    /// to start the queued turn and this record restores the prompt for explicit
+    /// re-confirmation.
+    queued_submission_expected_mode: Option<(u64, latte_core::PermissionMode)>,
     /// A next-message text displaced while an earlier submission is restored
     /// after a persistence failure. It returns to the composer after the
     /// restored submission is durably accepted, so eager typing is never lost.
@@ -580,6 +586,7 @@ impl Default for SessionUiModel {
             queued_follow_up: None,
             pending_submission: None,
             gated_permission_submission: None,
+            queued_submission_expected_mode: None,
             deferred_composer_text: None,
             pending_input_submission: None,
             pending_model_switch: None,
@@ -739,6 +746,7 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             reconcile_pending_input_submission(model);
             reconcile_pending_model_switch(model);
             finalize_failed_submissions_after_snapshot(model);
+            reconcile_queued_follow_up_after_snapshot(model);
             #[cfg(test)]
             restore_stranded_follow_up(model);
             synchronize_input_target(model);
@@ -869,6 +877,7 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             reconcile_pending_input_submission(model);
             reconcile_pending_model_switch(model);
             finalize_failed_submissions_after_snapshot(model);
+            reconcile_queued_follow_up_after_snapshot(model);
             #[cfg(test)]
             restore_stranded_follow_up(model);
             synchronize_input_target(model);
@@ -2596,6 +2605,7 @@ fn dispatch_prompt_submission_now(
         session_id,
         after_sequence,
     });
+    model.queued_submission_expected_mode = None;
     model.submission_error = None;
     match model.selected_session() {
         None => match selected_provider_model(model) {
@@ -2642,7 +2652,9 @@ fn dispatch_prompt_submission_now(
                 } =>
         {
             let session_id = session.session_id;
-            let expected_permission_mode = Some(session.permission_mode);
+            let current_mode = session.permission_mode;
+            let expected_permission_mode = Some(current_mode);
+            model.queued_submission_expected_mode = Some((submission_id, current_mode));
             model.status = "Follow-up queued behind the active turn".into();
             vec![SessionUiAction::QueueFollowUp {
                 submission_id,
@@ -2654,6 +2666,7 @@ fn dispatch_prompt_submission_now(
         Some(_) => {
             model.status = "A follow-up is already queued".into();
             model.pending_submission = None;
+            model.queued_submission_expected_mode = None;
             model.composer = prompt;
             Vec::new()
         }
@@ -2678,6 +2691,7 @@ fn reconcile_pending_submission(model: &mut SessionUiModel) {
     });
     if durable {
         model.pending_submission = None;
+        model.queued_submission_expected_mode = None;
         #[cfg(test)]
         {
             model.queued_follow_up = None;
@@ -2702,6 +2716,7 @@ fn restore_pending_submission(model: &mut SessionUiModel) {
     let Some(pending) = model.pending_submission.take() else {
         return;
     };
+    model.queued_submission_expected_mode = None;
     #[cfg(test)]
     {
         model.queued_follow_up = None;
@@ -2787,6 +2802,32 @@ fn finalize_failed_submissions_after_snapshot(model: &mut SessionUiModel) {
             }
             None => "Unable to persist input. Input restored for retry.".into(),
         };
+    }
+}
+
+fn reconcile_queued_follow_up_after_snapshot(model: &mut SessionUiModel) {
+    let changed_mode_label = model.pending_submission.as_ref().and_then(|pending| {
+        let (queued_id, expected_mode) = model.queued_submission_expected_mode?;
+        if queued_id != pending.submission_id {
+            return None;
+        }
+        let session_id = pending.session_id?;
+        let session = model
+            .sessions
+            .iter()
+            .find(|session| session.session_id == session_id)?;
+        (session.lifecycle == SessionLifecycle::Ready
+            && session.active_turn_id.is_none()
+            && session.pending.is_none()
+            && session.permission_mode != expected_mode)
+            .then(|| session.permission_mode.card_label())
+    });
+    if let Some(label) = changed_mode_label {
+        restore_pending_submission(model);
+        set_notice(
+            model,
+            format!("Permission mode changed to {label}; queued prompt restored for confirmation"),
+        );
     }
 }
 
@@ -5293,8 +5334,15 @@ fn composer_meta(model: &SessionUiModel, state: VisualState) -> (String, String)
     if model.pending_submission.is_some()
         && model.command_notice.as_deref() != Some("Cancelling active turn…")
     {
+        let label = if model.queued_submission_expected_mode.is_some()
+            && model.status == "Submission accepted; synchronizing transcript"
+        {
+            "Follow-up queued"
+        } else {
+            "Submitting"
+        };
         return (
-            "Submitting".into(),
+            label.into(),
             "Compose next prompt · Shift+Enter newline".into(),
         );
     }
@@ -13070,6 +13118,49 @@ mod tests {
                 expected_permission_mode: Some(latte_core::PermissionMode::Ask),
                 prompt: "run sensitive task".into(),
             }]
+        );
+
+        // 5: Queued follow-up submitted while Running under Ask is restored for confirmation
+        //    if another client switches the session to FullAuto before the turn finishes!
+        let mut run_sess = running_snapshot();
+        run_sess.permission_mode = latte_core::PermissionMode::Ask;
+        let mut q_model = SessionUiModel::default();
+        reduce(
+            &mut q_model,
+            SessionUiInput::Snapshot(vec![run_sess.clone()]),
+        );
+        q_model.composer = "queued under ask".into();
+        let q_actions = reduce(&mut q_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            q_actions,
+            vec![SessionUiAction::QueueFollowUp {
+                submission_id: 1,
+                session_id: run_sess.session_id,
+                expected_permission_mode: Some(latte_core::PermissionMode::Ask),
+                prompt: "queued under ask".into(),
+            }]
+        );
+        reduce(
+            &mut q_model,
+            SessionUiInput::SubmissionCompleted { submission_id: 1 },
+        );
+        assert!(rendered(&q_model, 110, 28).contains("Follow-up queued"));
+        let mut escalated_ready = run_sess;
+        escalated_ready.lifecycle = SessionLifecycle::Ready;
+        escalated_ready.active_turn_id = None;
+        escalated_ready.permission_mode = latte_core::PermissionMode::FullAuto;
+        escalated_ready.permission_mode_version = 1;
+        reduce(
+            &mut q_model,
+            SessionUiInput::Snapshot(vec![escalated_ready]),
+        );
+        assert_eq!(q_model.composer, "queued under ask");
+        assert!(q_model.pending_submission.is_none());
+        assert_eq!(
+            q_model.command_notice.as_deref(),
+            Some(
+                "Permission mode changed to Full-auto mode; queued prompt restored for confirmation"
+            )
         );
     }
 }

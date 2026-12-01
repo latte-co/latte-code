@@ -1623,6 +1623,73 @@ fn final_binary_git_diff_neutralizes_repo_filters_and_cjk_paths_work_without_pan
     assert!(diff_tool_msg.contains("tracked-v2"), "{diff_tool_msg}");
     assert!(diff_tool_msg.contains("eq-v2"), "{diff_tool_msg}");
 
+    // 1b. Split-index repository (`sharedindex.<hash>`) keeps working through final-binary
+    //     `git_diff` while preserving repository filter isolation!
+    assert!(
+        std::process::Command::new("git")
+            .args(["config", "core.splitIndex", "true"])
+            .current_dir(flt_ws.root())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "filter.evil.clean=",
+                "-c",
+                "filter.evil.required=false",
+                "-c",
+                "filter.eq=name.clean=",
+                "update-index",
+                "--split-index",
+            ])
+            .current_dir(flt_ws.root())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        !marker_evil.exists(),
+        "test setup update-index must not pre-create marker_evil"
+    );
+    assert!(
+        std::fs::read_dir(flt_ws.root().join(".git"))
+            .unwrap()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("sharedindex."))
+            }),
+        "expected git update-index --split-index to materialize sharedindex.<hash>"
+    );
+    std::fs::write(flt_ws.root().join("tracked.txt"), "tracked-split-v3\n").unwrap();
+    let split_prov = ScriptedProvider::start([
+        ProviderReply::tool_call("gd_split", "git_diff", &serde_json::json!({})),
+        ProviderReply::completion("split-index diff inspected safely"),
+    ]);
+    flt_ws.write_config(split_prov.endpoint(), r#"["/usr/bin/true"]"#);
+    let split_out = flt_ws.output(&["--json", "run", "inspect split-index diff"], |cmd| {
+        cmd.env("TEST_OPENAI_KEY", "flt-key");
+    });
+    assert!(
+        split_out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&split_out.stdout),
+        String::from_utf8_lossy(&split_out.stderr)
+    );
+    assert!(!marker_evil.exists());
+    let split_reqs = split_prov.requests();
+    assert_eq!(split_reqs.len(), 2);
+    let split_diff_msg = serde_json::to_string(&split_reqs[1].body["messages"]).unwrap();
+    assert!(
+        split_diff_msg.contains("tracked-split-v3"),
+        "{split_diff_msg}"
+    );
+
     // 2. Non-ASCII CJK top-level directory (`"文档/说明.md"`) write & edit succeed without
     //    UTF-8 slicing panic while `"GIT~1/config"` remains blocked, alongside in-workspace
     //    SQLite artifact filtering (`is_database_artifact`), `./` symlink manifest hashing,

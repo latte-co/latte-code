@@ -1030,7 +1030,7 @@ async fn set_permission_mode(
 ) -> Result<Json<PermissionModeResponse>, HandlerError> {
     let session_id = parse_session_id(&id)?;
     let workspace = lookup_workspace(&state, session_id).await?;
-    let snapshot = workspace
+    let update = workspace
         .runtime
         .set_permission_mode_versioned(
             session_id,
@@ -1049,12 +1049,12 @@ async fn set_permission_mode(
         })?;
     let _ = workspace.event_tx.send(ServerEvent::SessionChanged {
         session_id: session_id.to_string(),
-        session_revision: snapshot.session_revision,
+        session_revision: update.session_revision,
     });
     Ok(Json(PermissionModeResponse {
         session_id: session_id.to_string(),
-        permission_mode: snapshot.permission_mode,
-        permission_mode_version: snapshot.permission_mode_version,
+        permission_mode: update.permission_mode,
+        permission_mode_version: update.permission_mode_version,
     }))
 }
 

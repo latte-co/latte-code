@@ -1451,13 +1451,14 @@ impl ServerHandle {
     }
 
     /// Updates a session's durable permission mode with an optional server-owned
-    /// version CAS fence, returning the newly persisted `permission_mode_version`.
+    /// version CAS fence, returning the transaction's committed
+    /// `(permission_mode, permission_mode_version)`.
     pub async fn set_permission_mode_versioned(
         &self,
         session_id: &SessionId,
         permission_mode: latte_core::PermissionMode,
         expected_permission_mode_version: Option<u64>,
-    ) -> Result<u64, ClientError> {
+    ) -> Result<(latte_core::PermissionMode, u64), ClientError> {
         let mut body = json!({ "permission_mode": permission_mode });
         if let Some(version) = expected_permission_mode_version
             && let Some(obj) = body.as_object_mut()
@@ -1471,14 +1472,24 @@ impl ServerHandle {
                 None,
             )
             .await?;
-        value
+        let confirmed_mode = value
+            .get("permission_mode")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ClientError::Unclassified("permission-mode response missing permission_mode".into())
+            })
+            .and_then(|raw| {
+                latte_core::PermissionMode::parse_mode(raw).map_err(ClientError::Unclassified)
+            })?;
+        let confirmed_version = value
             .get("permission_mode_version")
             .and_then(Value::as_u64)
             .ok_or_else(|| {
                 ClientError::Unclassified(
                     "permission-mode response missing permission_mode_version".into(),
                 )
-            })
+            })?;
+        Ok((confirmed_mode, confirmed_version))
     }
 
     /// Appends a follow-up turn while atomically verifying that the server's
@@ -4993,5 +5004,73 @@ mod tests {
             error,
             ClientError::Unclassified("reconnect rejected".into())
         );
+    }
+
+    #[tokio::test]
+    async fn set_permission_mode_versioned_validates_committed_mode_and_version_receipt() {
+        let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_step = step.clone();
+        let app = axum::Router::new().route(
+            "/v1/sessions/{id}/permission-mode",
+            axum::routing::post(move || {
+                let step = server_step.clone();
+                async move {
+                    match step.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                        0 => axum::Json(json!({
+                            "session_id": "s1",
+                            "permission_mode": "auto_edit",
+                            "permission_mode_version": 4,
+                        })),
+                        1 => axum::Json(json!({
+                            "session_id": "s1",
+                            "permission_mode_version": 5,
+                        })),
+                        _ => axum::Json(json!({
+                            "session_id": "s1",
+                            "permission_mode": "ask",
+                        })),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.wait_for(|stop| *stop).await;
+                })
+                .await;
+        });
+        let mock = MockHttp {
+            base_url: format!("http://127.0.0.1:{port}"),
+            _server: server,
+            shutdown: shutdown_tx,
+        };
+        let handle = mock.client("token").handle();
+        let sid = SessionId::from_uuid(Uuid::now_v7());
+        assert_eq!(
+            handle
+                .set_permission_mode_versioned(&sid, latte_core::PermissionMode::AutoEdit, Some(3),)
+                .await
+                .unwrap(),
+            (latte_core::PermissionMode::AutoEdit, 4)
+        );
+        assert!(
+            handle
+                .set_permission_mode_versioned(&sid, latte_core::PermissionMode::Ask, Some(4))
+                .await
+                .is_err()
+        );
+        assert!(
+            handle
+                .set_permission_mode_versioned(&sid, latte_core::PermissionMode::Ask, None)
+                .await
+                .is_err()
+        );
+        let _ = mock;
     }
 }

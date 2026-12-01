@@ -277,7 +277,7 @@ pub struct SessionRuntimeService {
     profiles: Arc<ProfileCatalog>,
     provider: SessionProviderFactory,
     active: Arc<Mutex<HashMap<SessionId, CancellationToken>>>,
-    mailboxes: Arc<Mutex<HashMap<SessionId, VecDeque<String>>>>,
+    mailboxes: Arc<Mutex<HashMap<SessionId, VecDeque<QueuedFollowUp>>>>,
     /// Consecutive compaction failures per session. After
     /// [`MAX_COMPACTION_FAILURES`] the loop stops issuing summary requests
     /// for the session (silent-discard fallback) until a restart clears the
@@ -301,9 +301,25 @@ struct SessionLeaseGuard {
     lease: Lease,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QueuedFollowUp {
+    prompt: String,
+    expected_permission_mode: Option<latte_core::PermissionMode>,
+}
+
+#[cfg(test)]
+impl From<&str> for QueuedFollowUp {
+    fn from(prompt: &str) -> Self {
+        Self {
+            prompt: prompt.to_owned(),
+            expected_permission_mode: None,
+        }
+    }
+}
+
 struct SessionRunnerGuard {
     session_id: SessionId,
-    mailboxes: Arc<Mutex<HashMap<SessionId, VecDeque<String>>>>,
+    mailboxes: Arc<Mutex<HashMap<SessionId, VecDeque<QueuedFollowUp>>>>,
     closed: bool,
 }
 
@@ -684,7 +700,7 @@ impl SessionRuntimeService {
         session_id: SessionId,
         mode: latte_core::PermissionMode,
         expected_version: Option<u64>,
-    ) -> Result<SessionSnapshot, SessionRuntimeError> {
+    ) -> Result<latte_engine::SessionPermissionModeUpdate, SessionRuntimeError> {
         self.engine
             .set_session_permission_mode_versioned_v2(session_id, mode, expected_version)
             .map_err(SessionRuntimeError::from)
@@ -1519,7 +1535,6 @@ impl SessionRuntimeService {
         }
         if snapshot.session_revision != expected_session_revision
             || !snapshot.lifecycle.accepts_follow_up()
-            || expected_permission_mode.is_some_and(|expected| snapshot.permission_mode != expected)
         {
             signal_accept(
                 accept,
@@ -1528,6 +1543,17 @@ impl SessionRuntimeService {
                 )),
             );
             return Err(SessionRuntimeError::InvalidState);
+        }
+        if let Some(expected) = expected_permission_mode
+            && snapshot.permission_mode != expected
+        {
+            let error =
+                SessionRuntimeError::Storage(latte_engine::StorageError::StalePermissionMode {
+                    expected,
+                    actual: snapshot.permission_mode,
+                });
+            signal_accept(accept, Err(classify_create_error(&error)));
+            return Err(error);
         }
         let (volatile, armed_reminder) = {
             let policy = self.resolved_profile(&snapshot.binding)?.history_policy();
@@ -1697,7 +1723,10 @@ impl SessionRuntimeService {
         if mailbox.len() >= SESSION_MAILBOX_CAPACITY {
             return Err(SessionRuntimeError::MailboxFull);
         }
-        mailbox.push_back(prompt);
+        mailbox.push_back(QueuedFollowUp {
+            prompt,
+            expected_permission_mode,
+        });
         Ok(mailbox.len())
     }
 
@@ -1785,9 +1814,9 @@ impl SessionRuntimeService {
         mut runner: SessionRunnerGuard,
     ) -> Result<SessionSnapshot, SessionRuntimeError> {
         enum DrainOutcome {
-            Prompt(String),
+            Prompt(QueuedFollowUp),
             Done,
-            TerminalDiscard(Option<VecDeque<String>>),
+            TerminalDiscard(Option<VecDeque<QueuedFollowUp>>),
         }
         loop {
             // A parked turn (issue #22) keeps its mailbox entry: the queue
@@ -1836,26 +1865,42 @@ impl SessionRuntimeService {
                 }
             };
             match outcome {
-                DrainOutcome::Prompt(prompt) => {
+                DrainOutcome::Prompt(queued) => {
                     // Queued mailbox turns are process-local by design; mint
                     // a fresh command id so the durable dedup record is
-                    // still written.
+                    // still written, while preserving the caller's expected
+                    // permission posture into the turn-creation transaction.
                     let command_id = SessionCommandId::from_uuid(Uuid::now_v7());
-                    snapshot = match self
+                    match self
                         .follow_up_one(
                             snapshot.session_id,
                             snapshot.session_revision,
-                            prompt,
+                            queued.prompt,
                             Some(command_id),
                             None,
-                            None,
+                            queued.expected_permission_mode,
                             None,
                         )
-                        .await?
+                        .await
                     {
-                        latte_core::CreateOutcome::Created(snapshot)
-                        | latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
-                    };
+                        Ok(
+                            latte_core::CreateOutcome::Created(next)
+                            | latte_core::CreateOutcome::Replayed(next),
+                        ) => {
+                            snapshot = next;
+                        }
+                        Err(SessionRuntimeError::Storage(
+                            latte_engine::StorageError::StalePermissionMode { .. },
+                        )) => {
+                            self.mailboxes
+                                .lock()
+                                .expect("mailbox mutex poisoned")
+                                .remove(&snapshot.session_id);
+                            runner.mark_closed();
+                            return Ok(snapshot);
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 DrainOutcome::Done => return Ok(snapshot),
                 DrainOutcome::TerminalDiscard(discarded) => {
@@ -1887,7 +1932,7 @@ impl SessionRuntimeService {
     fn audit_discarded_queue(
         &self,
         snapshot: &SessionSnapshot,
-        discarded: Option<VecDeque<String>>,
+        discarded: Option<VecDeque<QueuedFollowUp>>,
         lease: &SessionLeaseGuard,
     ) -> SessionSnapshot {
         let Some(discarded) = discarded.filter(|queue| !queue.is_empty()) else {
@@ -1935,7 +1980,7 @@ impl SessionRuntimeService {
     fn audit_terminal_discard(
         &self,
         snapshot: &SessionSnapshot,
-        discarded: Option<VecDeque<String>>,
+        discarded: Option<VecDeque<QueuedFollowUp>>,
     ) -> SessionSnapshot {
         match self.acquire(snapshot.session_id) {
             Ok(lease) => self.audit_discarded_queue(snapshot, discarded, &lease),
@@ -10430,7 +10475,7 @@ mod tests {
         // Persistent residue with queued work inside: nobody will drain it.
         service.mailboxes.lock().unwrap().insert(
             session_id,
-            VecDeque::from(["queued while dying".to_owned()]),
+            VecDeque::from([QueuedFollowUp::from("queued while dying")]),
         );
 
         let started = std::time::Instant::now();
@@ -10449,7 +10494,7 @@ mod tests {
         let residue = service.mailboxes.lock().unwrap().get(&session_id).cloned();
         assert_eq!(
             residue,
-            Some(VecDeque::from(["queued while dying".to_owned()])),
+            Some(VecDeque::from([QueuedFollowUp::from("queued while dying")])),
             "waiting must never steal or wipe the residue"
         );
     }
@@ -13403,7 +13448,7 @@ mod tests {
             .unwrap();
         service.mailboxes.lock().unwrap().insert(
             session_id,
-            VecDeque::from(["queued while parked".to_owned()]),
+            VecDeque::from([QueuedFollowUp::from("queued while parked")]),
         );
         let mut stale = ready.clone();
         stale.session_revision = ready.session_revision.wrapping_sub(1);
@@ -13447,7 +13492,7 @@ mod tests {
             .unwrap();
         service.mailboxes.lock().unwrap().insert(
             session_id,
-            VecDeque::from(["queued while parked".to_owned()]),
+            VecDeque::from([QueuedFollowUp::from("queued while parked")]),
         );
         let mut stale = ready.clone();
         stale.session_revision = ready.session_revision.wrapping_sub(1);
@@ -16253,5 +16298,102 @@ mod tests {
             "round 2 must receive ROUND_2_CONTENT, got {:?}",
             msgs[4]
         );
+    }
+
+    #[tokio::test]
+    async fn queued_follow_up_preserves_expected_permission_mode_into_drain_transaction() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(root.path())
+            .build()
+            .unwrap();
+        let provider = Arc::new(RecordingProvider::scripted([
+            ProviderResponse {
+                message: None,
+                tool_calls: Vec::new(),
+                input_request: Some(InputRequest {
+                    id: "park-1".into(),
+                    prompt: "hold turn 1".into(),
+                    secret: false,
+                }),
+                usage: crate::provider::ProviderUsage::default(),
+                finish_reason: None,
+                provider_state: None,
+            },
+            response(Some("turn 1 done"), vec![]),
+            response(Some("turn 2 after explicit re-confirm"), vec![]),
+        ]));
+        let service = recording_service(root.path(), engine, Arc::clone(&provider));
+        let session_id = SessionId::from_uuid(Uuid::now_v7());
+        let parked = service
+            .start(session_id, "turn 1".into(), binding(), None)
+            .await
+            .unwrap();
+        assert_eq!(parked.lifecycle, SessionLifecycle::WaitingInput);
+        assert_eq!(parked.permission_mode, latte_core::PermissionMode::Ask);
+
+        // Queue while parked in Ask mode; then another client escalates to FullAuto before drain.
+        assert_eq!(
+            service
+                .queue_follow_up_with_expected_mode(
+                    session_id,
+                    "must not start under FullAuto".into(),
+                    Some(latte_core::PermissionMode::Ask),
+                )
+                .unwrap(),
+            1
+        );
+        let mode_update = service
+            .set_permission_mode_versioned(
+                session_id,
+                latte_core::PermissionMode::FullAuto,
+                Some(parked.permission_mode_version),
+            )
+            .unwrap();
+        assert_eq!(
+            mode_update.permission_mode,
+            latte_core::PermissionMode::FullAuto
+        );
+        assert_eq!(mode_update.permission_mode_version, 1);
+
+        let settled = service
+            .provide_input(
+                session_id,
+                parked.session_revision,
+                test_turn_revision(&parked),
+                "park-1".into(),
+                "resume".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(settled.lifecycle, SessionLifecycle::Ready);
+        assert_eq!(
+            settled.turns.len(),
+            1,
+            "queued follow-up must not start when permission mode changed before drain"
+        );
+        assert_eq!(provider.requests.lock().unwrap().len(), 2);
+        assert!(service.mailboxes.lock().unwrap().get(&session_id).is_none());
+
+        // Session remains cleanly reusable once the user explicitly confirms FullAuto.
+        let (accept_tx, _accept_rx) = oneshot::channel();
+        let confirmed = match service
+            .follow_up_accepted_with_mode(
+                session_id,
+                SessionCommandId::from_uuid(Uuid::now_v7()),
+                settled.session_revision,
+                "explicitly confirmed under FullAuto".into(),
+                None,
+                Some(latte_core::PermissionMode::FullAuto),
+                accept_tx,
+            )
+            .await
+            .unwrap()
+        {
+            latte_core::CreateOutcome::Created(snapshot)
+            | latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
+        };
+        assert_eq!(confirmed.lifecycle, SessionLifecycle::Ready);
+        assert_eq!(confirmed.turns.len(), 2);
     }
 }

@@ -752,6 +752,17 @@ impl std::fmt::Debug for EngineHandle {
             .finish_non_exhaustive()
     }
 }
+/// Authoritative receipt returned directly from the `SQLite` transaction that
+/// updated a session's permission posture (never re-read from a post-commit
+/// mutable snapshot, preventing cross-client version aliasing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionPermissionModeUpdate {
+    pub session_id: SessionId,
+    pub permission_mode: latte_core::PermissionMode,
+    pub permission_mode_version: u64,
+    pub session_revision: u64,
+}
+
 impl EngineHandle {
     /// Returns the logical repository key grouping linked Git worktrees of this workspace.
     #[must_use]
@@ -767,16 +778,20 @@ impl EngineHandle {
         session_id: SessionId,
         mode: latte_core::PermissionMode,
         expected_version: Option<u64>,
-    ) -> Result<SessionSnapshot, StorageError> {
+    ) -> Result<SessionPermissionModeUpdate, StorageError> {
         self.require_local_session(session_id)?;
-        if self
+        let (permission_mode_version, session_revision) = self
             .storage
             .set_session_permission_mode_versioned(session_id, mode, expected_version)?
-            .is_none()
-        {
-            return Err(StorageError::SessionNotFound(session_id));
-        }
-        self.session_snapshot_tail_v2(session_id, 500)
+            .ok_or(StorageError::SessionNotFound(session_id))?;
+        #[cfg(test)]
+        self.turn_completion_hook(20);
+        Ok(SessionPermissionModeUpdate {
+            session_id,
+            permission_mode: mode,
+            permission_mode_version,
+            session_revision,
+        })
     }
 
     /// Reads the active permission posture for `session_id` directly from `SQLite`.
@@ -8216,6 +8231,78 @@ mod tool_effect_tests {
                 Some(updated.permission_mode_version),
             )
             .unwrap();
+
+        // Concurrent write between Client A's SQLite commit and receipt assembly
+        // must never leak Client B's version into Client A's receipt; Client A's
+        // chained next toggle must fail closed with 409 StaleSessionRevision.
+        let race_sid = SessionId::from_uuid(ids.next_uuid_v7());
+        let race_tid = TurnId::from_uuid(ids.next_uuid_v7());
+        let race_lease = engine_a
+            .acquire_session_lease(race_sid, 108, 60_000)
+            .unwrap();
+        let race_created = match engine_a
+            .create_started_session_v2_with_mode(
+                &latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                race_sid,
+                race_tid,
+                binding.clone(),
+                "receipt isolation",
+                Some(latte_core::PermissionMode::Ask),
+                &race_lease,
+                109,
+                None,
+            )
+            .unwrap()
+        {
+            latte_core::CreateOutcome::Created(s) => s,
+            latte_core::CreateOutcome::Replayed(_) => panic!("expected Created"),
+        };
+        let hook_engine_b = engine_b.clone();
+        engine_a.set_completion_hook(move |stage| {
+            if stage == 20 {
+                let b_receipt = hook_engine_b
+                    .set_session_permission_mode_versioned_v2(
+                        race_sid,
+                        latte_core::PermissionMode::Ask,
+                        Some(1),
+                    )
+                    .unwrap();
+                assert_eq!(b_receipt.permission_mode, latte_core::PermissionMode::Ask);
+                assert_eq!(b_receipt.permission_mode_version, 2);
+            }
+        });
+        let receipt_a = engine_a
+            .set_session_permission_mode_versioned_v2(
+                race_sid,
+                latte_core::PermissionMode::AutoEdit,
+                Some(race_created.permission_mode_version),
+            )
+            .unwrap();
+        engine_a.set_completion_hook(|_| {});
+        assert_eq!(
+            receipt_a,
+            SessionPermissionModeUpdate {
+                session_id: race_sid,
+                permission_mode: latte_core::PermissionMode::AutoEdit,
+                permission_mode_version: 1,
+                session_revision: race_created.session_revision,
+            }
+        );
+        assert!(matches!(
+            engine_a.set_session_permission_mode_versioned_v2(
+                race_sid,
+                latte_core::PermissionMode::FullAuto,
+                Some(receipt_a.permission_mode_version),
+            ),
+            Err(StorageError::StaleSessionRevision {
+                expected: 1,
+                actual: 2
+            })
+        ));
+        assert_eq!(
+            engine_a.session_permission_mode(race_sid),
+            latte_core::PermissionMode::Ask
+        );
         let git_sid = SessionId::from_uuid(ids.next_uuid_v7());
         let git_tid = TurnId::from_uuid(ids.next_uuid_v7());
         let git_lease = engine_a

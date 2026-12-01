@@ -1380,7 +1380,9 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                 .await
                 .map_err(|error| error.to_string());
             match (&result, expected_version) {
-                (Ok(new_version), Some(client_base)) => {
+                (Ok((confirmed_mode, new_version)), Some(client_base))
+                    if *confirmed_mode == mode =>
+                {
                     chain.insert(session_id, (client_base, *new_version));
                 }
                 _ => {
@@ -1389,9 +1391,13 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
             }
             settled.insert(session_id, change_id);
             let _ = perm_settled_tx.send(settled.clone());
+            let (ack_mode, ack_result) = match result {
+                Ok((confirmed_mode, new_version)) => (confirmed_mode, Ok(new_version)),
+                Err(error) => (mode, Err(error)),
+            };
             let _ =
                 perm_worker_feedback.send(latte_tui::session::SessionUiFeedback::permission_mode(
-                    change_id, session_id, mode, result,
+                    change_id, session_id, ack_mode, ack_result,
                 ));
         }
     });

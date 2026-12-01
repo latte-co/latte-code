@@ -1,8 +1,8 @@
 use super::{
     headless::write_file_reply,
     support::{
-        ProviderReply, PtySession, Scenario, ScriptedProvider, assert_process_group_gone,
-        wait_until,
+        ProviderReply, PtySession, ReplyGate, Scenario, ScriptedProvider,
+        assert_process_group_gone, wait_until,
     },
 };
 use latte_core::{
@@ -4685,4 +4685,177 @@ fn tui_welcome_error_restore_exact_title_disambiguation_and_queued_follow_up() {
         assert!(stream_pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(12)));
     }
     assert!(stream_pty.finish(Duration::from_secs(20)).0.success());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_switches() {
+    let scen = Scenario::new();
+    let turn1_gate = ReplyGate::new();
+    let provider = ScriptedProvider::start([
+        ProviderReply::completion("turn 1 completed in ask").gated(&turn1_gate),
+        ProviderReply::completion("turn 2 ran after explicit confirmation"),
+    ]);
+    scen.write_config(provider.endpoint(), r#"["/usr/bin/true"]"#);
+
+    let mut cmd = scen.command(&["tui"]);
+    cmd.env("TEST_OPENAI_KEY", "queued-perm-secret");
+    let mut pty = PtySession::spawn_with_size(cmd, 28, 120);
+    assert!(pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    assert!(pty.wait_for_output(b"Describe an outcome", Duration::from_secs(5)));
+
+    // Step 1: Start Turn 1 in `Ask` mode and hold it Running via `turn1_gate`.
+    pty.write(b"run turn 1 under ask\r");
+    assert!(provider.wait_for_calls(1, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Running",
+        Duration::from_secs(5)
+    ));
+
+    // Step 2: Queue a follow-up while Turn 1 is Running in `Ask` mode and wait
+    // until the server has durably accepted it into the session mailbox (`202`).
+    pty.write(b"queued under ask must confirm\r");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Follow-up queued",
+        Duration::from_secs(5)
+    ));
+
+    // Step 3: While Turn 1 is still Running, another client switches the session's
+    // durable permission mode to `full_auto` (`permission_mode_version = 1`).
+    let ext_db = Connection::open(scen.database_path()).unwrap();
+    ext_db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let updated_rows = ext_db
+        .execute(
+            "UPDATE sessions SET permission_mode = 'full_auto', permission_mode_version = 1 WHERE permission_mode_version = 0",
+            [],
+        )
+        .unwrap();
+    assert_eq!(updated_rows, 1);
+
+    // Release Turn 1: the queued follow-up MUST NOT auto-execute under Full Auto;
+    // TUI must notify the user and restore the prompt in the composer!
+    turn1_gate.release();
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "Permission mode changed to Full-auto mode; queued prompt restored for confirmation",
+            Duration::from_secs(10)
+        ),
+        "expected permission-change notice after Turn 1 completed:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "queued under ask must confirm",
+            Duration::from_secs(5)
+        ),
+        "queued prompt must be restored in composer:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    assert_eq!(
+        provider.requests().len(),
+        1,
+        "queued follow-up submitted under Ask must never auto-start after escalation to Full Auto"
+    );
+
+    // Explicit Enter re-confirms and runs Turn 2 under Full Auto.
+    pty.write(b"\r");
+    assert!(provider.wait_for_calls(2, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "turn 2 ran after explicit confirmation",
+        Duration::from_secs(10)
+    ));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Ready for follow-up",
+        Duration::from_secs(10)
+    ));
+
+    // Rapid consecutive TUI switches (`/mode ask` -> `/mode auto-edit`) chain
+    // through each response's own committed `(mode, version)` (`1 -> 2 -> 3`).
+    pty.write(b"/mode ask\r/mode auto-edit\r");
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "Permission mode set to Auto-edit mode",
+            Duration::from_secs(10)
+        ),
+        "chained permission switch did not settle on Auto-edit:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    let (persisted_mode, persisted_ver): (String, i64) = ext_db
+        .query_row(
+            "SELECT permission_mode, permission_mode_version FROM sessions LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(persisted_mode, "auto_edit");
+    assert_eq!(persisted_ver, 3);
+
+    // Interleaved concurrent client write placed between switch #1 (`full_auto`, v4)
+    // and receipt assembly: switch #1 returns its own `(full_auto, 4)` rather than
+    // the concurrent client's `('ask', 5)`, so TUI's chained switch #2 (`auto_edit`,
+    // `expected = 4`) fails closed with 409 and preserves the concurrent client's `ask`!
+    ext_db
+        .execute_batch(
+            "CREATE TRIGGER concurrent_client_ask_after_v4 \
+             AFTER UPDATE OF permission_mode_version ON sessions \
+             WHEN NEW.permission_mode_version = 4 \
+             BEGIN \
+                 UPDATE sessions SET permission_mode = 'ask', permission_mode_version = 5 \
+                 WHERE session_id = NEW.session_id; \
+             END;",
+        )
+        .unwrap();
+    pty.write(b"/mode full-auto\r/mode auto-edit\r");
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "Permission mode rejected",
+            Duration::from_secs(10)
+        ),
+        "chained stale choice after interleaved client write must receive 409:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    let (final_mode, final_ver): (String, i64) = ext_db
+        .query_row(
+            "SELECT permission_mode, permission_mode_version FROM sessions LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        final_mode, "ask",
+        "concurrent client's Ask choice must not be overwritten"
+    );
+    assert_eq!(final_ver, 5);
+
+    provider.assert_consumed();
+    pty.write(F10);
+    if !pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(3)) {
+        pty.write(F10);
+        assert!(pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(10)));
+    }
+    assert!(pty.finish(Duration::from_secs(10)).0.success());
 }

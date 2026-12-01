@@ -1365,6 +1365,13 @@ async fn build_sanitized_git_config(
 }
 
 #[cfg(unix)]
+fn is_git_shared_index_name(name: &str) -> bool {
+    name.strip_prefix("sharedindex.").is_some_and(|hex| {
+        !hex.is_empty() && hex.len() <= 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+#[cfg(unix)]
 fn populate_isolated_git_dir(
     iso_path: &std::path::Path,
     git_dir: &std::path::Path,
@@ -1393,6 +1400,16 @@ fn populate_isolated_git_dir(
     if std::fs::symlink_metadata(&index_src).is_ok() {
         std::os::unix::fs::symlink(&index_src, iso_path.join("index"))
             .map_err(|e| ProcessError::Supervision(format!("cannot link git index: {e}")))?;
+        if let Ok(entries) = std::fs::read_dir(git_dir) {
+            for entry in entries.take(256).flatten() {
+                let name = entry.file_name();
+                if name.to_str().is_some_and(is_git_shared_index_name) {
+                    std::os::unix::fs::symlink(entry.path(), iso_path.join(&name)).map_err(
+                        |e| ProcessError::Supervision(format!("cannot link sharedindex: {e}")),
+                    )?;
+                }
+            }
+        }
     }
     for entry in ["objects", "refs", "packed-refs", "shallow", "reftable"] {
         let src = common_dir.join(entry);
@@ -3359,6 +3376,69 @@ mod tests {
         );
         assert!(is_safe_git_format_entry("filter.evil.clean", "cat").is_none());
         assert!(is_safe_git_format_entry("core.eol", "bad\nval").is_none());
+        assert!(is_git_shared_index_name(&format!(
+            "sharedindex.{}",
+            "a".repeat(40)
+        )));
+        assert!(is_git_shared_index_name(&format!(
+            "sharedindex.{}",
+            "0123456789abcdef".repeat(4)
+        )));
+        assert!(!is_git_shared_index_name("sharedindex."));
+        assert!(!is_git_shared_index_name("sharedindex.lock"));
+        assert!(!is_git_shared_index_name(&format!(
+            "sharedindex.{}",
+            "a".repeat(65)
+        )));
+
+        // Split-index repositories (`sharedindex.<hash>`) remain readable inside the
+        // isolated GIT_DIR while keeping repository filter configs neutralized.
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "filter.race.clean=",
+                    "-c",
+                    "filter.race.required=false",
+                    "-c",
+                    "filter.late.clean=",
+                    "update-index",
+                    "--split-index",
+                ])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(!marker.exists());
+        let has_shared = std::fs::read_dir(dir.path().join(".git"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_str().is_some_and(is_git_shared_index_name));
+        assert!(
+            has_shared,
+            "expected git update-index --split-index to write sharedindex.<hash>"
+        );
+        let split_session = open_isolated_git_session(dir.path()).unwrap();
+        let (split_head_patch, _) = supervise_git_in_session(
+            &split_session,
+            dir.path(),
+            65_536,
+            GitQuery::UnifiedDiffHeadPaths(vec!["doc.txt".into()]),
+        )
+        .unwrap();
+        assert!(split_head_patch.contains("+clean-v2"), "{split_head_patch}");
+        let (split_idx_patch, _) = supervise_git_in_session(
+            &split_session,
+            dir.path(),
+            65_536,
+            GitQuery::UnifiedDiffIndexPaths(vec!["doc.txt".into()]),
+        )
+        .unwrap();
+        assert!(split_idx_patch.contains("+clean-v2"), "{split_idx_patch}");
+        assert!(!marker.exists());
 
         let head_path = dir.path().join(".git/HEAD");
         std::fs::remove_file(&head_path).unwrap();

@@ -2891,19 +2891,20 @@ impl Storage {
         session_id: latte_core::SessionId,
         mode: latte_core::PermissionMode,
         expected_version: Option<u64>,
-    ) -> Result<Option<u64>, StorageError> {
+    ) -> Result<Option<(u64, u64)>, StorageError> {
         let mut conn = self.connection.lock().expect("storage mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current_version_raw: Option<i64> = tx
+        let row_raw: Option<(i64, i64)> = tx
             .query_row(
-                "SELECT permission_mode_version FROM sessions WHERE session_id=?1 AND lifecycle <> 'materializing'",
+                "SELECT revision, permission_mode_version FROM sessions WHERE session_id=?1 AND lifecycle <> 'materializing'",
                 [session_id.to_string()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let Some(current_version_raw) = current_version_raw else {
+        let Some((session_revision_raw, current_version_raw)) = row_raw else {
             return Ok(None);
         };
+        let session_revision = from_i64(session_revision_raw)?;
         let current_version = from_i64(current_version_raw)?;
         if let Some(expected) = expected_version
             && expected != current_version
@@ -2921,7 +2922,7 @@ impl Storage {
             params![mode.as_str(), to_i64(next_version)?, session_id.to_string()],
         )?;
         tx.commit()?;
-        Ok((updated > 0).then_some(next_version))
+        Ok((updated > 0).then_some((next_version, session_revision)))
     }
 
     pub(crate) fn session_permission_mode(
@@ -15149,7 +15150,8 @@ mod tests {
                     latte_core::PermissionMode::Ask,
                     Some(0),
                 )
-                .unwrap(),
+                .unwrap()
+                .map(|(version, _)| version),
             Some(1)
         );
         assert!(matches!(
