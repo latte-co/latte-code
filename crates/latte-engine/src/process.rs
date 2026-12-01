@@ -3393,27 +3393,42 @@ mod tests {
 
         // Split-index repositories (`sharedindex.<hash>`) remain readable inside the
         // isolated GIT_DIR while keeping repository filter configs neutralized.
-        assert!(
-            std::process::Command::new("git")
-                .args([
-                    "-c",
-                    "core.fsmonitor=false",
-                    "-c",
-                    "filter.race.clean=",
-                    "-c",
-                    "filter.race.required=false",
-                    "-c",
-                    "filter.late.clean=",
-                    "update-index",
-                    "--split-index",
-                ])
-                .current_dir(dir.path())
-                .status()
-                .unwrap()
-                .success()
-        );
+        let split_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            split_dir.path().join(".gitattributes"),
+            "*.txt filter=race\n",
+        )
+        .unwrap();
+        std::fs::write(split_dir.path().join("doc.txt"), "clean-v1\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", ".gitattributes", "doc.txt"],
+            vec![
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=T",
+                "commit",
+                "-qm",
+                "c1",
+            ],
+            vec!["config", "core.splitIndex", "true"],
+            vec!["update-index", "--split-index"],
+            vec!["config", "filter.race.clean", helper.to_str().unwrap()],
+            vec!["config", "filter.race.required", "true"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(split_dir.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(split_dir.path().join("doc.txt"), "clean-v2\n").unwrap();
         assert!(!marker.exists());
-        let has_shared = std::fs::read_dir(dir.path().join(".git"))
+        let has_shared = std::fs::read_dir(split_dir.path().join(".git"))
             .unwrap()
             .flatten()
             .any(|e| e.file_name().to_str().is_some_and(is_git_shared_index_name));
@@ -3421,10 +3436,10 @@ mod tests {
             has_shared,
             "expected git update-index --split-index to write sharedindex.<hash>"
         );
-        let split_session = open_isolated_git_session(dir.path()).unwrap();
+        let split_session = open_isolated_git_session(split_dir.path()).unwrap();
         let (split_head_patch, _) = supervise_git_in_session(
             &split_session,
-            dir.path(),
+            split_dir.path(),
             65_536,
             GitQuery::UnifiedDiffHeadPaths(vec!["doc.txt".into()]),
         )
@@ -3432,7 +3447,7 @@ mod tests {
         assert!(split_head_patch.contains("+clean-v2"), "{split_head_patch}");
         let (split_idx_patch, _) = supervise_git_in_session(
             &split_session,
-            dir.path(),
+            split_dir.path(),
             65_536,
             GitQuery::UnifiedDiffIndexPaths(vec!["doc.txt".into()]),
         )
