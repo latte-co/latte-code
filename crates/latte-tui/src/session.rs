@@ -533,7 +533,6 @@ pub struct SessionUiModel {
     gated_permission_submission: Option<(SessionId, String)>,
     /// Identity bound to an in-flight `QueueFollowUp` (`(submission_id, server_queue_id)`).
     queued_submission: Option<(u64, Option<String>)>,
-    early_queue_rejection: Option<(SessionId, String, latte_core::PermissionMode)>,
     /// A next-message text displaced while an earlier submission is restored
     /// after a persistence failure. It returns to the composer after the
     /// restored submission is durably accepted, so eager typing is never lost.
@@ -628,7 +627,6 @@ impl Default for SessionUiModel {
             pending_submission: None,
             gated_permission_submission: None,
             queued_submission: None,
-            early_queue_rejection: None,
             deferred_composer_text: None,
             pending_input_submission: None,
             pending_model_switch: None,
@@ -1223,16 +1221,8 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             if let Some((queued_id, stored_queue_id)) = model.queued_submission.as_mut()
                 && *queued_id == submission_id
             {
-                *stored_queue_id = Some(queue_id.clone());
-            }
-            if let Some((sid, qid, actual_mode)) = model.early_queue_rejection.clone()
-                && model
-                    .pending_submission
-                    .as_ref()
-                    .is_some_and(|p| p.submission_id == submission_id && p.session_id == Some(sid))
-                && qid == queue_id
-            {
-                restore_rejected_queued_submission(model, actual_mode);
+                *stored_queue_id = Some(queue_id);
+                return pending_queued_follow_up_check_actions(model);
             }
         }
         SessionUiInput::QueueRejected {
@@ -1246,13 +1236,9 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                 .zip(model.queued_submission.as_ref())
                 && pending.submission_id == *queued_id
                 && pending.session_id == Some(session_id)
+                && stored_qid.as_deref() == Some(queue_id.as_str())
             {
-                if stored_qid.as_deref() == Some(queue_id.as_str()) {
-                    restore_rejected_queued_submission(model, actual_permission_mode);
-                } else if stored_qid.is_none() {
-                    model.early_queue_rejection =
-                        Some((session_id, queue_id, actual_permission_mode));
-                }
+                restore_rejected_queued_submission(model, actual_permission_mode);
             }
         }
         SessionUiInput::InputSubmissionError { submission_id } => {
@@ -2804,7 +2790,6 @@ fn reconcile_pending_submission(model: &mut SessionUiModel) {
     if durable {
         model.pending_submission = None;
         model.queued_submission = None;
-        model.early_queue_rejection = None;
         #[cfg(test)]
         {
             model.queued_follow_up = None;
@@ -2830,7 +2815,6 @@ fn restore_pending_submission(model: &mut SessionUiModel) {
         return;
     };
     model.queued_submission = None;
-    model.early_queue_rejection = None;
     #[cfg(test)]
     {
         model.queued_follow_up = None;
@@ -13469,6 +13453,8 @@ mod tests {
         );
 
         // Reverse arrival (`QueueRejected` from SSE before HTTP `QueueAccepted` settles):
+        // `QueueAccepted` immediately dispatches `CheckQueuedFollowUp` so the client queries
+        // the server's durable rejection record and restores the prompt.
         reject_model.composer = "item A early sse".into();
         let _ = reduce(&mut reject_model, key(KeyCode::Enter, KeyModifiers::NONE));
         tx.send(SessionUiFeedback::queue_rejected(
@@ -13479,6 +13465,20 @@ mod tests {
         .unwrap();
         tx.send(SessionUiFeedback::queue_accepted(2, "q-early".into()))
             .unwrap();
+        let (_, early_check_acts) = drain_runtime_updates(&mut reject_model, &rx, &prx);
+        assert_eq!(
+            early_check_acts,
+            vec![SessionUiAction::CheckQueuedFollowUp {
+                session_id: multi_run.session_id,
+                queue_id: "q-early".into(),
+            }]
+        );
+        tx.send(SessionUiFeedback::queue_rejected(
+            multi_run.session_id,
+            "q-early".into(),
+            latte_core::PermissionMode::AutoEdit,
+        ))
+        .unwrap();
         let _ = drain_runtime_updates(&mut reject_model, &rx, &prx);
         assert!(reject_model.pending_submission.is_none());
         assert_eq!(reject_model.composer, "item A early sse");

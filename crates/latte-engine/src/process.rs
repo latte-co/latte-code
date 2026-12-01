@@ -1368,64 +1368,44 @@ async fn build_sanitized_git_config(
 fn parse_split_index_shared_oid(data: &[u8], oid_len: usize) -> Option<String> {
     use std::fmt::Write as _;
 
-    if data.get(..4) != Some(b"DIRC") {
-        return None;
-    }
+    (data.get(..4) == Some(b"DIRC")).then_some(())?;
     let version = u32::from_be_bytes(data.get(4..8)?.try_into().ok()?);
-    if !matches!(version, 2..=4) {
-        return None;
-    }
+    matches!(version, 2..=4).then_some(())?;
     let count = u32::from_be_bytes(data.get(8..12)?.try_into().ok()?);
-    let end = data.len().checked_sub(oid_len)?;
+    let body = data.get(..data.len().checked_sub(oid_len)?)?;
     let mut pos = 12_usize;
     for _ in 0..count {
         let entry_start = pos;
-        pos = pos.checked_add(40)?.checked_add(oid_len)?;
-        let flags = u16::from_be_bytes(data.get(pos..pos.checked_add(2)?)?.try_into().ok()?);
-        pos = pos.checked_add(2)?;
-        if (flags & 0x4000) != 0 {
-            pos = pos.checked_add(2)?;
-        }
+        let flags_pos = pos.checked_add(40)?.checked_add(oid_len)?;
+        let flags = u16::from_be_bytes(
+            body.get(flags_pos..flags_pos.checked_add(2)?)?
+                .try_into()
+                .ok()?,
+        );
+        pos = flags_pos.checked_add(if (flags & 0x4000) != 0 { 4 } else { 2 })?;
         if version == 4 {
-            let mut terminated = false;
-            for _ in 0..10 {
-                let byte = *data.get(pos)?;
-                pos = pos.checked_add(1)?;
-                if (byte & 0x80) == 0 {
-                    terminated = true;
-                    break;
-                }
-            }
-            if !terminated {
-                return None;
-            }
-            let nul_rel = data.get(pos..end)?.iter().position(|&b| b == 0)?;
-            pos = pos.checked_add(nul_rel)?.checked_add(1)?;
-        } else {
-            let nul_rel = data.get(pos..end)?.iter().position(|&b| b == 0)?;
-            pos = pos.checked_add(nul_rel)?.checked_add(1)?;
+            let varint_len = body
+                .get(pos..)?
+                .iter()
+                .take(10)
+                .position(|&b| (b & 0x80) == 0)?;
+            pos = pos.checked_add(varint_len)?.checked_add(1)?;
+        }
+        let nul_rel = body.get(pos..)?.iter().position(|&b| b == 0)?;
+        pos = pos.checked_add(nul_rel)?.checked_add(1)?;
+        if version != 4 {
             let rem = pos.checked_sub(entry_start)? % 8;
-            if rem != 0 {
-                pos = pos.checked_add(8 - rem)?;
-            }
+            pos = pos.checked_add((8 - rem) % 8)?;
         }
     }
-    while let Some(hdr_end) = pos.checked_add(8)
-        && hdr_end <= end
-    {
-        let sig = data.get(pos..pos + 4)?;
-        let ext_len = usize::try_from(u32::from_be_bytes(
-            data.get(pos + 4..hdr_end)?.try_into().ok()?,
-        ))
-        .ok()?;
-        let ext_end = hdr_end.checked_add(ext_len)?;
-        if ext_end > end {
-            return None;
-        }
-        if sig == b"link" {
-            let oid_bytes = data.get(hdr_end..ext_end)?.get(..oid_len)?;
+    while pos < body.len() {
+        let hdr = body.get(pos..pos.checked_add(8)?)?;
+        let ext_len = usize::try_from(u32::from_be_bytes(hdr[4..8].try_into().ok()?)).ok()?;
+        let ext_end = pos.checked_add(8)?.checked_add(ext_len)?;
+        let payload = body.get(pos + 8..ext_end)?;
+        if &hdr[..4] == b"link" {
             let mut hex = String::with_capacity(oid_len * 2);
-            for byte in oid_bytes {
+            for byte in payload.get(..oid_len)? {
                 let _ = write!(hex, "{byte:02x}");
             }
             return Some(hex);
