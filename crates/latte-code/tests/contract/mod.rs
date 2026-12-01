@@ -1,4 +1,10 @@
 mod engine_contracts;
+#[cfg(unix)]
+#[path = "../e2e/support.rs"]
+#[allow(dead_code)]
+mod support;
+#[cfg(unix)]
+mod v2_boundary_matrix;
 
 use latte_core::{
     CompletionPolicy, Evidence, FailureCode, Handoff, IdSource, PendingInput, PendingPermission,
@@ -256,30 +262,26 @@ fn public_core_state_context_and_registry_boundaries_are_final_cli_compatible() 
         }"#,
     )
     .unwrap();
-    assert_eq!(registry.default_name(), Some("primary"));
     assert_eq!(registry.default_model(), Some("local-a"));
     assert_eq!(registry.model_catalog().len(), 2);
-    assert!(registry.resolve_default(&[]).is_ok());
-    let resolved = registry.resolve_model("primary", "local-b", &[]).unwrap();
-    assert!(registry.resolve_bound(&resolved.binding, &[]).is_ok());
-    let mut mismatched = resolved.binding.clone();
-    mismatched.config_fingerprint = "changed".into();
-    assert!(registry.resolve_bound(&mismatched, &[]).is_err());
-    mismatched.provider_name = "missing".into();
-    assert!(registry.resolve_bound(&mismatched, &[]).is_err());
+    let _resolved = registry.resolve_model("primary", "local-b", &[]).unwrap();
     assert!(registry.resolve_model("missing", "local-a", &[]).is_err());
     assert!(registry.resolve_model("primary", "missing", &[]).is_err());
     let bound = registry
         .session_binding_for_model("primary", "local-a", &[])
         .unwrap();
     assert!(registry.resolve_session_bound(&bound, &[]).is_ok());
-    let mut changed = bound;
+    let mut changed = bound.clone();
     changed.credential_generation += 1;
     assert!(registry.resolve_session_bound(&changed, &[]).is_err());
 
-    let mut missing_model_binding = resolved.binding.clone();
+    let mut missing_model_binding = bound;
     missing_model_binding.model = "removed-model".into();
-    assert!(registry.resolve_bound(&missing_model_binding, &[]).is_err());
+    assert!(
+        registry
+            .resolve_session_bound(&missing_model_binding, &[])
+            .is_err()
+    );
 
     let provider_with_derived_session_scope = ProviderRegistry::parse_jsonc(
         r#"{

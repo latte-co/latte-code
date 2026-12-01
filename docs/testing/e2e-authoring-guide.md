@@ -32,7 +32,7 @@ E2E 按用户旅程放置：
 - `provider.rs`：HTTP 状态、重试、超时、SSE、stream fallback 和 wire 兼容失败；
 - `tools.rs`、`permission_chain.rs`、`runtime.rs`：最终二进制驱动的工具矩阵、alias、权限链、进程监督和 durable tool round；
 - `recovery.rs`、`legacy.rs`、`legacy_lifecycle_matrix.rs`：权限、跨进程 resume、旧 schema 迁移、验证、持久化和恢复；
-- `public_lifecycle_matrix.rs`、`public_boundary_matrix.rs`、`v2_boundary_matrix.rs`：通过公开 Engine authority 构造生命周期/边界 fixture，再由最终 CLI/TUI 验收公开投影；
+- `public_lifecycle_matrix.rs`：通过公开 Engine authority 构造生命周期 fixture，再由最终 CLI/TUI 验收公开投影（直接测试公开 Session v2 库边界的 `v2_boundary_matrix.rs` 归入 `crates/latte-code/tests/contract/`）；
 - `tui.rs`、`interactive_matrix.rs`、`projection.rs`、`ui.rs`：真实 PTY、键盘协议、阻断卡片、交互流、投影、取消和终端恢复；
 - `support.rs`：`Scenario`、`ScriptedProvider`、`PtySession`、有界等待和进程清理；
 - `mod.rs`：模块注册，不在这里堆叠场景实现。
@@ -190,7 +190,7 @@ TUI E2E 使用 `PtySession`：
 
 ### 7.1 统计口径
 
-UT 覆盖率只运行 crate-local lib/bin tests，不包含 Contract、E2E 或 doc tests；E2E 覆盖率只运行 portable 与 Unix 两个最终二进制 target。两个 profile 每次独立清理和采集：
+UT 覆盖率只运行 crate-local lib/bin tests，不包含 Contract、E2E 或 doc tests；E2E 覆盖率只运行 portable 与 Unix 两个最终二进制 target，并由 `scripts/coverage-e2e.sh` 仅保留 `CARGO_BIN_EXE_latte-code` 子进程产生的 `*-child-*.profraw`（剔除测试宿主进程自身的库调用计数）。两个 profile 每次独立清理和采集：
 
 ```bash
 make coverage-unit # --lib --bins --fail-under-lines 95

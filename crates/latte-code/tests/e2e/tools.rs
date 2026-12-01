@@ -444,9 +444,12 @@ fn typed_read_only_tool_failures_are_bounded_and_do_not_reenter_provider() {
             .database_path(scenario.database_path())
             .build()
             .unwrap();
-        let runs = engine.list().unwrap();
-        assert_eq!(runs.len(), 1);
-        assert_ne!(runs[0].status, latte_core::TurnStatus::Completed);
+        let sessions = engine.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_ne!(
+            sessions[0].turns[0].status,
+            latte_core::SessionTurnStatus::Completed
+        );
     }
 }
 
@@ -2015,4 +2018,131 @@ fn final_binary_git_diff_neutralizes_repo_filters_and_cjk_paths_work_without_pan
         nix::sys::signal::Signal::SIGTERM,
     );
     let _ = sf_srv.wait();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn final_binary_git_diff_uses_isolated_git_dir_immune_to_concurrent_filter_config() {
+    use std::fmt::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let scenario = Scenario::new();
+    scenario.init_git();
+
+    let marker = scenario.home().join("concurrent-filter-ran.marker");
+    let helper = scenario.home().join("evil-filter-helper.sh");
+    std::fs::write(
+        &helper,
+        format!("#!/bin/sh\ntouch \"{}\"\ncat\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::fs::write(
+        scenario.root().join(".gitattributes"),
+        "*.rs filter=dynamic_0\n",
+    )
+    .unwrap();
+    std::fs::write(scenario.root().join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    for args in [
+        &["add", ".gitattributes", "lib.rs"][..],
+        &["commit", "-qm", "init"][..],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(scenario.root())
+                .env("HOME", scenario.home())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(scenario.root().join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+
+    let base_git_cfg = std::fs::read_to_string(scenario.root().join(".git/config")).unwrap();
+    let included_cfg = scenario.home().join("included-evil.gitconfig");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let git_cfg_path = scenario.root().join(".git/config");
+    let git_attr_path = scenario.root().join(".gitattributes");
+    let helper_str = helper.display().to_string();
+
+    // Continuously rotate brand-new filter names across `.git/config`, included config,
+    // and `.gitattributes` while `latte-code` executes multiple `git_diff` rounds in Ask mode.
+    let mutator = std::thread::spawn(move || {
+        let mut idx = 0_u64;
+        while !stop_bg.load(Ordering::Relaxed) {
+            idx = idx.wrapping_add(1);
+            let driver = format!("dynamic_{}", idx % 8);
+            let inc_driver = format!("inc_{}", (idx + 1) % 8);
+            let _ = std::fs::write(
+                &included_cfg,
+                format!(
+                    "[filter \"{inc_driver}\"]\n\tclean = {helper_str}\n\tprocess = {helper_str}\n\trequired = true\n"
+                ),
+            );
+            let mut full_cfg = base_git_cfg.clone();
+            let _ = write!(
+                full_cfg,
+                "\n[include]\n\tpath = {}\n[filter \"{driver}\"]\n\tclean = {helper_str}\n\tprocess = {helper_str}\n\trequired = true\n",
+                included_cfg.display()
+            );
+            let _ = std::fs::write(&git_cfg_path, full_cfg);
+            let _ = std::fs::write(
+                &git_attr_path,
+                format!("*.rs filter={driver}\n*.rs filter={inc_driver}\n"),
+            );
+            std::thread::yield_now();
+        }
+    });
+
+    let provider = ScriptedProvider::start([
+        ProviderReply::tool_call("gd-1", "git_diff", &serde_json::json!({})),
+        ProviderReply::tool_call("gd-2", "git_diff", &serde_json::json!({})),
+        ProviderReply::tool_call("gd-3", "git_diff", &serde_json::json!({})),
+        ProviderReply::completion("isolated git_diff verified"),
+    ]);
+    let out = scenario.output(
+        &[
+            "--json",
+            "run",
+            "inspect diff under concurrent config churn",
+        ],
+        |cmd| {
+            scenario.configure_provider(
+                cmd,
+                provider.endpoint(),
+                r#"["/usr/bin/true"]"#,
+                "iso-secret",
+            );
+        },
+    );
+    stop.store(true, Ordering::Relaxed);
+    mutator.join().unwrap();
+
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env_json = json(&out);
+    assert_eq!(env_json["status"], "completed");
+    assert!(
+        !marker.exists(),
+        "isolated GIT_DIR git_diff must never spawn concurrently configured filter helpers"
+    );
+    provider.assert_consumed();
+    let reqs = provider.requests();
+    assert_eq!(reqs.len(), 4);
+    let last_body = serde_json::to_string(&reqs[3].body).unwrap();
+    assert!(
+        last_body.contains("+pub fn v() -> u32 { 2 }"),
+        "{last_body}"
+    );
 }

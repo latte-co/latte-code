@@ -743,16 +743,8 @@ pub trait SessionServer {
     async fn default_binding(&mut self, workspace_id: &str) -> Result<Value, ClientError>;
     /// Creates a session and starts its first turn. Returns the accepted
     /// revision.
-    async fn create_session(
-        &mut self,
-        workspace_id: &str,
-        session_id: SessionId,
-        command_id: SessionCommandId,
-        prompt: &str,
-        focus: Option<&Path>,
-        binding: &Value,
-    ) -> Result<u64, ClientError>;
-    /// Creates a session with an optional initial permission mode.
+    /// Creates a session with an optional initial permission mode and returns
+    /// the accepted initial revision.
     #[allow(clippy::too_many_arguments)]
     async fn create_session_with_mode(
         &mut self,
@@ -763,24 +755,9 @@ pub trait SessionServer {
         focus: Option<&Path>,
         binding: &Value,
         permission_mode: Option<latte_core::PermissionMode>,
-    ) -> Result<u64, ClientError> {
-        let _ = permission_mode;
-        self.create_session(workspace_id, session_id, command_id, prompt, focus, binding)
-            .await
-    }
-    /// Appends a follow-up turn. Returns the accepted revision and the
-    /// workspace id that owns the session (so the caller can subscribe to
-    /// the correct event stream when the cwd workspace differs). The
-    /// `command_id` is the stable identity of the turn: retries of the same
-    /// turn must reuse it so the server replays instead of duplicating.
-    async fn follow_up(
-        &mut self,
-        session_id: &SessionId,
-        command_id: &SessionCommandId,
-        expected_revision: u64,
-        prompt: &str,
-    ) -> Result<(u64, String), ClientError>;
+    ) -> Result<u64, ClientError>;
     /// Appends a follow-up turn with an optional permission mode override.
+    /// Returns the accepted revision and the workspace id that owns the session.
     async fn follow_up_with_mode(
         &mut self,
         session_id: &SessionId,
@@ -788,11 +765,7 @@ pub trait SessionServer {
         expected_revision: u64,
         prompt: &str,
         permission_mode: Option<latte_core::PermissionMode>,
-    ) -> Result<(u64, String), ClientError> {
-        let _ = permission_mode;
-        self.follow_up(session_id, command_id, expected_revision, prompt)
-            .await
-    }
+    ) -> Result<(u64, String), ClientError>;
     /// Fetches the authoritative session snapshot.
     async fn snapshot(&mut self, session_id: &SessionId) -> Result<SessionSnapshot, ClientError>;
     /// Fetches the read-only context-usage projection for one session.
@@ -861,32 +834,15 @@ pub async fn run_session_with_mode(
     };
     let session_id = SessionId::from_uuid(Uuid::now_v7());
     let command_id = SessionCommandId::from_uuid(Uuid::now_v7());
-    let create_fut = async {
-        if permission_mode.is_some() {
-            server
-                .create_session_with_mode(
-                    &workspace_id,
-                    session_id,
-                    command_id,
-                    prompt,
-                    focus,
-                    &binding,
-                    permission_mode,
-                )
-                .await
-        } else {
-            server
-                .create_session(
-                    &workspace_id,
-                    session_id,
-                    command_id,
-                    prompt,
-                    focus,
-                    &binding,
-                )
-                .await
-        }
-    };
+    let create_fut = server.create_session_with_mode(
+        &workspace_id,
+        session_id,
+        command_id,
+        prompt,
+        focus,
+        &binding,
+        permission_mode,
+    );
     tokio::select! {
         result = create_fut => result?,
         () = &mut cancel => {
@@ -937,23 +893,13 @@ pub async fn resume_session_with_mode(
     // this resume reuses it, so a crash-safe retry replays the acceptance
     // instead of appending a duplicate turn.
     let command_id = SessionCommandId::from_uuid(Uuid::now_v7());
-    let follow_fut = async {
-        if permission_mode.is_some() {
-            server
-                .follow_up_with_mode(
-                    &session_id,
-                    &command_id,
-                    snapshot.session_revision,
-                    prompt,
-                    permission_mode,
-                )
-                .await
-        } else {
-            server
-                .follow_up(&session_id, &command_id, snapshot.session_revision, prompt)
-                .await
-        }
-    };
+    let follow_fut = server.follow_up_with_mode(
+        &session_id,
+        &command_id,
+        snapshot.session_revision,
+        prompt,
+        permission_mode,
+    );
     let (_, event_workspace_id) = tokio::select! {
         result = follow_fut => result?,
         () = &mut cancel => return Ok(cancel_session(server, &session_id).await),
@@ -1504,45 +1450,57 @@ impl ServerHandle {
             })
     }
 
-    /// Updates a session's durable permission mode with an optional monotonic
-    /// sequence fence so out-of-order requests cannot overwrite a newer mode.
-    pub async fn set_permission_mode_sequenced(
+    /// Updates a session's durable permission mode with an optional server-owned
+    /// version CAS fence, returning the newly persisted `permission_mode_version`.
+    pub async fn set_permission_mode_versioned(
         &self,
         session_id: &SessionId,
         permission_mode: latte_core::PermissionMode,
-        sequence: Option<u64>,
-    ) -> Result<(), ClientError> {
+        expected_permission_mode_version: Option<u64>,
+    ) -> Result<u64, ClientError> {
         let mut body = json!({ "permission_mode": permission_mode });
-        if let Some(seq) = sequence
+        if let Some(version) = expected_permission_mode_version
             && let Some(obj) = body.as_object_mut()
         {
-            obj.insert("sequence".into(), json!(seq));
+            obj.insert("expected_permission_mode_version".into(), json!(version));
         }
-        self.post(
-            &format!("/v1/sessions/{session_id}/permission-mode"),
-            body,
-            None,
-        )
-        .await?;
-        Ok(())
+        let value = self
+            .post(
+                &format!("/v1/sessions/{session_id}/permission-mode"),
+                body,
+                None,
+            )
+            .await?;
+        value
+            .get("permission_mode_version")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                ClientError::Unclassified(
+                    "permission-mode response missing permission_mode_version".into(),
+                )
+            })
     }
 
-    /// Appends a follow-up turn to an existing session. The caller supplies a
-    /// stable `command_id` for the turn: every HTTP attempt of the same turn
-    /// reuses it, so a crash-safe retry replays the durable acceptance
-    /// instead of appending a duplicate turn.
+    /// Appends a follow-up turn while atomically verifying that the server's
+    /// durable permission mode matches `expected_permission_mode` when provided.
     pub async fn follow_up(
         &self,
         session_id: &SessionId,
         command_id: &SessionCommandId,
         expected_revision: u64,
         prompt: &str,
+        expected_permission_mode: Option<latte_core::PermissionMode>,
     ) -> Result<(), ClientError> {
-        let body = json!({
+        let mut body = json!({
             "command_id": command_id.to_string(),
             "prompt": prompt,
             "expected_session_revision": expected_revision,
         });
+        if let Some(expected_mode) = expected_permission_mode
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("expected_permission_mode".into(), json!(expected_mode));
+        }
         self.post(
             &format!("/v1/sessions/{session_id}/follow-up"),
             body,
@@ -1621,18 +1579,21 @@ impl ServerHandle {
         Ok(())
     }
 
-    /// Queues a follow-up prompt for a busy session. Returns the queue position.
+    /// Queues a follow-up prompt while asserting `expected_permission_mode` when provided.
     pub async fn queue_follow_up(
         &self,
         session_id: &SessionId,
         prompt: &str,
+        expected_permission_mode: Option<latte_core::PermissionMode>,
     ) -> Result<u64, ClientError> {
+        let mut body = json!({ "prompt": prompt });
+        if let Some(expected_mode) = expected_permission_mode
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("expected_permission_mode".into(), json!(expected_mode));
+        }
         let value = self
-            .post(
-                &format!("/v1/sessions/{session_id}/queue"),
-                json!({ "prompt": prompt }),
-                None,
-            )
+            .post(&format!("/v1/sessions/{session_id}/queue"), body, None)
             .await?;
         value
             .get("position")
@@ -1886,27 +1847,6 @@ impl SessionServer for ServerClient {
             .ok_or_else(|| ClientError::Unclassified("binding entry missing binding".into()))
     }
 
-    async fn create_session(
-        &mut self,
-        workspace_id: &str,
-        session_id: SessionId,
-        command_id: SessionCommandId,
-        prompt: &str,
-        focus: Option<&Path>,
-        binding: &Value,
-    ) -> Result<u64, ClientError> {
-        self.create_session_with_mode(
-            workspace_id,
-            session_id,
-            command_id,
-            prompt,
-            focus,
-            binding,
-            None,
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn create_session_with_mode(
         &mut self,
@@ -1943,17 +1883,6 @@ impl SessionServer for ServerClient {
             .ok_or_else(|| {
                 ClientError::Unclassified("create response missing accepted_revision".into())
             })
-    }
-
-    async fn follow_up(
-        &mut self,
-        session_id: &SessionId,
-        command_id: &SessionCommandId,
-        expected_revision: u64,
-        prompt: &str,
-    ) -> Result<(u64, String), ClientError> {
-        self.follow_up_with_mode(session_id, command_id, expected_revision, prompt, None)
-            .await
     }
 
     async fn follow_up_with_mode(
@@ -2139,6 +2068,7 @@ mod tests {
             sequence: 0,
             lifecycle,
             permission_mode: latte_core::PermissionMode::Ask,
+            permission_mode_version: 0,
             binding: binding(),
             latest_turn_id: runs.last().map(|run| run.turn_id),
             active_turn_id: None,
@@ -2668,7 +2598,7 @@ mod tests {
             Ok(self.binding.clone())
         }
 
-        async fn create_session(
+        async fn create_session_with_mode(
             &mut self,
             _workspace_id: &str,
             session_id: SessionId,
@@ -2676,6 +2606,7 @@ mod tests {
             prompt: &str,
             focus: Option<&Path>,
             _binding: &Value,
+            _permission_mode: Option<latte_core::PermissionMode>,
         ) -> Result<u64, ClientError> {
             if self.fail_create {
                 return Err(ClientError::Unclassified("create rejected".into()));
@@ -2695,12 +2626,13 @@ mod tests {
             Ok(1)
         }
 
-        async fn follow_up(
+        async fn follow_up_with_mode(
             &mut self,
             session_id: &SessionId,
             command_id: &SessionCommandId,
             expected_revision: u64,
             prompt: &str,
+            _permission_mode: Option<latte_core::PermissionMode>,
         ) -> Result<(u64, String), ClientError> {
             if self.park_follow_up {
                 if let Some(signal) = self.follow_up_signal.take() {
@@ -3519,13 +3451,14 @@ mod tests {
         let binding = client.default_binding(&ws).await.unwrap();
         assert_eq!(binding["version"], 1);
         let revision = client
-            .create_session(
+            .create_session_with_mode(
                 &ws,
                 SessionId::from_uuid(Uuid::now_v7()),
                 SessionCommandId::from_uuid(Uuid::now_v7()),
                 "hello",
                 None,
                 &binding,
+                None,
             )
             .await
             .unwrap();
@@ -3539,13 +3472,14 @@ mod tests {
         assert_eq!(snapshot.session_revision, 3);
         assert!(client.list_sessions(&ws).await.unwrap().is_empty());
         let revision = client
-            .follow_up(
+            .follow_up_with_mode(
                 &SessionId::from_uuid(
                     Uuid::parse_str("01900000-0000-7000-8000-000000000001").unwrap(),
                 ),
                 &SessionCommandId::from_uuid(Uuid::now_v7()),
                 1,
                 "more",
+                None,
             )
             .await
             .unwrap();
@@ -3594,7 +3528,7 @@ mod tests {
             .unwrap();
         let position = client
             .handle()
-            .queue_follow_up(&session_id, "queued")
+            .queue_follow_up(&session_id, "queued", Some(latte_core::PermissionMode::Ask))
             .await
             .unwrap();
         assert_eq!(position, 1);
@@ -3925,7 +3859,7 @@ mod tests {
         let error = handle.fork_session(&id, None).await.unwrap_err();
         assert!(error.to_string().contains("missing snapshot"), "{error}");
         // queue_follow_up: missing position.
-        let error = handle.queue_follow_up(&id, "p").await.unwrap_err();
+        let error = handle.queue_follow_up(&id, "p", None).await.unwrap_err();
         assert!(error.to_string().contains("missing position"), "{error}");
         let _ = mock;
     }
@@ -4450,7 +4384,7 @@ mod tests {
     async fn tui_queue_follow_up_returns_not_found_for_unknown_id() {
         let (embedded, _workspace_id, handle) = tui_test_server().await;
         let unknown_id = SessionId::from_uuid(Uuid::now_v7());
-        let result = handle.queue_follow_up(&unknown_id, "prompt").await;
+        let result = handle.queue_follow_up(&unknown_id, "prompt", None).await;
         assert!(matches!(result, Err(ClientError::NotFound(_))));
         embedded.shutdown().await;
     }

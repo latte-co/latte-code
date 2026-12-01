@@ -43,6 +43,11 @@ pub enum StorageError {
     SessionNotFound(latte_core::SessionId),
     #[error("session revision is stale: expected {expected}, actual {actual}")]
     StaleSessionRevision { expected: u64, actual: u64 },
+    #[error("session permission mode is stale: expected {expected:?}, actual {actual:?}")]
+    StalePermissionMode {
+        expected: latte_core::PermissionMode,
+        actual: latte_core::PermissionMode,
+    },
     #[error("linked session turns must use CommitSessionTurnUpdate")]
     LinkedTurnRequiresSessionCommit,
     #[error("session command id was reused with different content")]
@@ -68,6 +73,7 @@ impl StorageError {
                 | StorageError::LeaseLost
                 | StorageError::StaleRevision { .. }
                 | StorageError::StaleSessionRevision { .. }
+                | StorageError::StalePermissionMode { .. }
         )
     }
 }
@@ -307,6 +313,7 @@ pub enum EffectStatus {
     ObservedFailed,
     Unknown,
 }
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct FencedEffectToken {
     turn_id: TurnId,
@@ -950,8 +957,8 @@ impl Storage {
                 ),
                 (
                     "sessions",
-                    "permission_mode_seq",
-                    "ALTER TABLE sessions ADD COLUMN permission_mode_seq INTEGER NOT NULL DEFAULT 0;",
+                    "permission_mode_version",
+                    "ALTER TABLE sessions ADD COLUMN permission_mode_version INTEGER NOT NULL DEFAULT 0;",
                 ),
                 (
                     "sessions",
@@ -1376,9 +1383,11 @@ impl Storage {
     }
 
     #[cfg(test)]
+    #[cfg(test)]
     pub(crate) fn create_turn(&self, state: &TurnState, now_ms: u64) -> Result<(), StorageError> {
         self.create_run_with_baseline(state, now_ms, None)
     }
+    #[cfg(test)]
     pub(crate) fn create_run_with_baseline(
         &self,
         state: &TurnState,
@@ -1424,6 +1433,7 @@ impl Storage {
             .and_then(|v| serde_json::from_str(&v).map_err(invalid_json))
     }
 
+    #[cfg(test)]
     pub(crate) fn list_runs(&self) -> Result<Vec<TurnState>, StorageError> {
         let conn = self.connection.lock().expect("storage mutex poisoned");
         let mut stmt = conn.prepare("SELECT state_json FROM turn_read_model ORDER BY rowid")?;
@@ -1436,6 +1446,7 @@ impl Storage {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn is_session_linked_turn(&self, turn_id: TurnId) -> Result<bool, StorageError> {
         let conn = self.connection.lock().expect("storage mutex poisoned");
         conn.query_row(
@@ -1470,7 +1481,7 @@ impl Storage {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn create_session_v2_with_mode(
         &self,
         session_id: latte_core::SessionId,
@@ -1482,25 +1493,76 @@ impl Storage {
         effective_mode: latte_core::PermissionMode,
         now_ms: u64,
     ) -> Result<SessionSnapshot, StorageError> {
-        self.create_session_v2_inner(
-            None,
-            session_id,
-            turn_id,
-            binding,
-            workspace_root,
-            prompt,
-            baseline,
-            !baseline.is_empty(),
-            None,
-            effective_mode,
-            None,
-            now_ms,
-            None,
-        )
-        .map(|(outcome, _)| match outcome {
-            latte_core::CreateOutcome::Created(snapshot)
-            | latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
-        })
+        binding.validate().map_err(StorageError::InvalidData)?;
+        let workspace_root = validate_workspace_root(workspace_root)?;
+        let prompt = redact_session_text(prompt);
+        if prompt.trim().is_empty() {
+            return Err(StorageError::InvalidData(
+                "session prompt must not be empty".into(),
+            ));
+        }
+        let title = session_title(&prompt);
+        let mut conn = self.connection.lock().expect("storage mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id=?1)",
+            [session_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if exists {
+            let snapshot =
+                current_session_snapshot(&tx, session_id, SESSION_PROJECTION_TRANSCRIPT_LIMIT)?;
+            tx.commit()?;
+            return Ok(snapshot);
+        }
+        let state = TurnState::queued(turn_id);
+        let state_json = serde_json::to_string(&state).map_err(invalid_json)?;
+        tx.execute(
+            "INSERT INTO turns(turn_id,state_json,status,revision,last_seq,lease_token,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,0,0,0,?4,?4)",
+            params![turn_id.to_string(), state_json, status_name(state.status), to_i64(now_ms)?],
+        )?;
+        tx.execute(
+            "INSERT INTO turn_read_model(turn_id,revision,last_seq,state_json) VALUES(?1,0,0,?2)",
+            params![turn_id.to_string(), state_json],
+        )?;
+        tx.execute(
+            "INSERT INTO turn_baselines(turn_id,manifest_json,captured) VALUES(?1,?2,?3)",
+            params![
+                turn_id.to_string(),
+                serde_json::to_string(baseline).map_err(invalid_json)?,
+                i64::from(!baseline.is_empty())
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO sessions(session_id,revision,last_seq,lifecycle,permission_mode,binding_json,latest_turn_id,created_at_ms,updated_at_ms,title,workspace_root,focus) VALUES(?1,0,1,'running',?2,?3,?4,?5,?5,?6,?7,NULL)",
+            params![session_id.to_string(), effective_mode.as_str(), serde_json::to_string(binding).map_err(invalid_json)?, turn_id.to_string(), to_i64(now_ms)?, title, workspace_root],
+        )?;
+        tx.execute(
+            "INSERT INTO session_turns(turn_id,session_id,parent_turn_id,ordinal) VALUES(?1,?2,NULL,0)",
+            params![turn_id.to_string(), session_id.to_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO session_active_turns(session_id,turn_id,lease_token) VALUES(?1,?2,0)",
+            params![session_id.to_string(), turn_id.to_string()],
+        )?;
+        let entry = TranscriptEntry {
+            entry_id: TranscriptEntryId::from_uuid(Uuid::now_v7()),
+            sequence: 1,
+            turn_id: Some(turn_id),
+            kind: TranscriptKind::User,
+            text: prompt,
+            payload: None,
+            source_key: "session:create:user".into(),
+            created_at_ms: now_ms,
+        };
+        tx.execute(
+            "INSERT INTO conversation_outbox(session_id,seq,entry_id,turn_id,kind,source_key,entry_json,created_at_ms) VALUES(?1,1,?2,?3,'user',?4,?5,?6)",
+            params![session_id.to_string(), entry.entry_id.to_string(), turn_id.to_string(), entry.source_key, serde_json::to_string(&entry).map_err(invalid_json)?, to_i64(now_ms)?],
+        )?;
+        let snapshot =
+            current_session_snapshot(&tx, session_id, SESSION_PROJECTION_TRANSCRIPT_LIMIT)?;
+        tx.commit()?;
+        Ok(snapshot)
     }
 
     /// Pre-acquire durable dedup lookup for a session-create command. Returns
@@ -1760,16 +1822,19 @@ impl Storage {
         expected_session_revision: u64,
         prompt: &str,
         permission_mode: Option<latte_core::PermissionMode>,
+        expected_permission_mode: Option<latte_core::PermissionMode>,
     ) -> Result<Option<SessionSnapshot>, StorageError> {
         let digest = follow_up_command_digest_with_mode(
             session_id,
             expected_session_revision,
             prompt,
             permission_mode,
+            expected_permission_mode,
         );
-        let legacy_digest = permission_mode.is_none().then(|| {
-            legacy_follow_up_command_digest(session_id, expected_session_revision, prompt)
-        });
+        let legacy_digest =
+            (permission_mode.is_none() && expected_permission_mode.is_none()).then(|| {
+                legacy_follow_up_command_digest(session_id, expected_session_revision, prompt)
+            });
         let conn = self.connection.lock().expect("storage mutex poisoned");
         let row: Option<(String, String)> = conn
             .query_row(
@@ -1831,6 +1896,7 @@ impl Storage {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_started_session_v2_with_mode(
         &self,
@@ -1867,6 +1933,7 @@ impl Storage {
         Ok(outcome)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn create_session_v2_inner(
         &self,
@@ -2137,6 +2204,7 @@ impl Storage {
             !baseline.is_empty(),
             None,
             None,
+            None,
             now_ms,
         )
         .map(|(outcome, _)| match outcome {
@@ -2182,6 +2250,7 @@ impl Storage {
             baseline,
             !baseline.is_empty(),
             None,
+            None,
             lease,
             now_ms,
         )
@@ -2198,6 +2267,7 @@ impl Storage {
         baseline: &std::collections::BTreeMap<String, String>,
         baseline_captured: bool,
         requested_mode: Option<latte_core::PermissionMode>,
+        expected_mode: Option<latte_core::PermissionMode>,
         lease: &Lease,
         now_ms: u64,
     ) -> Result<
@@ -2216,6 +2286,7 @@ impl Storage {
             baseline,
             baseline_captured,
             requested_mode,
+            expected_mode,
             Some(lease),
             now_ms,
         )
@@ -2232,6 +2303,7 @@ impl Storage {
         baseline: &std::collections::BTreeMap<String, String>,
         baseline_captured: bool,
         requested_mode: Option<latte_core::PermissionMode>,
+        expected_mode: Option<latte_core::PermissionMode>,
         initial_lease: Option<&Lease>,
         now_ms: u64,
     ) -> Result<
@@ -2247,13 +2319,15 @@ impl Storage {
             expected_session_revision,
             prompt,
             requested_mode,
+            expected_mode,
         );
         // Pre-rename (schema <13) follow-up accepts stored the
         // `thread.follow_up` digest namespace; accept it on replay so an
         // upgraded binary recognizes a pre-upgrade retry.
-        let legacy_follow_up_digest = requested_mode.is_none().then(|| {
-            legacy_follow_up_command_digest(session_id, expected_session_revision, prompt)
-        });
+        let legacy_follow_up_digest =
+            (requested_mode.is_none() && expected_mode.is_none()).then(|| {
+                legacy_follow_up_command_digest(session_id, expected_session_revision, prompt)
+            });
         // Redacted text is used for all durable readable records.
         let prompt = redact_session_text(prompt);
         if prompt.trim().is_empty() {
@@ -2301,16 +2375,34 @@ impl Storage {
                 return Ok((latte_core::CreateOutcome::Replayed(snapshot), None));
             }
         }
-        let (revision, lifecycle, latest, fork_parent): (
+        let (
+            revision,
+            lifecycle,
+            latest,
+            fork_parent,
+            current_mode_raw,
+            current_mode_version_raw,
+        ): (
             i64,
             String,
             Option<String>,
             Option<String>,
+            String,
+            i64,
         ) = tx
             .query_row(
-                "SELECT revision,lifecycle,latest_turn_id,parent_session_id FROM sessions WHERE session_id=?1",
+                "SELECT revision,lifecycle,latest_turn_id,parent_session_id,permission_mode,permission_mode_version FROM sessions WHERE session_id=?1",
                 [session_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
             )
             .optional()?
             .ok_or(StorageError::SessionNotFound(session_id))?;
@@ -2319,6 +2411,17 @@ impl Storage {
             return Err(StorageError::StaleSessionRevision {
                 expected: expected_session_revision,
                 actual: revision,
+            });
+        }
+        let current_mode = latte_core::PermissionMode::parse_mode(&current_mode_raw)
+            .map_err(StorageError::InvalidData)?;
+        let current_mode_version = from_i64(current_mode_version_raw)?;
+        if let Some(expected) = expected_mode
+            && current_mode != expected
+        {
+            return Err(StorageError::StalePermissionMode {
+                expected,
+                actual: current_mode,
             });
         }
         if lifecycle != "ready"
@@ -2451,12 +2554,20 @@ impl Storage {
         };
         tx.execute("INSERT INTO session_events(session_id,seq,event_id,revision,event_json,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6)",params![session_id.to_string(),to_i64(seq)?,event.event_id.to_string(),to_i64(next_revision)?,serde_json::to_string(&event).map_err(invalid_json)?,to_i64(now_ms)?])?;
         if let Some(mode) = requested_mode {
+            let next_mode_version = if mode == current_mode {
+                current_mode_version
+            } else {
+                current_mode_version.checked_add(1).ok_or_else(|| {
+                    StorageError::InvalidData("permission mode version overflow".into())
+                })?
+            };
             tx.execute(
-                "UPDATE sessions SET revision=?1,last_seq=?2,lifecycle='running',permission_mode=?3,latest_turn_id=?4,updated_at_ms=?5 WHERE session_id=?6",
+                "UPDATE sessions SET revision=?1,last_seq=?2,lifecycle='running',permission_mode=?3,permission_mode_version=?4,latest_turn_id=?5,updated_at_ms=?6 WHERE session_id=?7",
                 params![
                     to_i64(next_revision)?,
                     to_i64(seq)?,
                     mode.as_str(),
+                    to_i64(next_mode_version)?,
                     turn_id.to_string(),
                     to_i64(now_ms)?,
                     session_id.to_string()
@@ -2736,42 +2847,42 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn set_session_permission_mode_sequenced(
+    pub(crate) fn set_session_permission_mode_versioned(
         &self,
         session_id: latte_core::SessionId,
         mode: latte_core::PermissionMode,
-        sequence: Option<u64>,
-    ) -> Result<bool, StorageError> {
+        expected_version: Option<u64>,
+    ) -> Result<Option<u64>, StorageError> {
         let mut conn = self.connection.lock().expect("storage mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current_seq_raw: Option<i64> = tx
+        let current_version_raw: Option<i64> = tx
             .query_row(
-                "SELECT permission_mode_seq FROM sessions WHERE session_id=?1 AND lifecycle <> 'materializing'",
+                "SELECT permission_mode_version FROM sessions WHERE session_id=?1 AND lifecycle <> 'materializing'",
                 [session_id.to_string()],
                 |row| row.get(0),
             )
             .optional()?;
-        let Some(current_seq_raw) = current_seq_raw else {
-            return Ok(false);
+        let Some(current_version_raw) = current_version_raw else {
+            return Ok(None);
         };
-        let current_seq = from_i64(current_seq_raw)?;
-        let next_seq = if let Some(seq) = sequence {
-            if seq <= current_seq {
-                return Err(StorageError::StaleSessionRevision {
-                    expected: seq,
-                    actual: current_seq,
-                });
-            }
-            seq
-        } else {
-            current_seq.saturating_add(1)
-        };
+        let current_version = from_i64(current_version_raw)?;
+        if let Some(expected) = expected_version
+            && expected != current_version
+        {
+            return Err(StorageError::StaleSessionRevision {
+                expected,
+                actual: current_version,
+            });
+        }
+        let next_version = current_version
+            .checked_add(1)
+            .ok_or_else(|| StorageError::InvalidData("permission mode version overflow".into()))?;
         let updated = tx.execute(
-            "UPDATE sessions SET permission_mode=?1, permission_mode_seq=?2 WHERE session_id=?3 AND lifecycle <> 'materializing'",
-            params![mode.as_str(), to_i64(next_seq)?, session_id.to_string()],
+            "UPDATE sessions SET permission_mode=?1, permission_mode_version=?2 WHERE session_id=?3 AND lifecycle <> 'materializing'",
+            params![mode.as_str(), to_i64(next_version)?, session_id.to_string()],
         )?;
         tx.commit()?;
-        Ok(updated > 0)
+        Ok((updated > 0).then_some(next_version))
     }
 
     pub(crate) fn session_permission_mode(
@@ -3829,29 +3940,22 @@ impl Storage {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn list_sessions_for_workspace(
         &self,
         workspace_root: &str,
     ) -> Result<Vec<SessionSnapshot>, StorageError> {
-        let workspace_root = validate_workspace_root(workspace_root)?;
-        let conn = self.connection.lock().expect("storage mutex poisoned");
-        let mut statement = conn.prepare(
-            "SELECT session_id FROM sessions \
-             WHERE workspace_root=?1 AND lifecycle <> 'materializing' \
-             ORDER BY updated_at_ms DESC, rowid DESC",
-        )?;
-        let ids = statement
-            .query_map([workspace_root], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        ids.into_iter()
-            .map(|value| {
-                let id = parse_session_id(&value)?;
-                let mut snapshot = session_snapshot(&conn, id, None, 1)?;
-                snapshot.transcript =
-                    session_transcript_tail(&conn, id, SESSION_PROJECTION_TRANSCRIPT_LIMIT)?;
-                Ok(snapshot)
-            })
-            .collect()
+        let mut all = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page =
+                self.list_sessions_for_workspace_paged(workspace_root, cursor.as_deref(), 500)?;
+            all.extend(page.items);
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => return Ok(all),
+            }
+        }
     }
 
     pub(crate) fn list_session_summaries_for_workspace(
@@ -3859,54 +3963,19 @@ impl Storage {
         workspace_root: &str,
         limit: usize,
     ) -> Result<Vec<SessionSummary>, StorageError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let workspace_root = validate_workspace_root(workspace_root)?;
-        let limit = limit.min(500);
-        let conn = self.connection.lock().expect("storage mutex poisoned");
-        let mut statement = conn.prepare(
-            "SELECT s.session_id,s.title,s.workspace_root,s.parent_session_id,s.lifecycle,s.binding_json,s.created_at_ms,s.updated_at_ms,s.rowid,w.project_key \
-             FROM sessions s LEFT JOIN workspaces w ON w.workspace_root=s.workspace_root \
-             WHERE s.workspace_root=?1 AND s.lifecycle <> 'materializing' \
-             ORDER BY s.updated_at_ms DESC,s.rowid DESC LIMIT ?2",
-        )?;
-        let limit = u64::try_from(limit)
-            .map_err(|_| StorageError::InvalidData("session list limit exceeds u64".into()))?;
-        let rows =
-            statement.query_map(params![workspace_root, to_i64(limit)?], session_summary_row)?;
-        rows.map(|row| Ok(row?.0)).collect()
+        self.search_sessions_paged(workspace_root, "", None, limit)
+            .map(|page| page.items)
     }
 
+    #[cfg(test)]
     pub(crate) fn find_sessions_by_exact_title_for_workspace(
         &self,
         workspace_root: &str,
         title: &str,
         limit: usize,
     ) -> Result<Vec<SessionSummary>, StorageError> {
-        if title.is_empty() || limit == 0 {
-            return Ok(Vec::new());
-        }
-        let workspace_root = validate_workspace_root(workspace_root)?;
-        let limit = limit.min(500);
-        let conn = self.connection.lock().expect("storage mutex poisoned");
-        let mut statement = conn.prepare(
-            "SELECT s.session_id,s.title,s.workspace_root,s.parent_session_id,s.lifecycle,s.binding_json,s.created_at_ms,s.updated_at_ms,s.rowid,w.project_key \
-             FROM sessions s LEFT JOIN workspaces w ON w.workspace_root=s.workspace_root \
-             WHERE s.workspace_root=?1 AND s.title=?2 AND s.lifecycle <> 'materializing' \
-             ORDER BY s.updated_at_ms DESC,s.rowid DESC LIMIT ?3",
-        )?;
-        let rows = statement.query_map(
-            params![
-                workspace_root,
-                title,
-                to_i64(u64::try_from(limit).map_err(|_| {
-                    StorageError::InvalidData("session title limit exceeds u64".into())
-                })?)?
-            ],
-            session_summary_row,
-        )?;
-        rows.map(|row| Ok(row?.0)).collect()
+        self.find_sessions_by_exact_title_for_workspace_paged(workspace_root, title, None, limit)
+            .map(|page| page.items)
     }
 
     /// Lists one page of durable sessions bound to this workspace, newest
@@ -4211,30 +4280,8 @@ impl Storage {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SessionSummary>, StorageError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let workspace_root = validate_workspace_root(workspace_root)?;
-        let query = query.trim().to_lowercase();
-        let conn = self.connection.lock().expect("storage mutex poisoned");
-        let mut statement = conn.prepare(
-            "SELECT s.session_id,s.title,s.workspace_root,s.parent_session_id,s.lifecycle,s.binding_json,s.created_at_ms,s.updated_at_ms,s.rowid,w.project_key \
-             FROM sessions s LEFT JOIN workspaces w ON w.workspace_root=s.workspace_root \
-             WHERE s.workspace_root=?1 AND s.lifecycle <> 'materializing' AND \
-             (?2='' OR instr(lower(s.title),?2)>0 OR instr(lower(s.session_id),?2)>0) \
-             ORDER BY s.updated_at_ms DESC,s.rowid DESC LIMIT ?3",
-        )?;
-        let rows = statement.query_map(
-            params![
-                workspace_root,
-                query,
-                to_i64(u64::try_from(limit.min(500)).map_err(|_| {
-                    StorageError::InvalidData("session search limit exceeds u64".into())
-                })?)?
-            ],
-            session_summary_row,
-        )?;
-        rows.map(|row| Ok(row?.0)).collect()
+        self.search_sessions_paged(workspace_root, query, None, limit)
+            .map(|page| page.items)
     }
 
     pub(crate) fn rename_session(
@@ -5723,6 +5770,7 @@ impl Storage {
         tx.commit()?;
         Ok(StoredEvent { sequence, envelope })
     }
+    #[cfg(test)]
     pub(crate) fn apply_transition(
         &self,
         turn_id: TurnId,
@@ -5789,6 +5837,7 @@ impl Storage {
         Ok((next, StoredEvent { sequence, envelope }))
     }
 
+    #[cfg(test)]
     pub(crate) fn acquire_lease(
         &self,
         owner: &str,
@@ -5798,6 +5847,7 @@ impl Storage {
         self.acquire_scoped_lease("runtime", owner, None, now_ms, ttl_ms)
     }
 
+    #[cfg(test)]
     pub(crate) fn acquire_turn_lease(
         &self,
         turn_id: TurnId,
@@ -5866,6 +5916,9 @@ impl Storage {
             .checked_add(ttl_ms)
             .ok_or_else(|| StorageError::InvalidData("lease expiry overflow".into()))?;
         tx.execute("INSERT INTO runtime_lease(scope,owner,fencing_token,expires_at_ms) VALUES(?1,?2,?3,?4) ON CONFLICT(scope) DO UPDATE SET owner=excluded.owner,fencing_token=excluded.fencing_token,expires_at_ms=excluded.expires_at_ms", params![scope,owner,to_i64(token)?,to_i64(expires)?])?;
+        #[cfg(not(test))]
+        let _ = turn_id;
+        #[cfg(test)]
         if scope == "runtime" {
             if let Some(turn_id) = turn_id {
                 let changed = tx.execute(
@@ -6044,6 +6097,7 @@ impl Storage {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn finish_effect(
         &self,
         authority: &FencedEffectToken,
@@ -6067,6 +6121,7 @@ impl Storage {
         tx.commit()?;
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn mark_effect_unknown(
         &self,
         authority: &FencedEffectToken,
@@ -6105,6 +6160,7 @@ impl Storage {
         conn.execute("INSERT INTO pending_permissions(effect_id,turn_id,turn_revision,lease_owner,lease_token,approval_digest) VALUES(?1,?2,?3,?4,?5,?6)",params![effect_id,turn_id.to_string(),to_i64(turn_revision)?,lease.owner,to_i64(lease.fencing_token)?,digest])?;
         Ok(())
     }
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn create_prepared_permission(
         &self,
@@ -6131,6 +6187,7 @@ impl Storage {
         tx.commit()?;
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn consume_permission_and_start(
         &self,
         effect_id: &str,
@@ -6177,6 +6234,7 @@ impl Storage {
             attempt,
         })
     }
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn replace_pending_effect(
         &self,
@@ -6211,6 +6269,7 @@ impl Storage {
         tx.commit()?;
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn permission_matches(
         &self,
         effect_id: &str,
@@ -6267,6 +6326,7 @@ impl Storage {
         )?;
         serde_json::from_str(&json).map_err(invalid_json)
     }
+    #[cfg(test)]
     pub(crate) fn unknown_effects_for_turn(
         &self,
         turn_id: TurnId,
@@ -6346,6 +6406,7 @@ impl Storage {
         tx.commit()?;
         Ok(SessionLeaseLossRecovery::Recovered(response))
     }
+    #[cfg(test)]
     pub(crate) fn interrupt_after_lease_loss(
         &self,
         turn_id: TurnId,
@@ -6552,6 +6613,7 @@ impl Storage {
         )?;
         from_i64(value)
     }
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn complete_verified(
         &self,
@@ -6706,6 +6768,7 @@ impl Storage {
         tx.commit()?;
         Ok((next, StoredEvent { sequence, envelope }))
     }
+    #[cfg(test)]
     pub(crate) fn put_checkpoint(
         &self,
         turn_id: TurnId,
@@ -6725,6 +6788,7 @@ impl Storage {
         tx.commit()?;
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn checkpoint(&self, turn_id: TurnId) -> Result<Option<String>, StorageError> {
         let conn = self.connection.lock().expect("storage mutex poisoned");
         Ok(conn
@@ -6735,6 +6799,7 @@ impl Storage {
             )
             .optional()?)
     }
+    #[cfg(test)]
     #[allow(clippy::too_many_lines)]
     pub(crate) fn cancel_waiting(
         &self,
@@ -7147,6 +7212,7 @@ fn require_lease_scope(lease: &Lease, expected: &str) -> Result<(), StorageError
     }
 }
 
+#[cfg(test)]
 fn require_legacy_runtime_lease(lease: &Lease) -> Result<(), StorageError> {
     require_lease_scope(lease, LEGACY_RUNTIME_LEASE_SCOPE)
 }
@@ -7255,17 +7321,27 @@ fn session_snapshot(
     after: Option<u64>,
     limit: usize,
 ) -> Result<SessionSnapshot, StorageError> {
-    let (revision, sequence, lifecycle, permission_mode_raw, binding_json, latest, focus): (
+    let (
+        revision,
+        sequence,
+        lifecycle,
+        permission_mode_raw,
+        permission_mode_version_raw,
+        binding_json,
+        latest,
+        focus,
+    ): (
         i64,
         i64,
         String,
         String,
+        i64,
         String,
         Option<String>,
         Option<String>,
     ) = connection
         .query_row(
-            "SELECT revision,last_seq,lifecycle,permission_mode,binding_json,latest_turn_id,focus \
+            "SELECT revision,last_seq,lifecycle,permission_mode,permission_mode_version,binding_json,latest_turn_id,focus \
              FROM sessions WHERE session_id=?1 AND lifecycle <> 'materializing'",
             [session_id.to_string()],
             |row| {
@@ -7277,6 +7353,7 @@ fn session_snapshot(
                     row.get(4)?,
                     row.get(5)?,
                     row.get(6)?,
+                    row.get(7)?,
                 ))
             },
         )
@@ -7284,6 +7361,7 @@ fn session_snapshot(
         .ok_or(StorageError::SessionNotFound(session_id))?;
     let permission_mode = latte_core::PermissionMode::parse_mode(&permission_mode_raw)
         .map_err(StorageError::InvalidData)?;
+    let permission_mode_version = from_i64(permission_mode_version_raw)?;
     let binding = serde_json::from_str(&binding_json).map_err(invalid_json)?;
     let latest_turn_id = latest
         .as_deref()
@@ -7398,6 +7476,7 @@ fn session_snapshot(
         sequence: from_i64(sequence)?,
         lifecycle: parse_lifecycle(&lifecycle)?,
         permission_mode,
+        permission_mode_version,
         binding,
         latest_turn_id,
         active_turn_id,
@@ -7957,6 +8036,7 @@ fn follow_up_command_digest_with_mode(
     expected_session_revision: u64,
     prompt: &str,
     permission_mode: Option<latte_core::PermissionMode>,
+    expected_permission_mode: Option<latte_core::PermissionMode>,
 ) -> String {
     use sha2::{Digest, Sha256};
     let mut canonical = serde_json::json!({
@@ -7970,6 +8050,14 @@ fn follow_up_command_digest_with_mode(
         && let Some(obj) = canonical.as_object_mut()
     {
         obj.insert("permission_mode".into(), serde_json::json!(mode));
+    }
+    if let Some(expected_mode) = expected_permission_mode
+        && let Some(obj) = canonical.as_object_mut()
+    {
+        obj.insert(
+            "expected_permission_mode".into(),
+            serde_json::json!(expected_mode),
+        );
     }
     format!(
         "{:x}",
@@ -8519,7 +8607,7 @@ fn reconstruct_turn_from_entries(
 const REVERSE_SCHEMA_15: &str = r"
     PRAGMA legacy_alter_table=OFF;
     ALTER TABLE sessions DROP COLUMN permission_mode;
-    ALTER TABLE sessions DROP COLUMN permission_mode_seq;
+    ALTER TABLE sessions DROP COLUMN permission_mode_version;
     ALTER TABLE sessions DROP COLUMN create_command_id;
     ALTER TABLE sessions DROP COLUMN create_command_digest;
     ALTER TABLE turn_baselines DROP COLUMN captured;
@@ -15049,25 +15137,26 @@ mod tests {
             1,
             "schema 14 migration must group legacy thread-effect calls by round and ignore thread-verification"
         );
-        // Also verify sequenced permission_mode rejects stale sequences cleanly.
-        assert!(
+        // Also verify server-versioned permission_mode CAS rejects stale versions cleanly.
+        assert_eq!(
             reopened
-                .set_session_permission_mode_sequenced(
+                .set_session_permission_mode_versioned(
                     session_id,
                     latte_core::PermissionMode::Ask,
-                    Some(10),
+                    Some(0),
                 )
-                .unwrap()
+                .unwrap(),
+            Some(1)
         );
         assert!(matches!(
-            reopened.set_session_permission_mode_sequenced(
+            reopened.set_session_permission_mode_versioned(
                 session_id,
                 latte_core::PermissionMode::FullAuto,
-                Some(5),
+                Some(0),
             ),
             Err(StorageError::StaleSessionRevision {
-                expected: 5,
-                actual: 10
+                expected: 0,
+                actual: 1
             })
         ));
         assert_eq!(

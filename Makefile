@@ -84,7 +84,7 @@ coverage-unit: ## Run UT-only coverage with the 95% line gate
 	CARGO_INCREMENTAL=0 cargo llvm-cov --workspace --all-features --lib --bins --locked --fail-under-lines 95
 
 coverage-e2e: ## Run final-binary E2E coverage with the 90% line gate
-	CARGO_INCREMENTAL=0 cargo llvm-cov --workspace --all-features --test e2e_portable --test e2e_unix --locked --fail-under-lines 90 -- --test-threads=1
+	./scripts/coverage-e2e.sh -- --test-threads=1
 
 coverage-total: ## Run all-target coverage with the 90% line gate
 	CARGO_INCREMENTAL=0 cargo llvm-cov --workspace --all-features --all-targets --locked --fail-under-lines 90 -- --test-threads=1

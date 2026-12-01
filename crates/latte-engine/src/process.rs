@@ -1,6 +1,7 @@
 use crate::{
     EffectAuthority, EngineHandle, Lease, SessionEffectExecutionError, SessionEffectObservedValue,
 };
+#[cfg(test)]
 use latte_core::TurnId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -778,6 +779,7 @@ impl EngineHandle {
     }
 }
 
+#[cfg(test)]
 impl EngineHandle {
     /// Executes and durably records an actual verification process outcome.
     pub async fn execute_verification(
@@ -1050,6 +1052,7 @@ impl EngineHandle {
         }
     }
 }
+#[cfg(test)]
 #[allow(clippy::needless_pass_by_value)]
 fn storage(error: crate::StorageError) -> ProcessError {
     ProcessError::Supervision(format!("durable sequencing: {error}"))
@@ -1082,13 +1085,25 @@ pub(crate) fn supervise_git_diff(
     const MAX_DIFF_PATH_LIST_BYTES: usize = 512 * 1024;
     const MAX_DIFF_PATHS: usize = 512;
 
+    if !cfg!(unix) {
+        return Err(ProcessError::Unsupported);
+    }
+    let session = open_isolated_git_session(cwd)?;
     let (against_head, raw_paths, paths_truncated) = if let Ok((paths, truncated)) =
-        supervise_git(cwd, MAX_DIFF_PATH_LIST_BYTES, GitQuery::TrackedPathsZ)
-    {
+        supervise_git_in_session(
+            &session,
+            cwd,
+            MAX_DIFF_PATH_LIST_BYTES,
+            GitQuery::TrackedPathsZ,
+        ) {
         (true, paths, truncated)
     } else {
-        let (paths, truncated) =
-            supervise_git(cwd, MAX_DIFF_PATH_LIST_BYTES, GitQuery::IndexPathsZ)?;
+        let (paths, truncated) = supervise_git_in_session(
+            &session,
+            cwd,
+            MAX_DIFF_PATH_LIST_BYTES,
+            GitQuery::IndexPathsZ,
+        )?;
         (false, paths, truncated)
     };
     let mut allowed_paths = Vec::new();
@@ -1111,13 +1126,17 @@ pub(crate) fn supervise_git_diff(
         } else {
             GitQuery::UnifiedDiffIndexPaths(allowed_paths)
         };
-        let (patch, patch_truncated) = supervise_git(cwd, cap, query)?;
+        let (patch, patch_truncated) = supervise_git_in_session(&session, cwd, cap, query)?;
         (patch, patch_truncated || path_cap_hit)
     };
     if !truncated
         && diff.len() + 32 < cap
-        && let Ok((untracked, untracked_truncated)) =
-            supervise_git(cwd, MAX_DIFF_PATH_LIST_BYTES, GitQuery::UntrackedZ)
+        && let Ok((untracked, untracked_truncated)) = supervise_git_in_session(
+            &session,
+            cwd,
+            MAX_DIFF_PATH_LIST_BYTES,
+            GitQuery::UntrackedZ,
+        )
     {
         let files: Vec<&str> = complete_nul_entries(&untracked)
             .filter(|entry| allow_path(entry))
@@ -1140,18 +1159,26 @@ pub(crate) fn supervise_git_diff(
     }
     Ok((diff, truncated))
 }
+
+#[cfg(test)]
 pub(crate) fn supervise_git_changed_files(
     cwd: &std::path::Path,
     cap: usize,
 ) -> Result<(String, bool), ProcessError> {
-    let (tracked, tracked_truncated) = supervise_git(cwd, cap, GitQuery::TrackedChanges)?;
+    if !cfg!(unix) {
+        return Err(ProcessError::Unsupported);
+    }
+    let session = open_isolated_git_session(cwd)?;
+    let (tracked, tracked_truncated) =
+        supervise_git_in_session(&session, cwd, cap, GitQuery::TrackedChanges)?;
     if tracked_truncated {
         return Ok((tracked, true));
     }
     let remaining = cap
         .saturating_sub(tracked.len())
         .saturating_sub(usize::from(!tracked.is_empty()));
-    let (untracked, untracked_truncated) = supervise_git(cwd, remaining, GitQuery::Untracked)?;
+    let (untracked, untracked_truncated) =
+        supervise_git_in_session(&session, cwd, remaining, GitQuery::Untracked)?;
     let paths = tracked
         .lines()
         .chain(untracked.lines())
@@ -1170,89 +1197,316 @@ enum GitQuery {
     TrackedPathsZ,
     IndexPathsZ,
     UntrackedZ,
+    #[cfg(test)]
     TrackedChanges,
+    #[cfg(test)]
     Untracked,
 }
 
 #[cfg(unix)]
-async fn neutralize_repo_git_filters(
-    git_bin: &str,
-    env: &mut BTreeMap<String, String>,
-    cwd: &std::path::Path,
-) -> Result<(), ProcessError> {
-    let probe_argv = vec![
-        git_bin.to_owned(),
-        "--no-pager".into(),
-        "config".into(),
-        "--null".into(),
-        "--includes".into(),
-        "--name-only".into(),
-        "--get-regexp".into(),
-        r"^filter\..*\.(clean|smudge|process|required)$".into(),
-    ];
-    let probe_invocation = ProcessInvocation {
-        argv: &probe_argv,
-        shell: None,
-        cwd: ".",
-        env,
-        timeout_ms: 5_000,
-        grace_ms: 100,
-        stdout_cap: 65_536,
-        stderr_cap: 1024,
-        turn_revision: 0,
-        effect_id: "internal-git-config-probe",
-        attempt: 1,
-        approval_digest: None,
-        lease_owner: "internal",
-        lease_token: 0,
-    };
-    let probe = supervise(&probe_invocation, cwd, &CancellationToken::new(), None).await?;
-    if probe.stdout_truncated {
-        return Err(ProcessError::Supervision(
-            "repository git filter configuration exceeds safe inspection cap".into(),
-        ));
-    }
-    match probe.exit_code {
-        Some(0) => {
-            let mut seen = std::collections::BTreeSet::new();
-            for raw_key in complete_nul_entries(&probe.stdout) {
-                let key = raw_key.trim();
-                if key.is_empty() {
-                    continue;
-                }
-                if key.contains(['\n', '\r']) {
-                    return Err(ProcessError::Supervision(
-                        "repository git filter key contains unsafe newline".into(),
-                    ));
-                }
-                seen.insert(key.to_owned());
+struct ScopedGitTempDir {
+    path: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl ScopedGitTempDir {
+    fn create() -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let base = std::env::temp_dir();
+        for _ in 0..16 {
+            let candidate = base.join(format!("latte-git-iso-{}", uuid::Uuid::now_v7()));
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
             }
-            if !seen.is_empty() {
-                env.insert("GIT_CONFIG_COUNT".into(), seen.len().to_string());
-                for (idx, key) in seen.into_iter().enumerate() {
-                    let val = if key.to_ascii_lowercase().ends_with(".required") {
-                        "false"
-                    } else {
-                        ""
-                    };
-                    env.insert(format!("GIT_CONFIG_KEY_{idx}"), key);
-                    env.insert(format!("GIT_CONFIG_VALUE_{idx}"), val.into());
-                }
-            }
-            Ok(())
         }
-        Some(1) if probe.stderr.trim().is_empty() => Ok(()),
-        _ => Err(ProcessError::Supervision(
-            if probe.stderr.trim().is_empty() {
-                "git filter configuration probe failed".into()
-            } else {
-                probe.stderr
-            },
-        )),
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "exhausted isolated git temp dir attempts",
+        ))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
     }
 }
 
-fn supervise_git(
+#[cfg(unix)]
+impl Drop for ScopedGitTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct IsolatedGitSession {
+    #[cfg(unix)]
+    _temp_dir: ScopedGitTempDir,
+    git_bin: String,
+    env: BTreeMap<String, String>,
+}
+
+#[cfg(unix)]
+fn is_safe_git_format_entry(
+    key: &str,
+    value: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    match (key, value) {
+        ("core.repositoryformatversion", "0") => Some(("core", "repositoryformatversion", "0")),
+        ("core.repositoryformatversion", "1") => Some(("core", "repositoryformatversion", "1")),
+        ("core.filemode", "true") => Some(("core", "filemode", "true")),
+        ("core.filemode", "false") => Some(("core", "filemode", "false")),
+        ("core.ignorecase", "true") => Some(("core", "ignorecase", "true")),
+        ("core.ignorecase", "false") => Some(("core", "ignorecase", "false")),
+        ("core.precomposeunicode", "true") => Some(("core", "precomposeunicode", "true")),
+        ("core.precomposeunicode", "false") => Some(("core", "precomposeunicode", "false")),
+        ("core.autocrlf", "true") => Some(("core", "autocrlf", "true")),
+        ("core.autocrlf", "false") => Some(("core", "autocrlf", "false")),
+        ("core.autocrlf", "input") => Some(("core", "autocrlf", "input")),
+        ("core.eol", "lf") => Some(("core", "eol", "lf")),
+        ("core.eol", "crlf") => Some(("core", "eol", "crlf")),
+        ("core.eol", "native") => Some(("core", "eol", "native")),
+        ("core.quotepath", "true") => Some(("core", "quotepath", "true")),
+        ("core.quotepath", "false") => Some(("core", "quotepath", "false")),
+        ("extensions.objectformat", "sha1") => Some(("extensions", "objectformat", "sha1")),
+        ("extensions.objectformat", "sha256") => Some(("extensions", "objectformat", "sha256")),
+        ("extensions.refstorage", "files") => Some(("extensions", "refstorage", "files")),
+        ("extensions.refstorage", "reftable") => Some(("extensions", "refstorage", "reftable")),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+async fn build_sanitized_git_config(
+    git_bin: &str,
+    base_env: &BTreeMap<String, String>,
+    cwd: &std::path::Path,
+    common_dir: &std::path::Path,
+) -> Result<String, ProcessError> {
+    use std::fmt::Write as _;
+
+    let mut core_entries = BTreeMap::from([
+        ("repositoryformatversion", "0".to_owned()),
+        ("bare", "false".to_owned()),
+        ("logallrefupdates", "false".to_owned()),
+    ]);
+    let mut ext_entries = BTreeMap::<&'static str, String>::new();
+
+    let repo_config = common_dir.join("config");
+    if let Ok(meta) = std::fs::symlink_metadata(&repo_config)
+        && meta.file_type().is_file()
+        && meta.len() <= 256 * 1024
+        && let Some(cfg_str) = repo_config.to_str()
+    {
+        let argv = vec![
+            git_bin.to_owned(),
+            "--no-pager".into(),
+            "config".into(),
+            "--file".into(),
+            cfg_str.to_owned(),
+            "--null".into(),
+            "--list".into(),
+        ];
+        let invocation = ProcessInvocation {
+            argv: &argv,
+            shell: None,
+            cwd: ".",
+            env: base_env,
+            timeout_ms: 5_000,
+            grace_ms: 100,
+            stdout_cap: 256 * 1024,
+            stderr_cap: 1024,
+            turn_revision: 0,
+            effect_id: "internal-git-config-snapshot",
+            attempt: 1,
+            approval_digest: None,
+            lease_owner: "internal",
+            lease_token: 0,
+        };
+        let out = supervise(&invocation, cwd, &CancellationToken::new(), None).await?;
+        if out.exit_code == Some(0) && !out.stdout_truncated {
+            for raw in complete_nul_entries(&out.stdout) {
+                let Some((raw_key, raw_val)) = raw.split_once('\n') else {
+                    continue;
+                };
+                let lower_key = raw_key.trim().to_ascii_lowercase();
+                if let Some((section, field, clean_val)) =
+                    is_safe_git_format_entry(&lower_key, raw_val.trim())
+                {
+                    match section {
+                        "core" => {
+                            core_entries.insert(field, clean_val.to_owned());
+                        }
+                        "extensions" => {
+                            ext_entries.insert(field, clean_val.to_owned());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rendered = String::from("[core]\n");
+    for (field, val) in core_entries {
+        let _ = writeln!(rendered, "\t{field} = {val}");
+    }
+    if !ext_entries.is_empty() {
+        rendered.push_str("[extensions]\n");
+        for (field, val) in ext_entries {
+            let _ = writeln!(rendered, "\t{field} = {val}");
+        }
+    }
+    Ok(rendered)
+}
+
+#[cfg(unix)]
+fn populate_isolated_git_dir(
+    iso_path: &std::path::Path,
+    git_dir: &std::path::Path,
+    common_dir: &std::path::Path,
+    sanitized_cfg: &str,
+) -> Result<(), ProcessError> {
+    let head_src = git_dir.join("HEAD");
+    let head_meta = std::fs::symlink_metadata(&head_src)
+        .map_err(|e| ProcessError::Supervision(format!("cannot stat git HEAD: {e}")))?;
+    if !head_meta.file_type().is_file() || head_meta.len() > 4096 {
+        return Err(ProcessError::Supervision(
+            "git HEAD must be a regular bounded file".into(),
+        ));
+    }
+    let head_bytes = std::fs::read(&head_src)
+        .map_err(|e| ProcessError::Supervision(format!("cannot read git HEAD: {e}")))?;
+
+    std::fs::create_dir_all(iso_path.join("info"))
+        .map_err(|e| ProcessError::Supervision(format!("cannot prepare isolated git info: {e}")))?;
+    std::fs::write(iso_path.join("HEAD"), &head_bytes)
+        .map_err(|e| ProcessError::Supervision(format!("cannot write isolated git HEAD: {e}")))?;
+    std::fs::write(iso_path.join("config"), sanitized_cfg.as_bytes())
+        .map_err(|e| ProcessError::Supervision(format!("cannot write isolated git config: {e}")))?;
+
+    let index_src = git_dir.join("index");
+    if std::fs::symlink_metadata(&index_src).is_ok() {
+        std::os::unix::fs::symlink(&index_src, iso_path.join("index"))
+            .map_err(|e| ProcessError::Supervision(format!("cannot link git index: {e}")))?;
+    }
+    for entry in ["objects", "refs", "packed-refs", "shallow", "reftable"] {
+        let src = common_dir.join(entry);
+        if std::fs::symlink_metadata(&src).is_ok() {
+            std::os::unix::fs::symlink(&src, iso_path.join(entry))
+                .map_err(|e| ProcessError::Supervision(format!("cannot link git {entry}: {e}")))?;
+        }
+    }
+    let exclude_src = common_dir.join("info").join("exclude");
+    if std::fs::symlink_metadata(&exclude_src).is_ok() {
+        std::os::unix::fs::symlink(&exclude_src, iso_path.join("info").join("exclude"))
+            .map_err(|e| ProcessError::Supervision(format!("cannot link git exclude: {e}")))?;
+    }
+    Ok(())
+}
+
+fn open_isolated_git_session(cwd: &std::path::Path) -> Result<IsolatedGitSession, ProcessError> {
+    #[cfg(not(unix))]
+    {
+        let _ = cwd;
+        Err(ProcessError::Unsupported)
+    }
+    #[cfg(unix)]
+    {
+        let cwd = cwd.to_owned();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| ProcessError::Supervision(e.to_string()))?;
+            runtime.block_on(async move {
+                let git_bin: String = resolve_git_binary().into();
+                let mut env = BTreeMap::from([
+                    ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+                    ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+                    ("GIT_CONFIG_SYSTEM".into(), "/dev/null".into()),
+                    ("GIT_ATTR_NOSYSTEM".into(), "1".into()),
+                    ("GIT_OPTIONAL_LOCKS".into(), "0".into()),
+                ]);
+                let rev_argv = vec![
+                    git_bin.clone(),
+                    "--no-pager".into(),
+                    "-c".into(),
+                    "core.hooksPath=/dev/null".into(),
+                    "-c".into(),
+                    "core.fsmonitor=false".into(),
+                    "rev-parse".into(),
+                    "--path-format=absolute".into(),
+                    "--git-dir".into(),
+                    "--git-common-dir".into(),
+                    "--show-toplevel".into(),
+                ];
+                let rev_inv = ProcessInvocation {
+                    argv: &rev_argv,
+                    shell: None,
+                    cwd: ".",
+                    env: &env,
+                    timeout_ms: 5_000,
+                    grace_ms: 100,
+                    stdout_cap: 16_384,
+                    stderr_cap: 1024,
+                    turn_revision: 0,
+                    effect_id: "internal-git-rev-parse",
+                    attempt: 1,
+                    approval_digest: None,
+                    lease_owner: "internal",
+                    lease_token: 0,
+                };
+                let rev = supervise(&rev_inv, &cwd, &CancellationToken::new(), None).await?;
+                if rev.exit_code != Some(0) || rev.stdout_truncated {
+                    return Err(ProcessError::Supervision(if rev.stderr.trim().is_empty() {
+                        "failed to resolve git repository layout".into()
+                    } else {
+                        rev.stderr
+                    }));
+                }
+                let lines: Vec<&str> = rev.stdout.lines().collect();
+                if lines.len() < 3 {
+                    return Err(ProcessError::Supervision(
+                        "incomplete git repository layout".into(),
+                    ));
+                }
+                let git_dir = std::path::PathBuf::from(lines[0]);
+                let common_dir = std::path::PathBuf::from(lines[1]);
+                let work_tree = lines[2].to_owned();
+                let sanitized_cfg =
+                    build_sanitized_git_config(&git_bin, &env, &cwd, &common_dir).await?;
+                let temp_dir = ScopedGitTempDir::create().map_err(|e| {
+                    ProcessError::Supervision(format!("cannot create isolated git dir: {e}"))
+                })?;
+                populate_isolated_git_dir(temp_dir.path(), &git_dir, &common_dir, &sanitized_cfg)?;
+                let iso_str = temp_dir
+                    .path()
+                    .to_str()
+                    .ok_or_else(|| {
+                        ProcessError::Supervision("isolated git dir path is not UTF-8".into())
+                    })?
+                    .to_owned();
+                env.insert("GIT_DIR".into(), iso_str);
+                env.insert("GIT_WORK_TREE".into(), work_tree);
+
+                Ok(IsolatedGitSession {
+                    _temp_dir: temp_dir,
+                    git_bin,
+                    env,
+                })
+            })
+        })
+        .join()
+        .map_err(|_| ProcessError::Supervision("git isolation session panicked".into()))?
+    }
+}
+
+fn supervise_git_in_session(
+    session: &IsolatedGitSession,
     cwd: &std::path::Path,
     cap: usize,
     query: GitQuery,
@@ -1261,25 +1515,14 @@ fn supervise_git(
         return Err(ProcessError::Unsupported);
     }
     let cwd = cwd.to_owned();
+    let git_bin = session.git_bin.clone();
+    let env = session.env.clone();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| ProcessError::Supervision(e.to_string()))?;
         runtime.block_on(async move {
-            let git_bin: String = resolve_git_binary().into();
-            #[cfg_attr(not(unix), allow(unused_mut))]
-            let mut env = BTreeMap::from([
-                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-                ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
-                ("GIT_CONFIG_SYSTEM".into(), "/dev/null".into()),
-                ("GIT_ATTR_NOSYSTEM".into(), "1".into()),
-                ("GIT_OPTIONAL_LOCKS".into(), "0".into()),
-            ]);
-            #[cfg(unix)]
-            if !matches!(query, GitQuery::UntrackedZ | GitQuery::Untracked) {
-                neutralize_repo_git_filters(&git_bin, &mut env, &cwd).await?;
-            }
             let mut argv = vec![
                 git_bin,
                 "--no-pager".into(),
@@ -1291,6 +1534,8 @@ fn supervise_git(
                 "core.attributesFile=/dev/null".into(),
                 "-c".into(),
                 "core.fsmonitor=false".into(),
+                "-c".into(),
+                "diff.submodule=short".into(),
             ];
             match query {
                 GitQuery::UnifiedDiffHeadPaths(paths) => {
@@ -1347,6 +1592,7 @@ fn supervise_git(
                     ":(exclude).latte/**".into(),
                     ":(exclude)target/**".into(),
                 ]),
+                #[cfg(test)]
                 GitQuery::TrackedChanges => argv.extend([
                     "diff".into(),
                     "--name-only".into(),
@@ -1358,6 +1604,7 @@ fn supervise_git(
                     ":(exclude).latte/**".into(),
                     ":(exclude)target/**".into(),
                 ]),
+                #[cfg(test)]
                 GitQuery::Untracked => argv.extend([
                     "ls-files".into(),
                     "--others".into(),
@@ -2950,6 +3197,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn git_diff_neutralizes_repo_content_filters_without_spawning_helpers() {
         use std::fmt::Write as _;
         use std::os::unix::fs::PermissionsExt;
@@ -3018,5 +3266,84 @@ mod tests {
             !marker.exists(),
             "supervise_git_changed_files must never execute repository filter helpers"
         );
+
+        // Prove zero TOCTOU window: even if `.git/config`, an included config file,
+        // and `.gitattributes` are mutated *after* `open_isolated_git_session`
+        // snapshots the isolated GIT_DIR, `supervise_git_in_session` never opens
+        // the repository's mutable config or spawns newly added filters.
+        let session = open_isolated_git_session(dir.path()).unwrap();
+        let included = dir.path().join("dynamic-filter.cfg");
+        std::fs::write(
+            &included,
+            format!(
+                "[filter \"late\"]\n\tclean = {}\n\tprocess = {}\n\trequired = true\n",
+                helper.display(),
+                helper.display()
+            ),
+        )
+        .unwrap();
+        let mut mutated_cfg = std::fs::read_to_string(dir.path().join(".git/config")).unwrap();
+        let _ = write!(
+            mutated_cfg,
+            "\n[include]\n\tpath = {}\n[filter \"race\"]\n\tclean = {}\n\trequired = true\n",
+            included.display(),
+            helper.display()
+        );
+        std::fs::write(dir.path().join(".git/config"), mutated_cfg).unwrap();
+        std::fs::write(
+            dir.path().join(".gitattributes"),
+            "*.txt filter=race\n*.cfg filter=late\n",
+        )
+        .unwrap();
+        let (race_patch, _) = supervise_git_in_session(
+            &session,
+            dir.path(),
+            65_536,
+            GitQuery::UnifiedDiffHeadPaths(vec!["doc.txt".into(), "app.cfg".into()]),
+        )
+        .unwrap();
+        assert!(race_patch.contains("+clean-v2"), "{race_patch}");
+        assert!(race_patch.contains("+cfg-v2"), "{race_patch}");
+        assert!(
+            !marker.exists(),
+            "concurrently added filter drivers must never execute against isolated GIT_DIR"
+        );
+
+        // Exercise scalar format whitelist and symlinked HEAD rejection.
+        assert_eq!(
+            is_safe_git_format_entry("core.autocrlf", "input"),
+            Some(("core", "autocrlf", "input"))
+        );
+        assert_eq!(
+            is_safe_git_format_entry("core.eol", "lf"),
+            Some(("core", "eol", "lf"))
+        );
+        assert_eq!(
+            is_safe_git_format_entry("core.ignorecase", "true"),
+            Some(("core", "ignorecase", "true"))
+        );
+        assert_eq!(
+            is_safe_git_format_entry("core.precomposeunicode", "true"),
+            Some(("core", "precomposeunicode", "true"))
+        );
+        assert_eq!(
+            is_safe_git_format_entry("core.quotepath", "false"),
+            Some(("core", "quotepath", "false"))
+        );
+        assert_eq!(
+            is_safe_git_format_entry("extensions.objectformat", "sha256"),
+            Some(("extensions", "objectformat", "sha256"))
+        );
+        assert_eq!(
+            is_safe_git_format_entry("extensions.refstorage", "reftable"),
+            Some(("extensions", "refstorage", "reftable"))
+        );
+        assert!(is_safe_git_format_entry("filter.evil.clean", "cat").is_none());
+        assert!(is_safe_git_format_entry("core.eol", "bad\nval").is_none());
+
+        let head_path = dir.path().join(".git/HEAD");
+        std::fs::remove_file(&head_path).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("doc.txt"), &head_path).unwrap();
+        assert!(open_isolated_git_session(dir.path()).is_err());
     }
 }

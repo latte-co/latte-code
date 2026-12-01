@@ -14,11 +14,12 @@ use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
 use latte_core::{
-    ContextUsage, EffectId, FailureCode, SessionEvent, SessionEventEnvelope, SessionId,
-    SessionLifecycle, SessionPendingRequest, SessionSnapshot, SessionSummary,
-    SessionTransientProgress, SessionTurnStatus, SessionTurnSummary, TranscriptEntry,
-    TranscriptKind, TurnId, redact_session_text,
+    ContextUsage, EffectId, FailureCode, SessionId, SessionLifecycle, SessionPendingRequest,
+    SessionSnapshot, SessionSummary, SessionTransientProgress, SessionTurnStatus,
+    SessionTurnSummary, TranscriptEntry, TranscriptKind, TurnId, redact_session_text,
 };
+#[cfg(test)]
+use latte_core::{SessionEvent, SessionEventEnvelope};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -148,6 +149,7 @@ pub enum SessionUiInput {
         query: Option<String>,
     },
     SessionOpened(Box<SessionSnapshot>),
+    #[cfg(test)]
     Event(SessionEventEnvelope),
     Progress(SessionTransientProgress),
     Lagged,
@@ -189,6 +191,7 @@ pub enum SessionUiInput {
         change_id: u64,
         session_id: SessionId,
         mode: latte_core::PermissionMode,
+        permission_mode_version: u64,
     },
     Tick,
     /// Read-only next-request context usage refreshed alongside a snapshot
@@ -225,7 +228,7 @@ pub enum SessionUiFeedback {
         change_id: u64,
         session_id: SessionId,
         mode: latte_core::PermissionMode,
-        result: Result<(), String>,
+        result: Result<u64, String>,
     },
     Command(Result<String, String>),
     Compaction(Result<String, String>),
@@ -288,7 +291,7 @@ impl SessionUiFeedback {
         change_id: u64,
         session_id: SessionId,
         mode: latte_core::PermissionMode,
-        result: Result<(), String>,
+        result: Result<u64, String>,
     ) -> Self {
         Self::PermissionModeResult {
             change_id,
@@ -317,11 +320,13 @@ pub enum SessionUiAction {
         submission_id: u64,
         session_id: SessionId,
         expected_session_revision: u64,
+        expected_permission_mode: Option<latte_core::PermissionMode>,
         prompt: String,
     },
     QueueFollowUp {
         submission_id: u64,
         session_id: SessionId,
+        expected_permission_mode: Option<latte_core::PermissionMode>,
         prompt: String,
     },
     Cancel {
@@ -375,6 +380,7 @@ pub enum SessionUiAction {
     SetPermissionMode {
         change_id: u64,
         session_id: Option<SessionId>,
+        expected_permission_mode_version: Option<u64>,
         mode: latte_core::PermissionMode,
     },
     RefreshSnapshots,
@@ -530,11 +536,16 @@ pub struct SessionUiModel {
     pub size: (u16, u16),
     /// At most one local queued composer submission, dispatched only after a
     /// freshly loaded completed/ready snapshot.
+    #[cfg(test)]
     pub queued_follow_up: Option<String>,
     /// Locally projected user message retained until a matching durable user
     /// transcript entry arrives. While present the composer is intentionally
     /// locked, preventing duplicate Enter dispatches.
     pub pending_submission: Option<PendingSubmission>,
+    /// Prompt held locally until an in-flight permission-mode change for the
+    /// same session is durably confirmed by the server. If the mode update
+    /// fails, the prompt is restored to the composer without ever being sent.
+    gated_permission_submission: Option<(SessionId, String)>,
     /// A next-message text displaced while an earlier submission is restored
     /// after a persistence failure. It returns to the composer after the
     /// restored submission is durably accepted, so eager typing is never lost.
@@ -624,8 +635,10 @@ impl Default for SessionUiModel {
             navigation_index: 0,
             expanded_actions: BTreeSet::new(),
             size: (80, 24),
+            #[cfg(test)]
             queued_follow_up: None,
             pending_submission: None,
+            gated_permission_submission: None,
             deferred_composer_text: None,
             pending_input_submission: None,
             pending_model_switch: None,
@@ -785,6 +798,7 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             reconcile_pending_input_submission(model);
             reconcile_pending_model_switch(model);
             finalize_failed_submissions_after_snapshot(model);
+            #[cfg(test)]
             restore_stranded_follow_up(model);
             synchronize_input_target(model);
             sync_selected_permission_mode(model);
@@ -801,11 +815,24 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             {
                 model.reconciliation_confirmation = None;
             }
+            #[cfg(test)]
             if model.queued_follow_up.is_some()
-                && let Some((session_id, expected_session_revision)) = model
-                    .selected_session()
-                    .filter(|session| session.lifecycle == SessionLifecycle::Ready)
-                    .map(|session| (session.session_id, session.session_revision))
+                && let Some((session_id, expected_session_revision, expected_permission_mode)) =
+                    model
+                        .selected_session()
+                        .filter(|session| {
+                            session.lifecycle == SessionLifecycle::Ready
+                                && model
+                                    .pending_permission_mode
+                                    .is_none_or(|pending| pending.session_id != session.session_id)
+                        })
+                        .map(|session| {
+                            (
+                                session.session_id,
+                                session.session_revision,
+                                session.permission_mode,
+                            )
+                        })
                 && let Some(submission_id) = model
                     .pending_submission
                     .as_ref()
@@ -816,6 +843,7 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                     submission_id,
                     session_id,
                     expected_session_revision,
+                    expected_permission_mode: Some(expected_permission_mode),
                     prompt,
                 }];
             }
@@ -900,6 +928,7 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             reconcile_pending_input_submission(model);
             reconcile_pending_model_switch(model);
             finalize_failed_submissions_after_snapshot(model);
+            #[cfg(test)]
             restore_stranded_follow_up(model);
             synchronize_input_target(model);
             sync_selected_permission_mode(model);
@@ -907,6 +936,7 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
         SessionUiInput::ContextUsage { session_id, usage } => {
             model.context_usage = Some((session_id, *usage));
         }
+        #[cfg(test)]
         SessionUiInput::Event(event) => {
             let Some(session) = model
                 .sessions
@@ -998,6 +1028,7 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             change_id,
             session_id,
             mode,
+            permission_mode_version,
         } => {
             if change_id <= model.last_settled_permission_mode_id {
                 return vec![SessionUiAction::RefreshSnapshots];
@@ -1008,6 +1039,14 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             {
                 model.last_settled_permission_mode_id = change_id;
                 pending.rollback = mode;
+                if let Some(session) = model
+                    .sessions
+                    .iter_mut()
+                    .find(|session| session.session_id == session_id)
+                {
+                    session.permission_mode = mode;
+                    session.permission_mode_version = permission_mode_version;
+                }
                 return Vec::new();
             }
             if model
@@ -1026,8 +1065,55 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                 .find(|session| session.session_id == session_id)
             {
                 session.permission_mode = mode;
+                session.permission_mode_version = permission_mode_version;
             }
             sync_selected_permission_mode(model);
+            if model
+                .selected_session()
+                .is_some_and(|session| session.session_id == session_id)
+            {
+                set_notice(
+                    model,
+                    format!("Permission mode set to {}", mode.card_label()),
+                );
+            }
+            if model
+                .gated_permission_submission
+                .as_ref()
+                .is_some_and(|(gated_session, _)| *gated_session == session_id)
+                && let Some((_, prompt)) = model.gated_permission_submission.take()
+            {
+                return dispatch_confirmed_session_submission(model, session_id, prompt);
+            }
+            #[cfg(test)]
+            if model.queued_follow_up.is_some()
+                && let Some((ready_id, expected_session_revision, expected_permission_mode)) = model
+                    .selected_session()
+                    .filter(|session| {
+                        session.session_id == session_id
+                            && session.lifecycle == SessionLifecycle::Ready
+                    })
+                    .map(|session| {
+                        (
+                            session.session_id,
+                            session.session_revision,
+                            session.permission_mode,
+                        )
+                    })
+                && let Some(submission_id) = model
+                    .pending_submission
+                    .as_ref()
+                    .map(|submission| submission.submission_id)
+            {
+                let prompt = model.queued_follow_up.take().unwrap_or_default();
+                return vec![SessionUiAction::FollowUp {
+                    submission_id,
+                    session_id: ready_id,
+                    expected_session_revision,
+                    expected_permission_mode: Some(expected_permission_mode),
+                    prompt,
+                }];
+            }
         }
         SessionUiInput::PermissionModeError {
             change_id,
@@ -1049,7 +1135,21 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                 session.permission_mode = pending.rollback;
             }
             sync_selected_permission_mode(model);
-            let notice = format!("Permission mode rejected: {error}");
+            let notice = if model
+                .gated_permission_submission
+                .as_ref()
+                .is_some_and(|(gated_session, _)| *gated_session == session_id)
+                && let Some((_, prompt)) = model.gated_permission_submission.take()
+            {
+                if !model.composer.is_empty() {
+                    model.deferred_composer_text = Some(std::mem::take(&mut model.composer));
+                }
+                model.composer = prompt;
+                model.composer_tail_offset = 0;
+                format!("Permission mode rejected: {error}; prompt not sent")
+            } else {
+                format!("Permission mode rejected: {error}")
+            };
             model.status.clone_from(&notice);
             model.command_notice = Some(notice);
             return vec![SessionUiAction::RefreshSnapshots];
@@ -1258,11 +1358,13 @@ fn reduce_key_at(model: &mut SessionUiModel, key: KeyEvent, now: Instant) -> Vec
                     } else {
                         latte_core::PermissionMode::AutoEdit
                     };
-                    let change_id = set_model_permission_mode(model, next_mode);
+                    let (change_id, expected_permission_mode_version) =
+                        set_model_permission_mode(model, next_mode);
                     return vec![
                         SessionUiAction::SetPermissionMode {
                             change_id,
                             session_id: Some(session.session_id),
+                            expected_permission_mode_version,
                             mode: next_mode,
                         },
                         SessionUiAction::ResolvePermission {
@@ -1366,10 +1468,14 @@ fn command_context(model: &SessionUiModel) -> CommandContext {
         lifecycle: session.map(|value| value.lifecycle),
         has_active_turn: session.is_some_and(|value| value.active_turn_id.is_some()),
         has_pending_request: session.is_some_and(|value| value.pending.is_some()),
-        has_pending_submission: model.pending_submission.is_some(),
+        has_pending_submission: model.pending_submission.is_some()
+            || model.gated_permission_submission.is_some(),
         has_pending_model_switch: model.pending_model_switch.is_some(),
         has_pending_compaction: model.pending_compaction.is_some(),
+        #[cfg(test)]
         has_queued_follow_up: model.queued_follow_up.is_some(),
+        #[cfg(not(test))]
+        has_queued_follow_up: false,
     }
 }
 
@@ -1770,15 +1876,24 @@ fn dispatch_builtin(
                 };
                 parsed
             };
-            let change_id = set_model_permission_mode(model, next_mode);
+            let (change_id, expected_permission_mode_version) =
+                set_model_permission_mode(model, next_mode);
             let session_id = model.selected_session().map(|session| session.session_id);
-            set_notice(
-                model,
-                format!("Permission mode set to {}", next_mode.card_label()),
-            );
+            if session_id.is_some() {
+                set_notice(
+                    model,
+                    format!("Updating permission mode to {}…", next_mode.card_label()),
+                );
+            } else {
+                set_notice(
+                    model,
+                    format!("Permission mode set to {}", next_mode.card_label()),
+                );
+            }
             vec![SessionUiAction::SetPermissionMode {
                 change_id,
                 session_id,
+                expected_permission_mode_version,
                 mode: next_mode,
             }]
         }
@@ -1801,13 +1916,24 @@ fn sync_selected_permission_mode(model: &mut SessionUiModel) {
     }
 }
 
-fn set_model_permission_mode(model: &mut SessionUiModel, mode: latte_core::PermissionMode) -> u64 {
+fn set_model_permission_mode(
+    model: &mut SessionUiModel,
+    mode: latte_core::PermissionMode,
+) -> (u64, Option<u64>) {
     let change_id = model.next_permission_mode_id;
     model.next_permission_mode_id = model.next_permission_mode_id.saturating_add(1);
-    if let Some(session_id) = model.selected_session().map(|session| session.session_id) {
+    if let Some((session_id, authoritative_mode, authoritative_version)) =
+        model.selected_session().map(|session| {
+            (
+                session.session_id,
+                session.permission_mode,
+                session.permission_mode_version,
+            )
+        })
+    {
         let rollback = match model.pending_permission_mode {
             Some(pending) if pending.session_id == session_id => pending.rollback,
-            _ => model.permission_mode,
+            _ => authoritative_mode,
         };
         model.pending_permission_mode = Some(PendingPermissionMode {
             change_id,
@@ -1815,22 +1941,16 @@ fn set_model_permission_mode(model: &mut SessionUiModel, mode: latte_core::Permi
             target: mode,
             rollback,
         });
-        if let Some(session) = model
-            .sessions
-            .iter_mut()
-            .find(|session| session.session_id == session_id)
-        {
-            session.permission_mode = mode;
-        }
         model.permission_mode = mode;
+        (change_id, Some(authoritative_version))
     } else {
         model.draft_permission_mode = mode;
         model.permission_mode = mode;
         if let Some(startup) = model.startup.as_mut() {
             startup.permission_mode = mode;
         }
+        (change_id, None)
     }
-    change_id
 }
 
 fn selected_session_action(
@@ -1881,15 +2001,24 @@ fn reduce_composer_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<Session
         }
         KeyCode::BackTab => {
             let next_mode = model.permission_mode.next();
-            let change_id = set_model_permission_mode(model, next_mode);
+            let (change_id, expected_permission_mode_version) =
+                set_model_permission_mode(model, next_mode);
             let session_id = model.selected_session().map(|session| session.session_id);
-            set_notice(
-                model,
-                format!("Permission mode: {}", next_mode.card_label()),
-            );
+            if session_id.is_some() {
+                set_notice(
+                    model,
+                    format!("Updating permission mode to {}…", next_mode.card_label()),
+                );
+            } else {
+                set_notice(
+                    model,
+                    format!("Permission mode: {}", next_mode.card_label()),
+                );
+            }
             return vec![SessionUiAction::SetPermissionMode {
                 change_id,
                 session_id,
+                expected_permission_mode_version,
                 mode: next_mode,
             }];
         }
@@ -1904,7 +2033,8 @@ fn reduce_composer_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<Session
         KeyCode::F(5) | KeyCode::Enter
             if is_submit(key)
                 && model.authority_enabled()
-                && (model.pending_submission.is_none()
+                && ((model.pending_submission.is_none()
+                    && model.gated_permission_submission.is_none())
                     || model.composer.trim_start().starts_with('/')) =>
         {
             return submit_composer(model);
@@ -2419,7 +2549,7 @@ fn submit_composer(model: &mut SessionUiModel) -> Vec<SessionUiAction> {
     if let Some(actions) = submit_slash_candidate(model) {
         return actions;
     }
-    if model.pending_submission.is_some() {
+    if model.pending_submission.is_some() || model.gated_permission_submission.is_some() {
         return Vec::new();
     }
     model.command_notice = None;
@@ -2450,6 +2580,61 @@ fn submit_composer(model: &mut SessionUiModel) -> Vec<SessionUiAction> {
         }
         model.history.push(prompt.clone());
     }
+    if let Some(session_id) = model.selected_session().map(|session| session.session_id)
+        && let Some(pending_mode) = model.pending_permission_mode
+        && pending_mode.session_id == session_id
+    {
+        model.gated_permission_submission = Some((session_id, prompt));
+        model.submission_error = None;
+        set_notice(
+            model,
+            format!(
+                "Waiting for {} confirmation before sending…",
+                pending_mode.target.card_label()
+            ),
+        );
+        return Vec::new();
+    }
+    dispatch_prompt_submission_now(model, prompt)
+}
+
+fn dispatch_confirmed_session_submission(
+    model: &mut SessionUiModel,
+    session_id: SessionId,
+    prompt: String,
+) -> Vec<SessionUiAction> {
+    let runnable = model.selected_session().is_some_and(|session| {
+        #[cfg(test)]
+        let queue_free = model.queued_follow_up.is_none();
+        #[cfg(not(test))]
+        let queue_free = true;
+        session.session_id == session_id
+            && (session.lifecycle == SessionLifecycle::Ready
+                || (session.lifecycle == SessionLifecycle::Running
+                    && session.active_turn_id.is_some()
+                    && session.pending.is_none()
+                    && queue_free))
+    });
+    if !runnable || model.pending_submission.is_some() {
+        if !model.composer.is_empty() {
+            model.deferred_composer_text = Some(std::mem::take(&mut model.composer));
+        }
+        model.composer = prompt;
+        model.composer_tail_offset = 0;
+        set_notice(
+            model,
+            "Session state changed while updating permission mode; prompt restored",
+        );
+        return Vec::new();
+    }
+    model.command_notice = None;
+    dispatch_prompt_submission_now(model, prompt)
+}
+
+fn dispatch_prompt_submission_now(
+    model: &mut SessionUiModel,
+    prompt: String,
+) -> Vec<SessionUiAction> {
     let submission_id = model.next_submission_id;
     model.next_submission_id = model.next_submission_id.saturating_add(1);
     let (session_id, after_sequence) = model.selected_session().map_or((None, 0), |session| {
@@ -2496,6 +2681,7 @@ fn submit_composer(model: &mut SessionUiModel) -> Vec<SessionUiAction> {
                 submission_id,
                 session_id: session.session_id,
                 expected_session_revision: session.session_revision,
+                expected_permission_mode: Some(session.permission_mode),
                 prompt,
             }]
         }
@@ -2503,13 +2689,24 @@ fn submit_composer(model: &mut SessionUiModel) -> Vec<SessionUiAction> {
             if session.lifecycle == SessionLifecycle::Running
                 && session.active_turn_id.is_some()
                 && session.pending.is_none()
-                && model.queued_follow_up.is_none() =>
+                && {
+                    #[cfg(test)]
+                    {
+                        model.queued_follow_up.is_none()
+                    }
+                    #[cfg(not(test))]
+                    {
+                        true
+                    }
+                } =>
         {
             let session_id = session.session_id;
+            let expected_permission_mode = Some(session.permission_mode);
             model.status = "Follow-up queued behind the active turn".into();
             vec![SessionUiAction::QueueFollowUp {
                 submission_id,
                 session_id,
+                expected_permission_mode,
                 prompt,
             }]
         }
@@ -2540,7 +2737,10 @@ fn reconcile_pending_submission(model: &mut SessionUiModel) {
     });
     if durable {
         model.pending_submission = None;
-        model.queued_follow_up = None;
+        #[cfg(test)]
+        {
+            model.queued_follow_up = None;
+        }
         model.submission_error = None;
         model.submission_refresh.composer = false;
         if model.composer.is_empty()
@@ -2561,7 +2761,10 @@ fn restore_pending_submission(model: &mut SessionUiModel) {
     let Some(pending) = model.pending_submission.take() else {
         return;
     };
-    model.queued_follow_up = None;
+    #[cfg(test)]
+    {
+        model.queued_follow_up = None;
+    }
     if !model.composer.is_empty() {
         model.deferred_composer_text = Some(std::mem::take(&mut model.composer));
     }
@@ -2646,6 +2849,7 @@ fn finalize_failed_submissions_after_snapshot(model: &mut SessionUiModel) {
     }
 }
 
+#[cfg(test)]
 fn restore_stranded_follow_up(model: &mut SessionUiModel) {
     let stranded = model.queued_follow_up.is_some()
         && model.pending_submission.is_some()
@@ -5909,13 +6113,14 @@ fn drain_runtime_updates(
                 change_id,
                 session_id,
                 mode,
-                result: Ok(()),
+                result: Ok(permission_mode_version),
             } => reduce(
                 model,
                 SessionUiInput::PermissionModeCompleted {
                     change_id,
                     session_id,
                     mode,
+                    permission_mode_version,
                 },
             ),
             SessionUiFeedback::PermissionModeResult {
@@ -6096,6 +6301,7 @@ mod tests {
             sequence: 1,
             lifecycle,
             permission_mode: latte_core::PermissionMode::Ask,
+            permission_mode_version: 0,
             binding: SessionProviderBinding {
                 binding_version: 1,
                 provider_name: "p".into(),
@@ -10208,6 +10414,7 @@ mod tests {
                 submission_id: 41,
                 session_id,
                 expected_session_revision: 9,
+                expected_permission_mode: Some(latte_core::PermissionMode::Ask),
                 prompt: "continue from durable state".into(),
             }]
         );
@@ -12525,6 +12732,7 @@ mod tests {
             vec![SessionUiAction::SetPermissionMode {
                 change_id: 1,
                 session_id: None,
+                expected_permission_mode_version: None,
                 mode: latte_core::PermissionMode::AutoEdit,
             }]
         );
@@ -12534,6 +12742,7 @@ mod tests {
             vec![SessionUiAction::SetPermissionMode {
                 change_id: 2,
                 session_id: None,
+                expected_permission_mode_version: None,
                 mode: latte_core::PermissionMode::FullAuto,
             }]
         );
@@ -12581,6 +12790,7 @@ mod tests {
                 SessionUiAction::SetPermissionMode {
                     change_id: 1,
                     session_id: Some(perm_session.session_id),
+                    expected_permission_mode_version: Some(0),
                     mode: latte_core::PermissionMode::AutoEdit,
                 },
                 SessionUiAction::ResolvePermission {
@@ -12677,6 +12887,7 @@ mod tests {
             vec![SessionUiAction::SetPermissionMode {
                 change_id: 1,
                 session_id: Some(sess_b.session_id),
+                expected_permission_mode_version: Some(0),
                 mode: latte_core::PermissionMode::AutoEdit,
             }]
         );
@@ -12714,6 +12925,7 @@ mod tests {
             vec![SessionUiAction::SetPermissionMode {
                 change_id: 3,
                 session_id: Some(sess_b.session_id),
+                expected_permission_mode_version: Some(0),
                 mode: latte_core::PermissionMode::FullAuto,
             }]
         );
@@ -12736,7 +12948,7 @@ mod tests {
             3,
             sess_b.session_id,
             latte_core::PermissionMode::FullAuto,
-            Ok(()),
+            Ok(1),
         ))
         .unwrap();
         tx.send(SessionUiFeedback::permission_mode(
@@ -12759,7 +12971,7 @@ mod tests {
             4,
             sess_b.session_id,
             latte_core::PermissionMode::Ask,
-            Ok(()),
+            Ok(2),
         ))
         .unwrap();
         tx.send(SessionUiFeedback::permission_mode(
@@ -12774,6 +12986,80 @@ mod tests {
             mode_model.permission_mode,
             latte_core::PermissionMode::Ask,
             "earlier settled generation updates rollback baseline for subsequent failure"
+        );
+
+        // Case 4: Downgrade gating — switching FullAuto -> Ask and immediately pressing Enter
+        // holds the prompt until the server confirms Ask, and aborts + restores on failure!
+        sess_a.permission_mode_version = 7;
+        let mut gate_model = SessionUiModel::default();
+        reduce(
+            &mut gate_model,
+            SessionUiInput::Snapshot(vec![sess_a.clone()]),
+        );
+        gate_model.composer = "/mode ask".into();
+        let downgrade = reduce(&mut gate_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            downgrade,
+            vec![SessionUiAction::SetPermissionMode {
+                change_id: 1,
+                session_id: Some(sess_a.session_id),
+                expected_permission_mode_version: Some(7),
+                mode: latte_core::PermissionMode::Ask,
+            }]
+        );
+        assert!(
+            gate_model
+                .command_notice
+                .as_deref()
+                .unwrap()
+                .contains("Updating permission mode to Ask"),
+            "must not claim mode is already set before server confirmation"
+        );
+        gate_model.composer = "run sensitive task".into();
+        let held = reduce(&mut gate_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            held.is_empty(),
+            "prompt submitted while downgrade is pending must be held until server confirmation"
+        );
+        assert!(gate_model.composer.is_empty());
+
+        // 4a: When the downgrade FAILS, the prompt is NEVER sent and is restored to composer!
+        let mut fail_model = gate_model.clone();
+        let fail_actions = reduce(
+            &mut fail_model,
+            SessionUiInput::PermissionModeError {
+                change_id: 1,
+                session_id: sess_a.session_id,
+                error: "409 stale permission mode update".into(),
+            },
+        );
+        assert_eq!(fail_actions, vec![SessionUiAction::RefreshSnapshots]);
+        assert_eq!(
+            fail_model.permission_mode,
+            latte_core::PermissionMode::FullAuto
+        );
+        assert_eq!(fail_model.composer, "run sensitive task");
+        assert!(fail_model.pending_submission.is_none());
+
+        // 4b: When the downgrade SUCCEEDS, the held prompt dispatches immediately under Ask!
+        let ok_actions = reduce(
+            &mut gate_model,
+            SessionUiInput::PermissionModeCompleted {
+                change_id: 1,
+                session_id: sess_a.session_id,
+                mode: latte_core::PermissionMode::Ask,
+                permission_mode_version: 8,
+            },
+        );
+        assert_eq!(
+            ok_actions,
+            vec![SessionUiAction::FollowUp {
+                submission_id: 1,
+                session_id: sess_a.session_id,
+                expected_session_revision: sess_a.session_revision,
+                expected_permission_mode: Some(latte_core::PermissionMode::Ask),
+                prompt: "run sensitive task".into(),
+            }]
         );
     }
 }

@@ -23,7 +23,7 @@ pub const REVERSE_TO_SCHEMA_12_SQL: &str = r"
     PRAGMA legacy_alter_table=OFF;
     -- Undo schema 16 first.
     ALTER TABLE sessions DROP COLUMN permission_mode;
-    ALTER TABLE sessions DROP COLUMN permission_mode_seq;
+    ALTER TABLE sessions DROP COLUMN permission_mode_version;
     ALTER TABLE sessions DROP COLUMN create_command_id;
     ALTER TABLE sessions DROP COLUMN create_command_digest;
     ALTER TABLE turn_baselines DROP COLUMN captured;
@@ -248,7 +248,7 @@ pub fn preserve_coverage_profiles(command: &mut Command) {
     if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
         command.env(
             "LLVM_PROFILE_FILE",
-            profile.replace(".profraw", "-%p.profraw"),
+            profile.replace(".profraw", "-child-%p.profraw"),
         );
     }
 }

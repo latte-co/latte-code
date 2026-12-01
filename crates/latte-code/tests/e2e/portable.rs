@@ -15786,19 +15786,26 @@ fn final_binary_sequenced_permission_mode_tail_repaired_rounds_http_date_and_leg
         .to_owned();
     let perm_rev = boot_json["data"]["session"]["revision"].as_u64().unwrap();
 
-    let (st_ask, _) = perm_srv.request(
+    let (st_ask, ask_body) = perm_srv.request(
         "POST",
         &format!("/v1/sessions/{perm_sid}/permission-mode"),
         Some(&perm_srv.token),
-        Some(&serde_json::json!({ "permission_mode": "ask", "sequence": 200 })),
+        Some(&serde_json::json!({
+            "permission_mode": "ask",
+            "expected_permission_mode_version": 0
+        })),
         &[],
     );
-    assert_eq!(st_ask, 200);
+    assert_eq!(st_ask, 200, "{ask_body}");
+    assert_eq!(ask_body["permission_mode_version"], 1);
     let (st_stale_full, stale_body) = perm_srv.request(
         "POST",
         &format!("/v1/sessions/{perm_sid}/permission-mode"),
         Some(&perm_srv.token),
-        Some(&serde_json::json!({ "permission_mode": "full_auto", "sequence": 100 })),
+        Some(&serde_json::json!({
+            "permission_mode": "full_auto",
+            "expected_permission_mode_version": 0
+        })),
         &[],
     );
     assert_eq!(st_stale_full, 409, "{stale_body}");
@@ -17176,7 +17183,10 @@ fn final_binary_materializing_promotion_abort_projection_compaction_and_provider
         "POST",
         "/v1/sessions/01900000-0000-7000-8000-000000009999/permission-mode",
         Some(&http_srv.token),
-        Some(&serde_json::json!({ "permission_mode": "ask", "sequence": 1 })),
+        Some(&serde_json::json!({
+            "permission_mode": "ask",
+            "expected_permission_mode_version": 0
+        })),
         &[],
     );
     assert_eq!(pm_404_st, 404);
@@ -17818,20 +17828,27 @@ data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"inpu
             st == 200 && b["snapshot"]["lifecycle"] == "reconciliation_required"
         }
     ));
-    // Stale `permission-mode` sequence (`http.rs:1028` -> `409`) and invalid UUID (`400`):
-    let (pm_ok_st, _) = swap_srv.request(
+    // Stale `permission-mode` version CAS (`http.rs` -> `409`) and invalid UUID (`400`):
+    let (pm_ok_st, pm_ok_body) = swap_srv.request(
         "POST",
         &format!("/v1/sessions/{swap_sid}/permission-mode"),
         Some(&swap_srv.token),
-        Some(&serde_json::json!({ "permission_mode": "auto_edit", "sequence": 20 })),
+        Some(&serde_json::json!({
+            "permission_mode": "auto_edit",
+            "expected_permission_mode_version": 0
+        })),
         &[],
     );
     assert_eq!(pm_ok_st, 200);
+    assert_eq!(pm_ok_body["permission_mode_version"], 1);
     let (pm_stale_st, _) = swap_srv.request(
         "POST",
         &format!("/v1/sessions/{swap_sid}/permission-mode"),
         Some(&swap_srv.token),
-        Some(&serde_json::json!({ "permission_mode": "full_auto", "sequence": 10 })),
+        Some(&serde_json::json!({
+            "permission_mode": "full_auto",
+            "expected_permission_mode_version": 0
+        })),
         &[],
     );
     assert_eq!(pm_stale_st, 409);
@@ -17839,7 +17856,10 @@ data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"inpu
         "POST",
         "/v1/sessions/not-a-uuid/permission-mode",
         Some(&swap_srv.token),
-        Some(&serde_json::json!({ "permission_mode": "ask", "sequence": 30 })),
+        Some(&serde_json::json!({
+            "permission_mode": "ask",
+            "expected_permission_mode_version": 1
+        })),
         &[],
     );
     assert_eq!(pm_bad_id, 400);

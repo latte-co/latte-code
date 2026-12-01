@@ -712,12 +712,16 @@ fn tui_session_lookup_distinguishes_duplicate_missing_and_foreign_catalog_entrie
         let stale = local_engine
             .acquire_session_lease(session_id, now, 1)
             .unwrap();
+        let create_cmd =
+            latte_core::SessionCommandId::from_uuid(SystemIdSource::default().next_uuid_v7());
         local_engine
-            .create_started_session_v2_snapshot(
+            .create_started_session_v2_with_mode(
+                &create_cmd,
                 session_id,
                 turn_id,
                 session_boundary_binding(),
                 "duplicate session title",
+                None,
                 &stale,
                 now,
                 None,
@@ -742,12 +746,16 @@ fn tui_session_lookup_distinguishes_duplicate_missing_and_foreign_catalog_entrie
         .acquire_session_lease(foreign_session_id, foreign_now, 1)
         .unwrap();
     let foreign_turn_id = TurnId::from_uuid(SystemIdSource::default().next_uuid_v7());
+    let foreign_cmd =
+        latte_core::SessionCommandId::from_uuid(SystemIdSource::default().next_uuid_v7());
     foreign_engine
-        .create_started_session_v2_snapshot(
+        .create_started_session_v2_with_mode(
+            &foreign_cmd,
             foreign_session_id,
             foreign_turn_id,
             session_boundary_binding(),
             "foreign session title",
+            None,
             &foreign_lease,
             foreign_now,
             None,
@@ -3402,14 +3410,14 @@ fn tui_constrained_implicit_entry_sequenced_mode_and_large_permission_diff() {
         let Ok(conn) = Connection::open(scen.database_path()) else {
             return false;
         };
-        let Ok((mode, seq)) = conn.query_row::<(String, i64), _, _>(
-            "SELECT permission_mode, permission_mode_seq FROM sessions WHERE session_id=?1",
+        let Ok((mode, ver)) = conn.query_row::<(String, i64), _, _>(
+            "SELECT permission_mode, permission_mode_version FROM sessions WHERE session_id=?1",
             [&sid],
             |r| Ok((r.get(0)?, r.get(1)?)),
         ) else {
             return false;
         };
-        mode == "ask" && seq >= 3
+        mode == "ask" && ver >= 3
     }));
 
     // Submit follow-up: must require approval (proving `ask` mode won) AND execute `more lines`!
@@ -3494,6 +3502,1102 @@ fn tui_constrained_implicit_entry_sequenced_mode_and_large_permission_diff() {
         "Ask a follow-up",
         Duration::from_secs(5)
     ));
+    pty.write(F10);
+    assert!(pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(15)));
+    assert!(pty.finish(Duration::from_secs(20)).0.success());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tui_expanded_tool_cards_reconciliation_tiny_viewports_and_progress_streaming() {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+
+    // 1. Constrained & ultra-compact PTY viewports (`5x39` and `16x52`) render cleanly and exit via F10.
+    {
+        let tiny_scen = Scenario::new();
+        let tiny_prov = ScriptedProvider::start([ProviderReply::completion("tiny ok")]);
+        tiny_scen.write_config(tiny_prov.endpoint(), r#"["/usr/bin/true"]"#);
+        for (rows, cols) in [(5_u16, 39_u16), (16_u16, 52_u16)] {
+            let mut cmd = tiny_scen.command(&["tui"]);
+            cmd.env("TEST_OPENAI_KEY", "tiny-secret");
+            let mut pty = PtySession::spawn_with_size(cmd, rows, cols);
+            assert!(pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+            pty.write(F10);
+            assert!(pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(15)));
+            assert!(pty.finish(Duration::from_secs(20)).0.success());
+        }
+    }
+
+    // 2. Crash mid-effect (`SIGKILL` while `process` is durably `started`) -> reopen in `latte-code tui` ->
+    //    `recover_session_after_lease_loss` marks `ReconciliationRequired` -> exercise `Ctrl+R`, `Enter` (inert),
+    //    `d` (cancel), `Ctrl+R`, `Ctrl+A` (`ReconcileUnknown` -> `unknown effect acknowledged failed`).
+    let recon_scen = Scenario::new();
+    let started_flag = recon_scen.root().join("effect-started.flag");
+    let recon_provider = ScriptedProvider::start([ProviderReply::tool_call(
+        "call-crash-mid-proc",
+        "process",
+        &serde_json::json!({
+            "shell": format!("touch {} && sleep 30", started_flag.display()),
+            "cwd": ".",
+            "env": {},
+            "timeout_ms": 60_000,
+            "grace_ms": 50,
+            "stdout_cap": 1_024,
+            "stderr_cap": 1_024
+        }),
+    )]);
+    recon_scen.write_config(recon_provider.endpoint(), r#"["/usr/bin/true"]"#);
+    let mut crash_cmd = recon_scen.command(&[
+        "--json",
+        "run",
+        "--permission-mode",
+        "full-auto",
+        "start crashable effect",
+    ]);
+    crash_cmd
+        .env("TEST_OPENAI_KEY", "recon-secret")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut crash_child = crash_cmd.spawn().unwrap();
+    let crash_pgid = i32::try_from(crash_child.id()).unwrap();
+    assert!(wait_until(Duration::from_secs(10), || started_flag.exists()));
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(crash_pgid),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+    let _ = crash_child.wait();
+    // Expire the abandoned lease row immediately so recovery triggers without waiting on wall-clock TTL.
+    let crashed_sid: String = {
+        let db = rusqlite::Connection::open(recon_scen.database_path()).unwrap();
+        db.execute("UPDATE runtime_lease SET expires_at_ms = 0", [])
+            .unwrap();
+        db.query_row("SELECT session_id FROM sessions LIMIT 1", [], |r| r.get(0))
+            .unwrap()
+    };
+    let mut recon_tui_cmd = recon_scen.command(&["tui"]);
+    recon_tui_cmd.env("TEST_OPENAI_KEY", "recon-secret");
+    let mut recon_pty = PtySession::spawn_with_size(recon_tui_cmd, 28, 120);
+    assert!(recon_pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    recon_pty.write(format!("/resume {crashed_sid}\r").as_bytes());
+    assert!(
+        wait_for_screen_text(
+            &recon_pty,
+            28,
+            120,
+            "Reconciliation",
+            Duration::from_secs(10)
+        ),
+        "reopened session after crash must enter ReconciliationRequired:\n{}",
+        pty_screen_text(&recon_pty.output(), 28, 120)
+    );
+    // Open confirmation (`Ctrl+R`), verify `Enter` does nothing, cancel with `d`, then re-open & confirm (`Ctrl+A`).
+    recon_pty.write(b"\x12\rd");
+    assert!(
+        wait_for_screen_text(
+            &recon_pty,
+            28,
+            120,
+            "Reconciliation",
+            Duration::from_secs(5)
+        ),
+        "d must cancel reconciliation confirmation without acknowledging"
+    );
+    recon_pty.write(b"\x12\x01");
+    assert!(
+        wait_for_screen_text(
+            &recon_pty,
+            28,
+            120,
+            "unknown effect acknowledged failed",
+            Duration::from_secs(10)
+        ),
+        "Ctrl+A must acknowledge unknown effect and abort turn:\n{}",
+        pty_screen_text(&recon_pty.output(), 28, 120)
+    );
+    recon_pty.write(F10);
+    assert!(recon_pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(15)));
+    assert!(recon_pty.finish(Duration::from_secs(20)).0.success());
+
+    // 3. Expanded succeeded + failed tool cards in navigation mode (`Esc`, `Space`, `Left`, `Right`, `j`, `?`, `q`)
+    //    plus `restore_pending_submission` and `ModelSwitchError` on CAS conflict.
+    let nav_scen = Scenario::new();
+    std::fs::write(
+        nav_scen.root().join("notes.txt"),
+        "alpha line one\nbeta line two\ngamma line three\ndelta line four\n",
+    )
+    .unwrap();
+    let nav_provider = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "call-read-ok",
+            "read_file",
+            &serde_json::json!({ "path": "notes.txt" }),
+        ),
+        ProviderReply::tool_call(
+            "call-read-missing",
+            "read_file",
+            &serde_json::json!({ "path": "does-not-exist.txt" }),
+        ),
+        ProviderReply::completion("inspected existing and missing files"),
+    ]);
+    std::fs::create_dir_all(nav_scen.home().join(".latte")).unwrap();
+    std::fs::write(
+        nav_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"main/mock",providers:{{main:{{type:"openai-chat",models:["mock","alt"],endpoint:{:?},api_key:{{source:"env",name:"TEST_OPENAI_KEY"}}}}}},database:{{path:".latte/latte-code.db"}},verification:{{argv:["/usr/bin/true"]}}}}"#,
+            nav_provider.endpoint()
+        ),
+    )
+    .unwrap();
+
+    let mut nav_cmd = nav_scen.command(&["tui"]);
+    nav_cmd.env("TEST_OPENAI_KEY", "nav-secret");
+    let mut nav_pty = PtySession::spawn_with_size(nav_cmd, 28, 120);
+    assert!(nav_pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    nav_pty.write(b"read two files\r");
+    assert!(wait_for_screen_text(
+        &nav_pty,
+        28,
+        120,
+        "inspected existing and missing files",
+        Duration::from_secs(10)
+    ));
+    // Enter navigation mode via `Esc` (`j/k select`), expand first tool card (`Space`),
+    // collapse (`Left`), re-expand (`Right`), step down (`j`) to failed `read_file` card and expand (`Space`),
+    // toggle `?` help twice, return (`i`).
+    nav_pty.write(b"\x1b");
+    assert!(wait_for_screen_text(
+        &nav_pty,
+        28,
+        120,
+        "j/k select",
+        Duration::from_secs(5)
+    ));
+    nav_pty.write(b" \x1b[D\x1b[Cj ??i");
+    assert!(
+        wait_for_screen_text(&nav_pty, 28, 120, "alpha line one", Duration::from_secs(5)),
+        "expanding read_file card must render wrapped file lines:\n{}",
+        pty_screen_text(&nav_pty.output(), 28, 120)
+    );
+
+    // Bump `revision` directly in SQLite while TUI holds the prior snapshot in memory so `/model` switch
+    // and follow-up deterministically hit `409 StaleSessionRevision` (`ModelSwitchError` + `restore_pending_submission`)!
+    let nav_db = rusqlite::Connection::open(nav_scen.database_path()).unwrap();
+    nav_db.busy_timeout(Duration::from_secs(5)).unwrap();
+    nav_pty.write(b"/model\r");
+    assert!(wait_for_screen_text(
+        &nav_pty,
+        28,
+        120,
+        "Select provider / model",
+        Duration::from_secs(5)
+    ));
+    nav_db
+        .execute("UPDATE sessions SET revision = revision + 10", [])
+        .unwrap();
+    nav_pty.write(b"\x1b[B\r");
+    assert!(
+        wait_for_screen_text(
+            &nav_pty,
+            28,
+            120,
+            "Model switch rejected",
+            Duration::from_secs(5)
+        ),
+        "stale revision on model switch must surface ModelSwitchError:\n{}",
+        pty_screen_text(&nav_pty.output(), 28, 120)
+    );
+
+    nav_db
+        .execute("UPDATE sessions SET revision = revision + 10", [])
+        .unwrap();
+    nav_pty.write(b"prompt-to-restore-after-409\r");
+    assert!(
+        wait_for_screen_text(
+            &nav_pty,
+            28,
+            120,
+            "prompt-to-restore-after-409",
+            Duration::from_secs(5)
+        ),
+        "rejected submission must restore prompt via restore_pending_submission:\n{}",
+        pty_screen_text(&nav_pty.output(), 28, 120)
+    );
+
+    // Quit cleanly from navigation focus via `Esc` then `q` (`SessionUiAction::Quit`).
+    nav_pty.write(b"\x1b");
+    assert!(wait_for_screen_text(
+        &nav_pty,
+        28,
+        120,
+        "j/k select",
+        Duration::from_secs(5)
+    ));
+    nav_pty.write(b"q");
+    assert!(nav_pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(15)));
+    assert!(nav_pty.finish(Duration::from_secs(20)).0.success());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn final_binary_serve_http_lifecycle_worktree_git_formats_and_cli_views() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    // 1. Linked Git worktree (`resolve_git_common_dir` via `.git` file) + sanitized Git format config
+    //    (`core.filemode`, `core.ignorecase`, `core.precomposeunicode`, `core.autocrlf`, `core.eol`,
+    //    `core.quotepath`, `extensions.objectformat`) + staged & unstaged `git_diff` + missing-verification guard.
+    let wt_parent = tempfile::tempdir().unwrap();
+    let main_repo = wt_parent.path().join("main-repo");
+    let linked_wt = wt_parent.path().join("linked-wt");
+    std::fs::create_dir_all(&main_repo).unwrap();
+    let git_ok = |cwd: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git_ok(&main_repo, &["init", "-q"]);
+    git_ok(&main_repo, &["config", "user.email", "test@example.com"]);
+    git_ok(&main_repo, &["config", "user.name", "Test User"]);
+    for (k, v) in [
+        ("core.repositoryformatversion", "1"),
+        ("core.filemode", "true"),
+        ("core.ignorecase", "false"),
+        ("core.precomposeunicode", "false"),
+        ("core.autocrlf", "input"),
+        ("core.eol", "lf"),
+        ("core.quotepath", "false"),
+        ("extensions.objectformat", "sha1"),
+    ] {
+        git_ok(&main_repo, &["config", k, v]);
+    }
+    std::fs::write(main_repo.join("tracked.txt"), "base-one\n").unwrap();
+    std::fs::write(main_repo.join("staged.txt"), "staged-base\n").unwrap();
+    git_ok(&main_repo, &["add", "."]);
+    git_ok(&main_repo, &["commit", "-qm", "init"]);
+    git_ok(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat-wt",
+            linked_wt.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        linked_wt.join(".git").is_file(),
+        "linked worktree .git must be a gitdir pointer file"
+    );
+    std::fs::write(linked_wt.join("tracked.txt"), "base-one\nunstaged-delta\n").unwrap();
+    std::fs::write(linked_wt.join("staged.txt"), "staged-base\nstaged-delta\n").unwrap();
+    git_ok(&linked_wt, &["add", "staged.txt"]);
+
+    let wt_provider = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "call-unstaged-diff",
+            "git_diff",
+            &serde_json::json!({ "staged": false }),
+        ),
+        ProviderReply::tool_call(
+            "call-staged-diff",
+            "git_diff",
+            &serde_json::json!({ "staged": true }),
+        ),
+        ProviderReply::tool_call(
+            "call-write-no-verify",
+            "write_file",
+            &serde_json::json!({ "path": "unverified.txt", "content": "needs-verify\n" }),
+        ),
+        ProviderReply::completion("attempted completion without verification plan"),
+    ]);
+    // Configure linked worktree WITHOUT a `verification` block so mutating the workspace triggers
+    // the fail-closed missing-verification-plan guard (`headless/session.rs` `requires_verification`).
+    let wt_home = wt_parent.path().join("home");
+    std::fs::create_dir_all(wt_home.join(".latte")).unwrap();
+    std::fs::write(
+        wt_home.join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"main/mock",providers:{{main:{{type:"openai-chat",models:["mock"],endpoint:{:?},api_key:{{source:"env",name:"TEST_OPENAI_KEY"}}}}}}}}"#,
+            wt_provider.endpoint()
+        ),
+    )
+    .unwrap();
+    let wt_scen_helper = Scenario::new();
+    let mut wt_cmd = wt_scen_helper.command(&[
+        "--json",
+        "run",
+        "--auto",
+        "diff and mutate in linked worktree",
+    ]);
+    let wt_run = wt_cmd
+        .current_dir(&linked_wt)
+        .env("HOME", &wt_home)
+        .env("TEST_OPENAI_KEY", "wt-secret")
+        .output()
+        .unwrap();
+    assert!(
+        wt_run.status.success(),
+        "worktree run stdout={} stderr={}",
+        String::from_utf8_lossy(&wt_run.stdout),
+        String::from_utf8_lossy(&wt_run.stderr)
+    );
+    let wt_json: serde_json::Value = serde_json::from_slice(&wt_run.stdout).unwrap();
+    assert!(
+        wt_json.to_string().contains("unstaged-delta")
+            && wt_json.to_string().contains("staged-delta")
+            && wt_json.to_string().contains("unverified.txt"),
+        "expected worktree diff and unverified handoff: {wt_json}"
+    );
+
+    // 2. `latte-code serve` HTTP lifecycle: idempotent create/follow-up replay + 422 mismatch,
+    //    cursor pagination (`sessions`, `search`, `exact-title`), `PATCH` rename, `POST` fork,
+    //    `POST` reminder, exact-title TUI/CLI lookup, and human-readable CLI (`list`, `show`, `context`, `compact`).
+    let scen = Scenario::new();
+    let provider = ScriptedProvider::start([
+        ProviderReply::completion("session alpha turn one ".repeat(40).trim()),
+        ProviderReply::completion("session beta turn one"),
+        ProviderReply::completion("session alpha follow up done"),
+        ProviderReply::completion("compaction summary from model"),
+    ]);
+    scen.write_config(provider.endpoint(), r#"["/usr/bin/true"]"#);
+
+    let mut srv_cmd = scen.command(&["--json", "serve", "--port", "0"]);
+    srv_cmd
+        .env("TEST_OPENAI_KEY", "serve-lifecycle-secret")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut srv_child = srv_cmd.spawn().unwrap();
+    let srv_pgid = i32::try_from(srv_child.id()).unwrap();
+    let mut srv_reader = BufReader::new(srv_child.stdout.take().unwrap());
+    let mut ready_line = String::new();
+    srv_reader.read_line(&mut ready_line).unwrap();
+    let ready_json: serde_json::Value = serde_json::from_str(&ready_line).unwrap();
+    let port = u16::try_from(ready_json["data"]["port"].as_u64().unwrap()).unwrap();
+    let token_path = ready_json["data"]["token_path"].as_str().unwrap();
+    let token = std::fs::read_to_string(token_path)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let server_url = format!("http://127.0.0.1:{port}");
+
+    let raw_http = |method: &str,
+                    path: &str,
+                    idem: Option<&str>,
+                    body: Option<&serde_json::Value>|
+     -> (u16, serde_json::Value) {
+        let payload = body.map_or_else(String::new, ToString::to_string);
+        let idem_hdr = idem
+            .map(|k| format!("Idempotency-Key: {k}\r\n"))
+            .unwrap_or_default();
+        let ct_hdr = if body.is_some() {
+            format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                payload.len()
+            )
+        } else {
+            String::new()
+        };
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            sock,
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n{idem_hdr}{ct_hdr}Connection: close\r\n\r\n{payload}"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        sock.read_to_string(&mut resp).unwrap();
+        let (hdrs, resp_body) = resp.split_once("\r\n\r\n").unwrap();
+        let code: u16 = hdrs
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let parsed = serde_json::from_str(resp_body).unwrap_or(serde_json::Value::Null);
+        (code, parsed)
+    };
+
+    let (_, ws_body) = raw_http(
+        "POST",
+        "/v1/workspaces",
+        None,
+        Some(&serde_json::json!({ "path": scen.root().to_string_lossy() })),
+    );
+    let ws_id = ws_body["workspace_id"].as_str().unwrap().to_owned();
+    let (_, bindings_body) = raw_http(
+        "GET",
+        &format!("/v1/workspaces/{ws_id}/bindings"),
+        None,
+        None,
+    );
+    let binding = bindings_body["bindings"][0]["binding"].clone();
+
+    // Create session 1 via CLI (`run`), then test replay + 422 mismatch on `POST /v1/workspaces/{ws}/sessions`!
+    let r_alpha = scen.output(
+        &[
+            "run",
+            "--server",
+            &server_url,
+            "--token",
+            &token,
+            "create alpha session",
+        ],
+        |c| {
+            c.env("TEST_OPENAI_KEY", "serve-lifecycle-secret");
+        },
+    );
+    assert!(r_alpha.status.success());
+
+    let create_cid = "01900000-0000-7000-8000-000000000201";
+    let beta_sid = "01900000-0000-7000-8000-000000000202";
+    let create_req = serde_json::json!({
+        "session_id": beta_sid,
+        "command_id": create_cid,
+        "prompt": "create beta session",
+        "binding": binding,
+    });
+    let (c_status, _) = raw_http(
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/sessions"),
+        Some(create_cid),
+        Some(&create_req),
+    );
+    assert!(matches!(c_status, 200 | 202), "status={c_status}");
+    assert!(wait_until(Duration::from_secs(10), || {
+        let (_, snap) = raw_http("GET", &format!("/v1/sessions/{beta_sid}"), None, None);
+        snap["snapshot"]["lifecycle"] == "ready"
+    }));
+    // Exact replay returns 200/202; mutated prompt with same command_id returns 422!
+    let (replay_status, _) = raw_http(
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/sessions"),
+        Some(create_cid),
+        Some(&create_req),
+    );
+    assert!(matches!(replay_status, 200 | 202));
+    let mut bad_create = create_req.clone();
+    bad_create["prompt"] = serde_json::json!("different prompt");
+    let (mismatch_status, _) = raw_http(
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/sessions"),
+        Some(create_cid),
+        Some(&bad_create),
+    );
+    assert_eq!(mismatch_status, 422);
+
+    // Rename both sessions to `"shared-exact-title"`, fork beta, arm reminder, and follow up + replay + 422!
+    let (_, list_p1) = raw_http(
+        "GET",
+        &format!("/v1/workspaces/{ws_id}/sessions?limit=1"),
+        None,
+        None,
+    );
+    let cursor1 = list_p1["next_cursor"].as_str().unwrap().to_owned();
+    let (_, list_p2) = raw_http(
+        "GET",
+        &format!("/v1/workspaces/{ws_id}/sessions?limit=1&cursor={cursor1}"),
+        None,
+        None,
+    );
+    let alpha_sid = [
+        list_p1["sessions"][0]["session_id"].as_str().unwrap(),
+        list_p2["sessions"][0]["session_id"].as_str().unwrap(),
+    ]
+    .into_iter()
+    .find(|id| *id != beta_sid)
+    .unwrap()
+    .to_owned();
+
+    for id in [&alpha_sid, beta_sid] {
+        let (st, _) = raw_http(
+            "PATCH",
+            &format!("/v1/sessions/{id}"),
+            None,
+            Some(&serde_json::json!({ "title": "shared-exact-title" })),
+        );
+        assert_eq!(st, 200);
+    }
+    let (fork_st, fork_body) = raw_http(
+        "POST",
+        &format!("/v1/sessions/{beta_sid}/fork"),
+        None,
+        Some(&serde_json::json!({ "title": "shared-exact-title" })),
+    );
+    assert_eq!(fork_st, 200);
+    assert!(fork_body["snapshot"]["session_id"].is_string());
+
+    // Paginate `search` and `exact-title` across `limit=1` + `next_cursor`!
+    let (_, sp1) = raw_http(
+        "GET",
+        &format!("/v1/workspaces/{ws_id}/sessions/search?q=shared-exact&limit=1"),
+        None,
+        None,
+    );
+    let sc1 = sp1["next_cursor"].as_str().unwrap();
+    let (sp2_st, _) = raw_http(
+        "GET",
+        &format!("/v1/workspaces/{ws_id}/sessions/search?q=shared-exact&limit=1&cursor={sc1}"),
+        None,
+        None,
+    );
+    assert_eq!(sp2_st, 200);
+
+    let (_, ep1) = raw_http(
+        "GET",
+        &format!("/v1/workspaces/{ws_id}/sessions/exact-title?q=shared-exact-title&limit=1"),
+        None,
+        None,
+    );
+    let ec1 = ep1["next_cursor"].as_str().unwrap();
+    let (ep2_st, _) = raw_http(
+        "GET",
+        &format!(
+            "/v1/workspaces/{ws_id}/sessions/exact-title?q=shared-exact-title&limit=1&cursor={ec1}"
+        ),
+        None,
+        None,
+    );
+    assert_eq!(ep2_st, 200);
+
+    // Arm session reminder, dispatch follow-up, replay follow-up, and verify 422 on follow-up digest mismatch!
+    let (rem_st, _) = raw_http(
+        "POST",
+        &format!("/v1/sessions/{alpha_sid}/reminder"),
+        None,
+        Some(&serde_json::json!({ "text": "remember to stay concise" })),
+    );
+    assert_eq!(rem_st, 200);
+    let (_, alpha_snap) = raw_http("GET", &format!("/v1/sessions/{alpha_sid}"), None, None);
+    let alpha_rev = alpha_snap["snapshot"]["revision"].as_u64().unwrap();
+    let fu_cid = "01900000-0000-7000-8000-000000000209";
+    let fu_req = serde_json::json!({
+        "command_id": fu_cid,
+        "expected_session_revision": alpha_rev,
+        "prompt": "alpha follow-up prompt",
+    });
+    let (fu_st, _) = raw_http(
+        "POST",
+        &format!("/v1/sessions/{alpha_sid}/follow-up"),
+        Some(fu_cid),
+        Some(&fu_req),
+    );
+    assert!(matches!(fu_st, 200 | 202));
+    assert!(wait_until(Duration::from_secs(10), || {
+        let (_, snap) = raw_http("GET", &format!("/v1/sessions/{alpha_sid}"), None, None);
+        snap["snapshot"]["lifecycle"] == "ready"
+            && snap["snapshot"]["turns"].as_array().unwrap().len() == 2
+    }));
+    let (fu_replay_st, _) = raw_http(
+        "POST",
+        &format!("/v1/sessions/{alpha_sid}/follow-up"),
+        Some(fu_cid),
+        Some(&fu_req),
+    );
+    assert!(matches!(fu_replay_st, 200 | 202));
+    let mut bad_fu = fu_req.clone();
+    bad_fu["prompt"] = serde_json::json!("tampered follow-up");
+    let (fu_mismatch_st, _) = raw_http(
+        "POST",
+        &format!("/v1/sessions/{alpha_sid}/follow-up"),
+        Some(fu_cid),
+        Some(&bad_fu),
+    );
+    assert_eq!(fu_mismatch_st, 422);
+
+    // Human-readable non-`--json` CLI subcommands (`list`, `show`, `context`, `compact`)!
+    for sub_args in [
+        vec!["list", "--server", &server_url, "--token", &token],
+        vec![
+            "show",
+            &alpha_sid,
+            "--server",
+            &server_url,
+            "--token",
+            &token,
+        ],
+        vec![
+            "context",
+            &alpha_sid,
+            "--server",
+            &server_url,
+            "--token",
+            &token,
+        ],
+        vec![
+            "compact",
+            &alpha_sid,
+            "--server",
+            &server_url,
+            "--token",
+            &token,
+        ],
+    ] {
+        let out = scen.output(&sub_args, |c| {
+            c.env("TEST_OPENAI_KEY", "serve-lifecycle-secret");
+        });
+        assert!(
+            out.status.success(),
+            "args={sub_args:?} stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(srv_pgid),
+        nix::sys::signal::Signal::SIGTERM,
+    );
+    let _ = srv_child.wait();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tui_permission_downgrade_holds_submission_through_delay_aborts_on_failure_and_reconnects_cas() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+
+    let scen = Scenario::new();
+    let target_file = scen.root().join("guarded-after-downgrade.txt");
+    let provider = ScriptedProvider::start([
+        ProviderReply::completion("initial full-auto turn done"),
+        ProviderReply::tool_call(
+            "call-guarded-write",
+            "write_file",
+            &serde_json::json!({
+                "path": "guarded-after-downgrade.txt",
+                "content": "approved-after-ask-gate\n"
+            }),
+        ),
+        ProviderReply::completion("guarded write finished after explicit approval"),
+    ]);
+    scen.write_config(provider.endpoint(), r#"["/usr/bin/true"]"#);
+
+    // First independent connection: `latte-code --json serve --port 0` + CLI/HTTP client
+    // creates a `full_auto` session and exercises server-versioned CAS (`0 -> 1 -> 2 -> 3`),
+    // stale CAS rejection (`409`), and atomic `expected_permission_mode` follow-up rejection (`409`).
+    let mut srv_cmd = scen.command(&["--json", "serve", "--port", "0"]);
+    srv_cmd
+        .env("TEST_OPENAI_KEY", "downgrade-gate-secret")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut srv_child = srv_cmd.spawn().unwrap();
+    let srv_pgid = i32::try_from(srv_child.id()).unwrap();
+    let mut srv_reader = BufReader::new(srv_child.stdout.take().unwrap());
+    let mut ready_line = String::new();
+    srv_reader.read_line(&mut ready_line).unwrap();
+    let ready_json: serde_json::Value = serde_json::from_str(&ready_line).unwrap();
+    let backend_port = u16::try_from(ready_json["data"]["port"].as_u64().unwrap()).unwrap();
+    let token_file = ready_json["data"]["token_path"].as_str().unwrap();
+    let token = std::fs::read_to_string(token_file)
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let server_url = format!("http://127.0.0.1:{backend_port}");
+    let run_out = scen.output(
+        &[
+            "--json",
+            "run",
+            "--server",
+            &server_url,
+            "--token",
+            &token,
+            "--permission-mode",
+            "full-auto",
+            "boot session in full auto",
+        ],
+        |c| {
+            c.env("TEST_OPENAI_KEY", "downgrade-gate-secret");
+        },
+    );
+    assert!(
+        run_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let boot_json: serde_json::Value = serde_json::from_slice(&run_out.stdout).unwrap();
+    let sid = boot_json["data"]["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session_rev = boot_json["data"]["session"]["revision"].as_u64().unwrap();
+    assert_eq!(boot_json["data"]["session"]["permission_mode"], "full_auto");
+    assert_eq!(boot_json["data"]["session"]["permission_mode_version"], 0);
+
+    let send_http = |path: &str, payload: &serde_json::Value| -> String {
+        let body = payload.to_string();
+        let idem_hdr = payload
+            .get("command_id")
+            .and_then(|v| v.as_str())
+            .map(|cid| format!("Idempotency-Key: {cid}\r\n"))
+            .unwrap_or_default();
+        let mut sock = TcpStream::connect(("127.0.0.1", backend_port)).unwrap();
+        write!(
+            sock,
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n{idem_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut raw = String::new();
+        sock.read_to_string(&mut raw).unwrap();
+        raw
+    };
+    let r1 = send_http(
+        &format!("/v1/sessions/{sid}/permission-mode"),
+        &serde_json::json!({
+            "permission_mode": "ask",
+            "expected_permission_mode_version": 0,
+        }),
+    );
+    assert!(r1.starts_with("HTTP/1.1 200"), "{r1}");
+    let r2 = send_http(
+        &format!("/v1/sessions/{sid}/permission-mode"),
+        &serde_json::json!({
+            "permission_mode": "auto_edit",
+            "expected_permission_mode_version": 1,
+        }),
+    );
+    assert!(r2.starts_with("HTTP/1.1 200"), "{r2}");
+    let r3 = send_http(
+        &format!("/v1/sessions/{sid}/permission-mode"),
+        &serde_json::json!({
+            "permission_mode": "full_auto",
+            "expected_permission_mode_version": 2,
+        }),
+    );
+    assert!(r3.starts_with("HTTP/1.1 200"), "{r3}");
+    // Stale CAS version fails closed with 409 Conflict:
+    let stale_cas = send_http(
+        &format!("/v1/sessions/{sid}/permission-mode"),
+        &serde_json::json!({
+            "permission_mode": "ask",
+            "expected_permission_mode_version": 1,
+        }),
+    );
+    assert!(stale_cas.starts_with("HTTP/1.1 409"), "{stale_cas}");
+    // Follow-up claiming `expected_permission_mode = ask` while server holds `full_auto` fails closed with 409:
+    let mismatched_followup = send_http(
+        &format!("/v1/sessions/{sid}/follow-up"),
+        &serde_json::json!({
+            "command_id": "01900000-0000-7000-8000-000000000099",
+            "expected_session_revision": session_rev,
+            "expected_permission_mode": "ask",
+            "prompt": "must not run under full_auto",
+        }),
+    );
+    assert!(
+        mismatched_followup.starts_with("HTTP/1.1 409"),
+        "{mismatched_followup}"
+    );
+    assert_eq!(provider.requests().len(), 1);
+
+    // Shut down the first server connection cleanly before reopening an independent TUI process.
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(srv_pgid),
+        nix::sys::signal::Signal::SIGTERM,
+    );
+    let _ = srv_child.wait();
+
+    // Second independent connection: reopened `latte-code tui` loads server `permission_mode_version = 3`
+    // without relying on any client wall-clock timestamp.
+    let mut tui_cmd = scen.command(&["tui"]);
+    tui_cmd.env("TEST_OPENAI_KEY", "downgrade-gate-secret");
+    let mut pty = PtySession::spawn_with_size(tui_cmd, 28, 120);
+    assert!(pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    pty.write(format!("/resume {sid}\r").as_bytes());
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "initial full-auto turn done",
+        Duration::from_secs(5)
+    ));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Full-auto",
+        Duration::from_secs(5)
+    ));
+
+    let lock_db = rusqlite::Connection::open(scen.database_path()).unwrap();
+    lock_db.busy_timeout(Duration::from_secs(5)).unwrap();
+
+    // --- Journey 1: Downgrade is DELAYED (via SQLite BEGIN IMMEDIATE) and FAILS (`409` CAS conflict) ---
+    lock_db.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    lock_db
+        .execute(
+            "UPDATE sessions SET permission_mode_version = 4, title = 'concurrent-bump-v4' WHERE session_id = ?1",
+            [&sid],
+        )
+        .unwrap();
+    pty.write(b"/mode ask\rwrite guarded-after-downgrade.txt\r");
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "Waiting for Ask mode confirmation",
+            Duration::from_secs(4)
+        ),
+        "TUI must hold the prompt while downgrade is unconfirmed:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    assert_eq!(
+        provider.requests().len(),
+        1,
+        "no follow-up may execute while permission downgrade is pending"
+    );
+    // Commit the concurrent version bump -> in-flight `/permission-mode` receives `409 Conflict`!
+    lock_db.execute_batch("COMMIT;").unwrap();
+    assert!(
+        wait_for_screen_text(&pty, 28, 120, "prompt not sent", Duration::from_secs(5)),
+        "failed downgrade must abort gated submission and notify user:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "write guarded-after-downgrade.txt",
+        Duration::from_secs(5)
+    ));
+    assert!(!target_file.exists());
+    assert_eq!(
+        provider.requests().len(),
+        1,
+        "failed downgrade must never dispatch follow-up to the provider"
+    );
+
+    // --- Journey 2: Downgrade is DELAYED and then SUCCEEDS -> held prompt dispatches under `Ask` ---
+    lock_db.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    pty.write(b"\x1b[117;5u/mode ask\rwrite guarded-after-downgrade.txt\r");
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "Waiting for Ask mode confirmation",
+            Duration::from_secs(4)
+        ),
+        "TUI must hold the prompt during delayed downgrade:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    assert_eq!(
+        provider.requests().len(),
+        1,
+        "follow-up must wait until delayed downgrade completes on the server"
+    );
+    // Release the SQLite write lock -> server confirms `Ask` (`version = 5`), then TUI dispatches follow-up!
+    lock_db.execute_batch("ROLLBACK;").unwrap();
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "Permission required",
+            Duration::from_secs(10)
+        ),
+        "after confirmed Ask downgrade, write_file must stop at WaitingPermission:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    assert!(
+        !target_file.exists(),
+        "guarded file must not exist before explicit user approval"
+    );
+    let stored_mode_and_ver: (String, i64) = lock_db
+        .query_row(
+            "SELECT permission_mode, permission_mode_version FROM sessions WHERE session_id = ?1",
+            [&sid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stored_mode_and_ver, ("ask".to_owned(), 5));
+
+    // Approve `write_file` with `y`, then approve required verification `/usr/bin/true` with `y`!
+    pty.write(b"y");
+    assert!(provider.wait_for_calls(3, Duration::from_secs(10)));
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "Run argv: /usr/bin/true",
+            Duration::from_secs(10)
+        ),
+        "verification process must also stop for approval under Ask mode:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    pty.write(b"y");
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "guarded write finished after explicit approval",
+            Duration::from_secs(10)
+        ),
+        "screen after verification approval:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target_file).unwrap(),
+        "approved-after-ask-gate\n"
+    );
+
+    pty.write(F10);
+    assert!(pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(15)));
+    assert!(pty.finish(Duration::from_secs(20)).0.success());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tui_welcome_error_restore_exact_title_disambiguation_and_queued_follow_up() {
+    let scenario = Scenario::new();
+    let provider = ScriptedProvider::start([
+        ProviderReply::completion("dup one done"),
+        ProviderReply::completion("dup two done"),
+        ProviderReply::completion("slow parent done").delayed(Duration::from_millis(750)),
+        ProviderReply::completion("queued follow-up done"),
+    ]);
+    scenario.write_config(provider.endpoint(), r#"["/usr/bin/true"]"#);
+
+    for _ in 0..2 {
+        let out = scenario.output(&["--json", "run", "shared-exact-title"], |cmd| {
+            cmd.env("TEST_OPENAI_KEY", "tui-welcome-key");
+        });
+        assert!(out.status.success());
+    }
+
+    let mut cmd = scenario.command(&["tui"]);
+    cmd.env("TEST_OPENAI_KEY", "tui-welcome-key");
+    let mut pty = PtySession::spawn_with_size(cmd, 28, 120);
+    assert!(pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Describe an outcome",
+        Duration::from_secs(5)
+    ));
+
+    // 1. `/resume` exact-title disambiguation (`No exact session match` + `Multiple sessions match`).
+    pty.write(b"/resume missing-exact-title-sentinel\r");
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "No exact session match",
+            Duration::from_secs(5)
+        ),
+        "expected missing exact-title notice:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    pty.write(b"\x1b");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Describe an outcome",
+        Duration::from_secs(5)
+    ));
+
+    pty.write(b"/resume shared-exact-title\r");
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "Multiple sessions match shared-exact-title; choose one",
+            Duration::from_secs(5)
+        ),
+        "expected multiple exact-title notice:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    pty.write(b"\x1b");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Describe an outcome",
+        Duration::from_secs(5)
+    ));
+
+    // 2. Simulate a create-session storage failure on the idle welcome screen so
+    //    `SubmissionError` restores the prompt and `render_welcome` shows the red banner!
+    {
+        let conn = Connection::open(scenario.database_path()).unwrap();
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        conn.execute_batch(
+            "CREATE TRIGGER block_welcome_create BEFORE INSERT ON sessions \
+             BEGIN SELECT RAISE(ABORT, 'simulated welcome create failure'); END;",
+        )
+        .unwrap();
+    }
+    pty.write(b"slow parent prompt\r");
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "Your prompt has been restored in the composer.",
+            Duration::from_secs(5)
+        ),
+        "welcome screen must render restored-prompt error banner:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    {
+        let conn = Connection::open(scenario.database_path()).unwrap();
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        conn.execute_batch("DROP TRIGGER block_welcome_create;")
+            .unwrap();
+    }
+
+    // 3. Press `Enter` on the restored `"slow parent prompt"`, queue a follow-up while `Running`,
+    //    and verify `Snapshot` at `Ready` automatically dispatches `SessionUiAction::FollowUp`!
+    pty.write(b"\r");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Running",
+        Duration::from_secs(5)
+    ));
+    pty.write(b"queued follow-up while running\r");
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "queued follow-up done",
+            Duration::from_secs(10)
+        ),
+        "queued follow-up must auto-dispatch once parent reaches Ready:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    provider.assert_consumed();
+
     pty.write(F10);
     assert!(pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(15)));
     assert!(pty.finish(Duration::from_secs(20)).0.success());

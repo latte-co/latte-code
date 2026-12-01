@@ -414,6 +414,7 @@ impl ProviderRegistry {
         Ok(registry)
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn default_name(&self) -> Option<&str> {
         self.default_selection().ok().map(|selection| selection.0)
@@ -424,6 +425,7 @@ impl ProviderRegistry {
         self.default_selection().ok().map(|selection| selection.1)
     }
 
+    #[cfg(test)]
     pub fn resolve_default(
         &self,
         tools: &[ToolDescriptor],
@@ -462,6 +464,7 @@ impl ProviderRegistry {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn resolve_bound(
         &self,
         binding: &ProviderModelBinding,

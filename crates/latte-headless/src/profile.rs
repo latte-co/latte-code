@@ -27,6 +27,7 @@ use latte_core::{
     HarnessProfile, ProfileVersion, SessionProviderBinding, SystemPromptSpec, TokenEstimateParams,
     ToolPresentationStyle,
 };
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 use crate::registry::ProviderRegistry;
@@ -389,6 +390,7 @@ impl ResolvedProfile {
 
     /// Stable content fingerprint of the resolved profile data. Equal
     /// fingerprints guarantee equal behavioral parameters.
+    #[cfg(test)]
     #[must_use]
     pub fn fingerprint(&self) -> String {
         let canonical = serde_json::json!({

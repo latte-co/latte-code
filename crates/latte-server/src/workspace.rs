@@ -139,17 +139,20 @@ impl WorkspaceInstance {
     ///
     /// # Errors
     /// Returns a storage error when the session catalog cannot be read.
+    #[cfg(test)]
     pub fn list_sessions(
         &self,
     ) -> Result<Vec<latte_core::SessionSnapshot>, latte_engine::StorageError> {
         self.engine
-            .list_sessions_for_workspace(&self.workspace_root)
+            .list_sessions_for_workspace_paged(&self.workspace_root, None, 500)
+            .map(|page| page.items)
     }
 
     /// Searches this workspace's local session catalog by title/id.
     ///
     /// # Errors
     /// Returns a storage error when the catalog cannot be searched.
+    #[cfg(test)]
     pub fn search_sessions(
         &self,
         query: &str,
@@ -165,13 +168,20 @@ impl WorkspaceInstance {
     ///
     /// # Errors
     /// Returns a storage error when the catalog cannot be searched.
+    #[cfg(test)]
     pub fn find_sessions_by_exact_title(
         &self,
         title: &str,
         limit: usize,
     ) -> Result<Vec<latte_core::SessionSummary>, latte_engine::StorageError> {
         self.engine
-            .find_sessions_by_exact_title_for_workspace(&self.workspace_root, title, limit)
+            .find_sessions_by_exact_title_for_workspace_paged(
+                &self.workspace_root,
+                title,
+                None,
+                limit,
+            )
+            .map(|page| page.items)
     }
 
     /// Lists one page of this workspace's durable sessions, newest transcript
@@ -601,11 +611,22 @@ mod tests {
             data_scope_id: "workspace".into(),
             credential_generation: 1,
         };
-        let snapshot = workspace
+        let (accept_tx, _accept_rx) = tokio::sync::oneshot::channel();
+        let snapshot = match workspace
             .runtime
-            .start(session_id, "hello".into(), binding, None)
+            .start_accepted(
+                session_id,
+                latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()),
+                "hello".into(),
+                binding,
+                None,
+                accept_tx,
+            )
             .await
-            .expect("start persists a retryable failure without panicking");
+            .expect("start persists a retryable failure without panicking")
+        {
+            latte_core::CreateOutcome::Created(s) | latte_core::CreateOutcome::Replayed(s) => s,
+        };
         assert_eq!(snapshot.session_id, session_id);
     }
 
@@ -767,12 +788,13 @@ mod tests {
                 .acquire_session_lease(session_id, now, 60_000)
                 .unwrap();
             engine
-                .create_started_session_v2(
+                .create_started_session_v2_with_mode(
                     &latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()),
                     session_id,
                     turn_id,
                     binding.clone(),
                     "prompt",
+                    None,
                     &lease,
                     now,
                     None,
@@ -886,12 +908,13 @@ mod tests {
             .unwrap();
         instance
             .engine
-            .create_started_session_v2(
+            .create_started_session_v2_with_mode(
                 &latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()),
                 session_id,
                 turn_id,
                 binding,
                 "crashed mid-run",
+                None,
                 &lease,
                 2,
                 None,
@@ -1050,11 +1073,22 @@ mod tests {
             data_scope_id: "workspace".into(),
             credential_generation: 1,
         };
-        let snapshot = workspace
+        let (accept_tx, _accept_rx) = tokio::sync::oneshot::channel();
+        let snapshot = match workspace
             .runtime
-            .start(session_id, "hello".into(), binding, None)
+            .start_accepted(
+                session_id,
+                latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()),
+                "hello".into(),
+                binding,
+                None,
+                accept_tx,
+            )
             .await
-            .expect("start completes with the progress provider");
+            .expect("start completes with the progress provider")
+        {
+            latte_core::CreateOutcome::Created(s) | latte_core::CreateOutcome::Replayed(s) => s,
+        };
         assert_eq!(snapshot.session_id, session_id);
 
         // The workspace progress closure must have forwarded both event kinds

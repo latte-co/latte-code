@@ -91,18 +91,14 @@ Workspace                    工作区：一个文件系统根
 - v2 turn 曾经就是 v1 的 run（外键、类型复用、状态映射、revision 直读）。区分
   「脱离 session 的 v1 turn」与「挂在 session 上的 v2 turn」靠运行时判定
   （`is_session_linked_turn`），不是类型区分。
-- v1 直连引擎操作面（process / effect 提交等）仍然存在，仍可能收到任意 turn id，
-  因此 `reject_linked_turn` 守卫**原样保留，仅随改名更名**，错误类型为
-  `LinkedTurnRequiresSessionCommit`。
-- **守卫退役的前置条件（未来独立批次）**：证明 v1 直连操作面已无任何生产调用方，
-  再删除守卫与其错误类型；或引入真正的类型区分（session-bound turn 的新类型）。
-  这属于安全边界收缩，需要独立的调用面审计与回归，不能搭车改名。
-- v1 的实际存活范围：v1 CLI/RPC 命令入口与无调用方的死类型（`CommandId`、
-  `CommandEnvelope`、`ReadModelEnvelope`、`RuntimeCommand`、`PermissionDecision`、
-  `HeadlessOutcome` 以及无生产写入的 `RuntimeEvent::{ToolStarted, ToolCompleted,
-  EvidenceRecorded}`）已在批次 4 退役；物理 turn 图（`turns` 表与状态/事件行）及
-  `RuntimeEvent::StateChanged` 仍活——每次 turn 状态迁移都写一行 `RuntimeEvent`，
-  session 工作流直接依赖。
+- 经全仓调用面审计确认无任何生产调用方后，公开的 v1 直连引擎操作面（`create_turn`、
+  `apply_transition`、`acquire_lease`、`acquire_turn_lease`、`execute_tool`、
+  `execute_process`、`execute_verification`、`subscribe`、`latte_engine::config` 等）
+  已从非测试编译面退役（仅保留 `#[cfg(test)]` 内部单元回归），内部存储层仍保留
+  `reject_linked_turn`（`LinkedTurnRequiresSessionCommit`）作为纵深防御不变量。
+- v1 的实际存活范围：v1 CLI/RPC 命令入口、死信封类型与公开 v1 直连引擎入口均已退役；
+  物理 turn 图（`turns` 表与状态/事件行）及 `RuntimeEvent::StateChanged` 仍活——每次
+  turn 状态迁移都写一行 `RuntimeEvent`，session 工作流直接依赖。
 
 ## 4. 批次 3 与批次 4 落地记录
 

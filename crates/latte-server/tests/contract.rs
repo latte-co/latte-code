@@ -280,6 +280,7 @@ async fn response_schema_snapshots() {
             "sequence",
             "lifecycle",
             "permission_mode",
+            "permission_mode_version",
             "binding",
             "latest_turn_id",
             "active_turn_id",

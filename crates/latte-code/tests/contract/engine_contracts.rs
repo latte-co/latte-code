@@ -97,133 +97,6 @@ fn start(
     )
 }
 
-#[test]
-fn public_engine_embedding_config_contract_covers_jsonc_environment_and_fail_closed_validation() {
-    let root = tempfile::tempdir().unwrap();
-    let config_dir = root.path().join(".latte");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    let path = config_dir.join("latte-engine.jsonc");
-    std::fs::write(
-        &path,
-        r#"{
-            database: { path: "${PATH}" },
-            runtime: { command_buffer: 4, event_buffer: 8 },
-            providers: { local: {
-                base_url: "http://127.0.0.1:9",
-                api_key: "${PATH}",
-            } },
-        }"#,
-    )
-    .unwrap();
-    let loaded = latte_engine::config::Config::load(root.path()).unwrap();
-    assert_eq!(loaded.runtime.command_buffer, 4);
-    assert_eq!(loaded.runtime.event_buffer, 8);
-    assert!(!loaded.database.path.is_empty());
-    let provider = loaded.providers.get("local").unwrap();
-    assert!(provider.base_url.starts_with("http://"));
-    let debug = format!("{provider:?}");
-    assert!(debug.contains("[REDACTED]"));
-    assert!(!debug.contains(&provider.api_key));
-
-    let defaults: latte_engine::config::Config = json5::from_str("{}").unwrap();
-    assert_eq!(defaults.database.path, ".latte/latte-code.db");
-    assert_eq!(defaults.runtime.command_buffer, 32);
-    assert_eq!(defaults.runtime.event_buffer, 128);
-
-    let missing =
-        latte_engine::config::Config::load_path(&config_dir.join("missing.jsonc")).unwrap_err();
-    assert!(missing.to_string().contains("cannot read configuration"));
-
-    let invalid_cases = [
-        ("{", "invalid JSONC configuration"),
-        (r#"{database:{path:""}}"#, "database.path must not be empty"),
-        (
-            r"{runtime:{command_buffer:0,event_buffer:1}}",
-            "runtime buffer sizes must be greater than zero",
-        ),
-        (
-            r"{runtime:{command_buffer:1,event_buffer:0}}",
-            "runtime buffer sizes must be greater than zero",
-        ),
-        (
-            r#"{providers:{empty:{base_url:"",api_key:"key"}}}"#,
-            "provider empty requires base_url and api_key",
-        ),
-        (
-            r#"{providers:{empty:{base_url:"http://localhost",api_key:""}}}"#,
-            "provider empty requires base_url and api_key",
-        ),
-        (
-            r#"{providers:{missing:{base_url:"http://localhost",api_key:"${LATTE_E2E_INTENTIONALLY_MISSING}"}}}"#,
-            "references missing environment variable",
-        ),
-        (
-            r#"{database:{path:"${}"}}"#,
-            "invalid environment placeholder",
-        ),
-        (
-            r#"{providers:{nested:{base_url:"${A${B}}",api_key:"key"}}}"#,
-            "invalid environment placeholder",
-        ),
-        (r"{unknown:true}", "invalid JSONC configuration"),
-    ];
-    for (index, (text, expected)) in invalid_cases.into_iter().enumerate() {
-        let case_path = config_dir.join(format!("invalid-{index}.jsonc"));
-        std::fs::write(&case_path, text).unwrap();
-        let error = latte_engine::config::Config::load_path(&case_path).unwrap_err();
-        assert!(
-            error.to_string().contains(expected),
-            "case {index}: {error}"
-        );
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn public_engine_changed_files_combines_tracked_and_untracked_git_state() {
-    let dir = tempfile::tempdir().unwrap();
-    for args in [
-        vec!["init", "-q"],
-        vec!["config", "user.email", "test@example.invalid"],
-        vec!["config", "user.name", "Test"],
-    ] {
-        assert!(
-            std::process::Command::new("git")
-                .args(args)
-                .current_dir(dir.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-    std::fs::write(dir.path().join("tracked.txt"), "before\n").unwrap();
-    for args in [
-        vec!["add", "tracked.txt"],
-        vec!["commit", "--quiet", "-m", "tracked baseline"],
-    ] {
-        assert!(
-            std::process::Command::new("git")
-                .args(args)
-                .current_dir(dir.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-    std::fs::write(dir.path().join("tracked.txt"), "after\n").unwrap();
-    std::fs::write(dir.path().join("untracked.txt"), "new\n").unwrap();
-    std::fs::create_dir_all(dir.path().join(".latte")).unwrap();
-    std::fs::write(dir.path().join(".latte/ignored-state"), "ignored\n").unwrap();
-
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .build()
-        .unwrap();
-    let changed = engine.changed_files().unwrap();
-    assert_eq!(changed, vec!["tracked.txt", "untracked.txt"]);
-    assert!(!changed.iter().any(|path| path.contains(".latte")));
-}
-
 /// Engine-level cursor pagination: creating more sessions than the page limit
 /// forces `encode_session_cursor` to emit a cursor, and following it exercises
 /// `decode_session_cursor` and the keyset WHERE clause.
@@ -367,8 +240,9 @@ fn engine_lifecycle_covers_run_transition_rename_fork_and_lease() {
         .unwrap();
 
     // Lease management: acquire and renew.
-    let lease = engine.acquire_lease("owner", 2, 10_000).unwrap();
+    let lease = engine.acquire_session_lease(session_id, 2, 10_000).unwrap();
     engine.renew_lease(&lease, 3, 10_000).unwrap();
+    engine.release_lease(&lease).unwrap();
     engine
         .rename_session_v2(session_id, "renamed session")
         .unwrap();
@@ -390,7 +264,10 @@ fn engine_lifecycle_covers_run_transition_rename_fork_and_lease() {
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let ws = engine.list_sessions_for_workspace(&workspace).unwrap();
+    let ws = engine
+        .list_sessions_for_workspace_paged(&workspace, None, 50)
+        .unwrap()
+        .items;
     assert!(!ws.is_empty());
 }
 
@@ -445,7 +322,10 @@ fn engine_snapshot_and_conversation_paths() {
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let ws_sessions = engine.list_sessions_for_workspace(&workspace).unwrap();
+    let ws_sessions = engine
+        .list_sessions_for_workspace_paged(&workspace, None, 50)
+        .unwrap()
+        .items;
     assert!(!ws_sessions.is_empty());
 
     // Search sessions.
@@ -454,8 +334,9 @@ fn engine_snapshot_and_conversation_paths() {
 
     // Find by exact title.
     let exact = engine
-        .find_sessions_by_exact_title_for_workspace(&workspace, "snapshot test", 10)
-        .unwrap();
+        .find_sessions_by_exact_title_for_workspace_paged(&workspace, "snapshot test", None, 10)
+        .unwrap()
+        .items;
     assert!(!exact.is_empty());
 
     // Session session (summary).
@@ -584,9 +465,9 @@ fn engine_run_lifecycle_covers_transitions() {
     assert!(texts.contains(&"first prompt"), "texts={texts:?}");
     assert!(texts.contains(&"first reply"), "texts={texts:?}");
 
-    // List runs.
-    let runs = engine.list().unwrap();
-    assert!(!runs.is_empty());
+    // List sessions.
+    let sessions = engine.list_sessions().unwrap();
+    assert!(!sessions.is_empty());
 }
 
 /// Engine-level follow-up durable idempotency: a same-command_id retry replays
@@ -685,12 +566,14 @@ fn engine_follow_up_durable_idempotency_replays_and_rejects_mismatch() {
     let follow_turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
     let follow_lease = engine.acquire_session_lease(session_id, 5, 10_000).unwrap();
     let first = engine
-        .create_started_session_follow_up_v2(
+        .create_started_session_follow_up_v2_with_mode(
             Some(&command_id),
             session_id,
             follow_turn_id,
             revision,
             "follow-up turn",
+            None,
+            None,
             &follow_lease,
             6,
         )
@@ -704,12 +587,14 @@ fn engine_follow_up_durable_idempotency_replays_and_rejects_mismatch() {
     // Replay with the same command_id + payload → Replayed, no duplicate turn.
     let replay_turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
     let replay = engine
-        .create_started_session_follow_up_v2(
+        .create_started_session_follow_up_v2_with_mode(
             Some(&command_id),
             session_id,
             replay_turn_id,
             revision,
             "follow-up turn",
+            None,
+            None,
             &follow_lease,
             7,
         )
@@ -727,12 +612,14 @@ fn engine_follow_up_durable_idempotency_replays_and_rejects_mismatch() {
 
     // Same command_id but different prompt → SessionCommandReplayMismatch.
     let mismatch_turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    let mismatch = engine.create_started_session_follow_up_v2(
+    let mismatch = engine.create_started_session_follow_up_v2_with_mode(
         Some(&command_id),
         session_id,
         mismatch_turn_id,
         revision,
         "DIFFERENT prompt",
+        None,
+        None,
         &follow_lease,
         8,
     );
@@ -743,12 +630,14 @@ fn engine_follow_up_durable_idempotency_replays_and_rejects_mismatch() {
 
     // Same command_id but different expected revision → mismatch (digest
     // includes expected_session_revision).
-    let mismatch2 = engine.create_started_session_follow_up_v2(
+    let mismatch2 = engine.create_started_session_follow_up_v2_with_mode(
         Some(&command_id),
         session_id,
         mismatch_turn_id,
         revision + 1,
         "follow-up turn",
+        None,
+        None,
         &follow_lease,
         9,
     );
@@ -759,7 +648,14 @@ fn engine_follow_up_durable_idempotency_replays_and_rejects_mismatch() {
 
     // Pre-acquire lookup also finds the record (the headless replay path).
     let looked_up = engine
-        .lookup_follow_up_replay(&command_id, session_id, revision, "follow-up turn")
+        .lookup_follow_up_replay_with_mode(
+            &command_id,
+            session_id,
+            revision,
+            "follow-up turn",
+            None,
+            None,
+        )
         .unwrap();
     assert!(
         looked_up.is_some(),
@@ -769,19 +665,27 @@ fn engine_follow_up_durable_idempotency_replays_and_rejects_mismatch() {
     assert_eq!(looked_up.session_revision, first_snapshot.session_revision);
 
     // Pre-acquire lookup with a different prompt → mismatch.
-    let lookup_mismatch =
-        engine.lookup_follow_up_replay(&command_id, session_id, revision, "WRONG");
+    let lookup_mismatch = engine.lookup_follow_up_replay_with_mode(
+        &command_id,
+        session_id,
+        revision,
+        "WRONG",
+        None,
+        None,
+    );
     assert!(matches!(
         lookup_mismatch,
         Err(latte_engine::StorageError::SessionCommandReplayMismatch)
     ));
 
     // Pre-acquire lookup with an unknown command_id → None.
-    let unknown = engine.lookup_follow_up_replay(
+    let unknown = engine.lookup_follow_up_replay_with_mode(
         &latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
         session_id,
         revision,
         "follow-up turn",
+        None,
+        None,
     );
     assert!(unknown.unwrap().is_none());
 }
@@ -916,13 +820,17 @@ fn engine_session_management_covers_switch_rename_and_fork() {
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let ws = engine.list_sessions_for_workspace(&workspace).unwrap();
+    let ws = engine
+        .list_sessions_for_workspace_paged(&workspace, None, 50)
+        .unwrap()
+        .items;
     assert!(!ws.is_empty());
 
     // Find by exact title.
     let exact = engine
-        .find_sessions_by_exact_title_for_workspace(&workspace, "renamed session", 10)
-        .unwrap();
+        .find_sessions_by_exact_title_for_workspace_paged(&workspace, "renamed session", None, 10)
+        .unwrap()
+        .items;
     assert!(!exact.is_empty());
 }
 
@@ -1082,12 +990,13 @@ fn engine_recovery_interrupts_running_linked_turn_with_expired_lease() {
     // reads, exactly the state left by a runner that crashed mid-turn.
     let lease = engine.acquire_session_lease(session_id, 1, 1000).unwrap();
     let started = match engine
-        .create_started_session_v2(
+        .create_started_session_v2_with_mode(
             &command_id,
             session_id,
             turn_id,
             binding,
             "crashed mid-run",
+            None,
             &lease,
             2,
             None,
@@ -1170,12 +1079,13 @@ fn engine_recovery_classifies_started_unknown_and_prepared_not_started() {
     let turn_a = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
     let lease_a = engine.acquire_session_lease(session_a, 1, 1000).unwrap();
     let running_a = match engine
-        .create_started_session_v2(
+        .create_started_session_v2_with_mode(
             &latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
             session_a,
             turn_a,
             binding(),
             "crashed after effect start",
+            None,
             &lease_a,
             2,
             None,
@@ -1224,12 +1134,13 @@ fn engine_recovery_classifies_started_unknown_and_prepared_not_started() {
     let turn_b = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
     let lease_b = engine.acquire_session_lease(session_b, 10, 1000).unwrap();
     let running_b = match engine
-        .create_started_session_v2(
+        .create_started_session_v2_with_mode(
             &latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
             session_b,
             turn_b,
             binding(),
             "crashed before effect start",
+            None,
             &lease_b,
             11,
             None,
@@ -1285,149 +1196,7 @@ fn engine_recovery_classifies_started_unknown_and_prepared_not_started() {
     ));
 }
 
-/// Deterministic crash-lease recovery for a *legacy* (v1, unlinked) run.
-/// `recover_at` has a second scan for standalone `turns` rows that have no
-/// `session_turns` link and whose `runtime` lease is expired: it appends one
-/// interrupt event, bumps revision, refreshes the read model, and marks started
-/// effects unknown. Clock injection keeps the expiry wall-clock independent.
-#[test]
-fn engine_recovery_interrupts_legacy_run_with_expired_runtime_lease() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let database = dir.path().join("state.db");
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .database_path(&database)
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-
-    engine.create_turn(turn_id, 1).unwrap();
-    let lease = engine
-        .acquire_turn_lease(turn_id, "crashed-worker", 2, 1000)
-        .unwrap();
-    engine
-        .apply_transition(turn_id, 0, latte_core::Transition::Start, 3, &lease)
-        .unwrap();
-    assert_eq!(
-        engine.show(turn_id).unwrap().status,
-        latte_core::TurnStatus::Running
-    );
-
-    // A crashed worker leaves its external effect mid-flight: the row is
-    // `started` with no observation. No public engine call can park a legacy
-    // effect in that state (every path finishes it before returning), so
-    // reproduce the crash residue directly in durable storage.
-    rusqlite::Connection::open(&database)
-        .unwrap()
-        .execute(
-            "INSERT INTO effects(effect_id,turn_id,status,started_at_ms) \
-             VALUES('effect-legacy-crash',?1,'started',3)",
-            [turn_id.to_string()],
-        )
-        .unwrap();
-
-    // Lease expires at 1003ms — ancient against the sweeper's wall clock.
-    engine.recover_expired_leases().unwrap();
-    let recovered = engine.show(turn_id).unwrap();
-    assert_eq!(recovered.status, latte_core::TurnStatus::Interrupted);
-    // Start took revision 0→1; the recovery interrupt adds one more.
-    assert_eq!(recovered.revision, 2);
-
-    // The in-flight started effect must be conservatively marked unknown: the
-    // run died under an expired lease, so its external outcome is
-    // uncertifiable. This anchors the legacy-scan effect classification (the
-    // linked-turn scan is a separate SQL path).
-    assert!(matches!(
-        engine.effect_status("effect-legacy-crash").unwrap(),
-        latte_engine::EffectStatus::Unknown
-    ));
-
-    // A second sweep must not append another interrupt event.
-    engine.recover_expired_leases().unwrap();
-    assert_eq!(engine.show(turn_id).unwrap().revision, 2);
-}
-
-/// The explicit fence-after-heartbeat-loss API (`interrupt_after_lease_loss`)
-/// has four outcomes, all driven deterministically through injected clocks:
-/// lease still authoritative → error; token valid but revision stale →
-/// `FencedNoop`; already terminal with matching revision → `AlreadyTerminal`;
-/// genuinely expired authority on a running turn → `Interrupted`.
-#[test]
-fn engine_interrupt_after_lease_loss_covers_all_outcomes() {
-    use latte_core::IdSource;
-    use latte_engine::LeaseLossRecovery;
-    let dir = tempfile::tempdir().unwrap();
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-
-    // --- Turn 1: crashed worker holding an expired runtime lease -----------
-    let turn_1 = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine.create_turn(turn_1, 1).unwrap();
-    let stale = engine
-        .acquire_turn_lease(turn_1, "crashed-worker", 2, 1000)
-        .unwrap();
-    engine
-        .apply_transition(turn_1, 0, latte_core::Transition::Start, 3, &stale)
-        .unwrap();
-
-    // Stale revision guess: the token matches but the run moved on, so the
-    // call must not interrupt — FencedNoop.
-    assert!(matches!(
-        engine
-            .interrupt_after_lease_loss(turn_1, &stale, 99, 1_000_000)
-            .unwrap(),
-        LeaseLossRecovery::FencedNoop
-    ));
-    assert_eq!(
-        engine.show(turn_1).unwrap().status,
-        latte_core::TurnStatus::Running
-    );
-
-    // Correct revision on an expired lease: interrupted.
-    let outcome = engine
-        .interrupt_after_lease_loss(turn_1, &stale, 1, 1_000_000)
-        .unwrap();
-    assert!(matches!(outcome, LeaseLossRecovery::Interrupted(_)));
-    assert_eq!(
-        engine.show(turn_1).unwrap().status,
-        latte_core::TurnStatus::Interrupted
-    );
-
-    // Same stale authority, now-current revision (2 after the bump): the run
-    // is already terminal, so the call returns it instead of rewriting.
-    assert!(matches!(
-        engine
-            .interrupt_after_lease_loss(turn_1, &stale, 2, 1_000_001)
-            .unwrap(),
-        LeaseLossRecovery::AlreadyTerminal(_)
-    ));
-
-    // --- Turn 2: live worker whose lease is still authoritative ------------
-    let turn_2 = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine.create_turn(turn_2, 2_000_000).unwrap();
-    let live = engine
-        .acquire_turn_lease(turn_2, "live-worker", 2_000_001, 10_000)
-        .unwrap();
-    engine
-        .apply_transition(turn_2, 0, latte_core::Transition::Start, 2_000_002, &live)
-        .unwrap();
-    let error = engine
-        .interrupt_after_lease_loss(turn_2, &live, 1, 2_000_003)
-        .unwrap_err();
-    assert!(error.to_string().contains("still authoritative"));
-    assert_eq!(
-        engine.show(turn_2).unwrap().status,
-        latte_core::TurnStatus::Running
-    );
-}
-
-/// Deterministic coverage of the session-coordinator counterpart to
-/// `interrupt_after_lease_loss`: `recover_session_after_lease_loss` fences a
+/// Deterministic coverage of `recover_session_after_lease_loss`, which fences a
 /// stale v2 coordinator and commits the same conservative recovery state as a
 /// startup sweep. All four outcomes are driven by injected clocks and
 /// revisions: stale revision guess → `FencedNoop`; correct revision on a
@@ -1465,12 +1234,13 @@ fn engine_recover_session_after_lease_loss_covers_all_outcomes() {
     let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
     let stale = engine.acquire_session_lease(session_id, 1, 1000).unwrap();
     match engine
-        .create_started_session_v2(
+        .create_started_session_v2_with_mode(
             &latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
             session_id,
             turn_id,
             binding.clone(),
             "crashed coordinator",
+            None,
             &stale,
             2,
             None,
@@ -1516,7 +1286,7 @@ fn engine_recover_session_after_lease_loss_covers_all_outcomes() {
         .acquire_session_lease(live_session, 2_000_000, 10_000)
         .unwrap();
     match engine
-        .create_started_session_v2(
+        .create_started_session_v2_with_mode(
             &latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
             live_session,
             live_turn,
@@ -1525,6 +1295,7 @@ fn engine_recover_session_after_lease_loss_covers_all_outcomes() {
                 ..binding
             },
             "live coordinator",
+            None,
             &live,
             2_000_001,
             None,
@@ -1537,132 +1308,6 @@ fn engine_recover_session_after_lease_loss_covers_all_outcomes() {
         .recover_session_after_lease_loss(live_session, live_turn, &live, 1, 2_000_002)
         .unwrap_err();
     assert!(error.to_string().contains("still authoritative"));
-}
-
-/// Deterministic cancellation/denial outcomes for a legacy run waiting on
-/// input: the fenced `cancel_waiting` storage path atomically fails the run
-/// with `Cancelled` and a terminal repeat is a no-op. The error branches
-/// (stale revision, expired lease, denial of a non-permission wait, cancelling
-/// a run that is not waiting) are covered on the same fixture.
-#[test]
-#[allow(clippy::too_many_lines)]
-fn engine_cancel_waiting_input_covers_commit_and_error_branches() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-
-    // --- Turn A: Running → WaitingInput, then cancelled -------------------
-    let turn_a = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine.create_turn(turn_a, 1).unwrap();
-    let lease_a = engine
-        .acquire_turn_lease(turn_a, "worker-a", 2, 10_000)
-        .unwrap();
-    engine
-        .apply_transition(turn_a, 0, latte_core::Transition::Start, 3, &lease_a)
-        .unwrap();
-    engine
-        .apply_transition(
-            turn_a,
-            1,
-            latte_core::Transition::RequestInput(latte_core::PendingInput {
-                request_id: "input-1".into(),
-                prompt: "value?".into(),
-            }),
-            4,
-            &lease_a,
-        )
-        .unwrap();
-    assert_eq!(
-        engine.show(turn_a).unwrap().status,
-        latte_core::TurnStatus::WaitingInput
-    );
-
-    // A stale revision guess is rejected before any write.
-    assert!(matches!(
-        engine
-            .cancel_waiting_turn(turn_a, 99, &lease_a, 5)
-            .unwrap_err(),
-        latte_engine::StorageError::StaleRevision { .. }
-    ));
-
-    // The correct revision fails the run durably with Cancelled.
-    let cancelled = engine.cancel_waiting_turn(turn_a, 2, &lease_a, 6).unwrap();
-    assert_eq!(cancelled.status, latte_core::TurnStatus::Failed);
-    assert_eq!(
-        cancelled.failure.as_ref().unwrap().code,
-        latte_core::FailureCode::Cancelled
-    );
-
-    // Repeating against the now-terminal run is an eventless no-op; no second
-    // failure event is appended.
-    let again = engine
-        .cancel_waiting_turn(turn_a, cancelled.revision, &lease_a, 7)
-        .unwrap();
-    assert_eq!(again.revision, cancelled.revision);
-
-    // --- Turn B: waiting on input cannot be "permission denied" -----------
-    let turn_b = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine.create_turn(turn_b, 20_000).unwrap();
-    let lease_b = engine
-        .acquire_turn_lease(turn_b, "worker-b", 20_001, 10_000)
-        .unwrap();
-    engine
-        .apply_transition(turn_b, 0, latte_core::Transition::Start, 20_002, &lease_b)
-        .unwrap();
-    engine
-        .apply_transition(
-            turn_b,
-            1,
-            latte_core::Transition::RequestInput(latte_core::PendingInput {
-                request_id: "input-2".into(),
-                prompt: "again?".into(),
-            }),
-            20_003,
-            &lease_b,
-        )
-        .unwrap();
-    let denied_error = engine
-        .deny_waiting_permission(turn_b, 2, &lease_b, 20_004)
-        .unwrap_err();
-    assert!(
-        denied_error
-            .to_string()
-            .contains("not waiting for permission")
-    );
-
-    // --- Turn C: an expired lease rejects cancellation --------------------
-    let turn_c = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine.create_turn(turn_c, 40_000).unwrap();
-    let lease_c = engine
-        .acquire_turn_lease(turn_c, "worker-c", 40_001, 1000)
-        .unwrap();
-    engine
-        .apply_transition(turn_c, 0, latte_core::Transition::Start, 40_002, &lease_c)
-        .unwrap();
-    assert!(matches!(
-        engine
-            .cancel_waiting_turn(turn_c, 1, &lease_c, 1_000_000)
-            .unwrap_err(),
-        latte_engine::StorageError::LeaseLost
-    ));
-
-    // --- Turn D: a Running (non-waiting) run cannot be cancelled ----------
-    let turn_d = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-    engine.create_turn(turn_d, 50_000).unwrap();
-    let lease_d = engine
-        .acquire_turn_lease(turn_d, "worker-d", 50_001, 10_000)
-        .unwrap();
-    engine
-        .apply_transition(turn_d, 0, latte_core::Transition::Start, 50_002, &lease_d)
-        .unwrap();
-    let not_waiting = engine
-        .cancel_waiting_turn(turn_d, 1, &lease_d, 50_003)
-        .unwrap_err();
-    assert!(not_waiting.to_string().contains("not waiting"));
 }
 
 /// Engine-level non-atomic follow-up: covers the legacy `create_session_follow_up_v2`
@@ -1855,16 +1500,15 @@ fn engine_lease_lifecycle_and_subscriptions() {
     engine.release_lease(&lease2).unwrap();
 
     // Subscriptions.
-    let _events = engine.subscribe();
     let _session_events = engine.subscribe_sessions();
 
     // Show a run.
     let state = engine.show(turn_id).unwrap();
     assert_eq!(state.turn_id, turn_id);
 
-    // List runs.
-    let runs = engine.list().unwrap();
-    assert!(!runs.is_empty());
+    // List sessions.
+    let sessions = engine.list_sessions().unwrap();
+    assert!(!sessions.is_empty());
 }
 
 /// Engine-level cancel and unknown-effect paths: covers the cancel and
@@ -2100,13 +1744,17 @@ fn engine_rename_and_fork_session() {
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let ws = engine.list_sessions_for_workspace(&workspace).unwrap();
+    let ws = engine
+        .list_sessions_for_workspace_paged(&workspace, None, 50)
+        .unwrap()
+        .items;
     assert!(!ws.is_empty());
 
     // Find by exact title.
     let exact = engine
-        .find_sessions_by_exact_title_for_workspace(&workspace, "renamed", 10)
-        .unwrap();
+        .find_sessions_by_exact_title_for_workspace_paged(&workspace, "renamed", None, 10)
+        .unwrap()
+        .items;
     assert!(!exact.is_empty());
 }
 
@@ -2272,42 +1920,6 @@ fn engine_session_management_error_paths() {
     assert!(engine.session_snapshot_v2(missing, None, 10).is_err());
 }
 
-/// Engine-level run lease and transition paths: covers `acquire_turn_lease`,
-/// `renew_lease`, and `apply_transition` for non-session-linked runs.
-#[test]
-fn engine_run_lease_and_transition_paths() {
-    use latte_core::IdSource;
-    let dir = tempfile::tempdir().unwrap();
-    let engine = latte_engine::EngineBuilder::new()
-        .workspace_root(dir.path())
-        .build()
-        .unwrap();
-    let ids = latte_core::SystemIdSource::default();
-    let turn_id = latte_core::TurnId::from_uuid(ids.next_uuid_v7());
-
-    // Create a standalone run (not linked to a session).
-    engine.create_turn(turn_id, 1).unwrap();
-
-    // Acquire a run lease.
-    let lease = engine
-        .acquire_turn_lease(turn_id, "owner-1", 2, 10_000)
-        .unwrap();
-    assert_eq!(lease.owner(), "owner-1");
-
-    // Renew the lease.
-    let renewed = engine.renew_lease(&lease, 3, 20_000).unwrap();
-    assert_eq!(renewed.owner(), "owner-1");
-
-    // Apply a transition.
-    let _ = engine
-        .apply_transition(turn_id, 0, latte_core::Transition::Start, 4, &renewed)
-        .unwrap();
-
-    // Show the run.
-    let loaded = engine.show(turn_id).unwrap();
-    assert_eq!(loaded.turn_id, turn_id);
-}
-
 /// Engine-level validation error paths: covers binding validation and
 /// workspace-scoped query errors.
 #[test]
@@ -2342,8 +1954,9 @@ fn engine_validation_error_paths() {
     // Workspace-scoped queries on missing workspace should return empty.
     let missing_ws = dir.path().join("nonexistent");
     let ws_list = engine
-        .list_sessions_for_workspace(missing_ws.to_str().unwrap())
-        .unwrap();
+        .list_sessions_for_workspace_paged(missing_ws.to_str().unwrap(), None, 50)
+        .unwrap()
+        .items;
     assert!(ws_list.is_empty());
 
     // Search in missing workspace.
@@ -2352,8 +1965,14 @@ fn engine_validation_error_paths() {
 
     // Exact title in missing workspace.
     let exact = engine
-        .find_sessions_by_exact_title_for_workspace(missing_ws.to_str().unwrap(), "nonexistent", 10)
-        .unwrap();
+        .find_sessions_by_exact_title_for_workspace_paged(
+            missing_ws.to_str().unwrap(),
+            "nonexistent",
+            None,
+            10,
+        )
+        .unwrap()
+        .items;
     assert!(exact.is_empty());
 }
 
@@ -2674,6 +2293,46 @@ mod session_service_inproc_contracts {
         })
     }
 
+    async fn start_service(
+        service: &SessionRuntimeService,
+        session_id: SessionId,
+        prompt: String,
+        binding: SessionProviderBinding,
+    ) -> Result<latte_core::SessionSnapshot, SessionRuntimeError> {
+        let command_id =
+            latte_core::SessionCommandId::from_uuid(SystemIdSource::default().next_uuid_v7());
+        let (accept_tx, _accept_rx) = tokio::sync::oneshot::channel();
+        match Box::pin(
+            service.start_accepted(session_id, command_id, prompt, binding, None, accept_tx),
+        )
+        .await?
+        {
+            latte_core::CreateOutcome::Created(s) | latte_core::CreateOutcome::Replayed(s) => Ok(s),
+        }
+    }
+
+    async fn follow_up_service(
+        service: &SessionRuntimeService,
+        session_id: SessionId,
+        expected_revision: u64,
+        prompt: String,
+    ) -> Result<latte_core::SessionSnapshot, SessionRuntimeError> {
+        let command_id =
+            latte_core::SessionCommandId::from_uuid(SystemIdSource::default().next_uuid_v7());
+        let (accept_tx, _accept_rx) = tokio::sync::oneshot::channel();
+        match Box::pin(service.follow_up_accepted(
+            session_id,
+            command_id,
+            expected_revision,
+            prompt,
+            accept_tx,
+        ))
+        .await?
+        {
+            latte_core::CreateOutcome::Created(s) | latte_core::CreateOutcome::Replayed(s) => Ok(s),
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
@@ -2707,15 +2366,14 @@ mod session_service_inproc_contracts {
         .with_lease_ttl_ms(120_000);
 
         let session_id = SessionId::from_uuid(SystemIdSource::default().next_uuid_v7());
-        let ready = service
-            .start(
-                session_id,
-                "exercise public session service states".into(),
-                binding("primary", "model-a"),
-                None,
-            )
-            .await
-            .unwrap();
+        let ready = start_service(
+            &service,
+            session_id,
+            "exercise public session service states".into(),
+            binding("primary", "model-a"),
+        )
+        .await
+        .unwrap();
         assert_eq!(ready.lifecycle, SessionLifecycle::Ready);
         assert_eq!(
             service
@@ -2741,19 +2399,23 @@ mod session_service_inproc_contracts {
             .unwrap();
         assert_eq!(switched.binding, secondary);
         assert!(matches!(
-            service
-                .follow_up(session_id, ready.session_revision, "stale follow-up".into())
-                .await,
+            follow_up_service(
+                &service,
+                session_id,
+                ready.session_revision,
+                "stale follow-up".into(),
+            )
+            .await,
             Err(SessionRuntimeError::InvalidState)
         ));
-        let followed = service
-            .follow_up(
-                session_id,
-                switched.session_revision,
-                "accepted follow-up through switched model".into(),
-            )
-            .await
-            .unwrap();
+        let followed = follow_up_service(
+            &service,
+            session_id,
+            switched.session_revision,
+            "accepted follow-up through switched model".into(),
+        )
+        .await
+        .unwrap();
         assert_eq!(followed.lifecycle, SessionLifecycle::Ready);
         assert_eq!(followed.turns.len(), 2);
 
@@ -2785,15 +2447,13 @@ mod session_service_inproc_contracts {
             service.reconcile_unknown_effect(session_id, "not-unknown"),
             Err(SessionRuntimeError::InvalidState)
         ));
-        service.cancel(session_id);
         assert!(matches!(
             service.cancel_durable(session_id, followed.session_revision, 0),
             Err(SessionRuntimeError::InvalidState)
         ));
         let missing = SessionId::from_uuid(SystemIdSource::default().next_uuid_v7());
         assert!(
-            service
-                .follow_up(missing, 0, "missing".into())
+            follow_up_service(&service, missing, 0, "missing".into())
                 .await
                 .is_err()
         );
@@ -2812,14 +2472,13 @@ mod session_service_inproc_contracts {
             factory([completion("unreachable")]),
         );
         assert!(matches!(
-            constrained
-                .start(
-                    SessionId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-                    "too large".into(),
-                    binding("primary", "model-a"),
-                    None,
-                )
-                .await,
+            start_service(
+                &constrained,
+                SessionId::from_uuid(SystemIdSource::default().next_uuid_v7()),
+                "too large".into(),
+                binding("primary", "model-a"),
+            )
+            .await,
             Err(SessionRuntimeError::History(_))
         ));
 
@@ -2831,15 +2490,14 @@ mod session_service_inproc_contracts {
             SessionHistoryPolicy::default(),
             unavailable,
         );
-        let failed = unavailable_service
-            .start(
-                SessionId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-                "durable provider configuration failure".into(),
-                binding("primary", "model-a"),
-                None,
-            )
-            .await
-            .unwrap();
+        let failed = start_service(
+            &unavailable_service,
+            SessionId::from_uuid(SystemIdSource::default().next_uuid_v7()),
+            "durable provider configuration failure".into(),
+            binding("primary", "model-a"),
+        )
+        .await
+        .unwrap();
         assert_eq!(failed.lifecycle, SessionLifecycle::Ready);
         assert!(failed.transcript.entries.iter().any(|entry| {
             entry.kind == latte_core::TranscriptKind::Failure
@@ -2876,15 +2534,14 @@ mod session_service_inproc_contracts {
                 completion("must not complete without verification"),
             ]),
         );
-        let waiting = no_verification
-            .start(
-                SessionId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-                "workspace change without verification".into(),
-                binding("primary", "model-a"),
-                None,
-            )
-            .await
-            .unwrap();
+        let waiting = start_service(
+            &no_verification,
+            SessionId::from_uuid(SystemIdSource::default().next_uuid_v7()),
+            "workspace change without verification".into(),
+            binding("primary", "model-a"),
+        )
+        .await
+        .unwrap();
         assert_eq!(waiting.lifecycle, SessionLifecycle::WaitingPermission);
         let request_id = match waiting.pending.as_ref().unwrap() {
             latte_core::SessionPendingRequest::Permission { request_id, .. } => request_id.clone(),
@@ -2955,15 +2612,14 @@ mod session_service_inproc_contracts {
                 SessionHistoryPolicy::default(),
                 factory([outcome]),
             );
-            let invalid = invalid_service
-                .start(
-                    SessionId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-                    format!("invalid provider outcome {index}"),
-                    binding("primary", "model-a"),
-                    None,
-                )
-                .await
-                .unwrap();
+            let invalid = start_service(
+                &invalid_service,
+                SessionId::from_uuid(SystemIdSource::default().next_uuid_v7()),
+                format!("invalid provider outcome {index}"),
+                binding("primary", "model-a"),
+            )
+            .await
+            .unwrap();
             assert_eq!(invalid.lifecycle, SessionLifecycle::Failed);
         }
 
@@ -3001,15 +2657,14 @@ mod session_service_inproc_contracts {
                 provider_state: None,
             }]),
         );
-        let reconciliation = uncertain_tool
-            .start(
-                SessionId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-                "uncertain filesystem result requires reconciliation".into(),
-                binding("primary", "model-a"),
-                None,
-            )
-            .await
-            .unwrap();
+        let reconciliation = start_service(
+            &uncertain_tool,
+            SessionId::from_uuid(SystemIdSource::default().next_uuid_v7()),
+            "uncertain filesystem result requires reconciliation".into(),
+            binding("primary", "model-a"),
+        )
+        .await
+        .unwrap();
         std::fs::set_permissions(
             &readonly_dir,
             <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),

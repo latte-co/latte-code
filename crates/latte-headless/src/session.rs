@@ -678,15 +678,15 @@ impl SessionRuntimeService {
     }
 
     /// Durably updates the permission posture for an existing session with an
-    /// optional monotonic sequence guard so out-of-order writes fail closed.
-    pub fn set_permission_mode_sequenced(
+    /// optional server-owned version CAS guard so stale writes fail closed.
+    pub fn set_permission_mode_versioned(
         &self,
         session_id: SessionId,
         mode: latte_core::PermissionMode,
-        sequence: Option<u64>,
+        expected_version: Option<u64>,
     ) -> Result<SessionSnapshot, SessionRuntimeError> {
         self.engine
-            .set_session_permission_mode_sequenced_v2(session_id, mode, sequence)
+            .set_session_permission_mode_versioned_v2(session_id, mode, expected_version)
             .map_err(SessionRuntimeError::from)
     }
 
@@ -1085,6 +1085,7 @@ impl SessionRuntimeService {
     /// Starts a new v2 conversation. The complete non-secret binding is
     /// validated and the accepted user submission is persisted before
     /// provider construction can resolve an environment key.
+    #[cfg(test)]
     pub async fn start(
         &self,
         session_id: SessionId,
@@ -1103,7 +1104,7 @@ impl SessionRuntimeService {
         self.drain_mailbox(snapshot, runner).await
     }
 
-    /// Like [`Self::start`], but signals `accept` at the durable-acceptance
+    /// Starts a new v2 conversation and signals `accept` at the durable-acceptance
     /// boundary (once the user submission is persisted) before running the
     /// provider turn. Lets a server return 202 only after the command is
     /// durable, while the turn continues under the same supervised execution.
@@ -1188,8 +1189,8 @@ impl SessionRuntimeService {
         focus: Option<&Path>,
         permission_mode: Option<latte_core::PermissionMode>,
     ) -> Result<Option<SessionSnapshot>, SessionRuntimeError> {
-        let res = if permission_mode.is_some() {
-            self.engine.lookup_create_replay_with_mode(
+        self.engine
+            .lookup_create_replay_with_mode(
                 command_id,
                 session_id,
                 prompt,
@@ -1197,16 +1198,7 @@ impl SessionRuntimeService {
                 focus.and_then(|focus| focus.to_str()),
                 permission_mode,
             )
-        } else {
-            self.engine.lookup_create_replay(
-                command_id,
-                session_id,
-                prompt,
-                binding,
-                focus.and_then(|focus| focus.to_str()),
-            )
-        };
-        res.map_err(SessionRuntimeError::from)
+            .map_err(SessionRuntimeError::from)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1368,6 +1360,7 @@ impl SessionRuntimeService {
 
     /// Creates a child only after the complete history fits exactly. The
     /// completed parent remains untouched in both v1 and v2 tables.
+    #[cfg(test)]
     pub async fn follow_up(
         &self,
         session_id: SessionId,
@@ -1387,6 +1380,7 @@ impl SessionRuntimeService {
                 Some(command_id),
                 None,
                 None,
+                None,
             )
             .await?
         {
@@ -1396,7 +1390,7 @@ impl SessionRuntimeService {
         self.drain_mailbox(snapshot, runner).await
     }
 
-    /// Like [`Self::follow_up`], but signals `accept` once the follow-up
+    /// Accepts a follow-up submission and signals `accept` once the follow-up
     /// submission is durably persisted, before the provider turn runs. The
     /// signal carries the accepted snapshot wrapped in
     /// [`latte_core::CreateOutcome`]: `Created` (202) or `Replayed` (200,
@@ -1417,13 +1411,15 @@ impl SessionRuntimeService {
             expected_session_revision,
             prompt,
             None,
+            None,
             accept,
         )
         .await
     }
 
-    /// Like [`Self::follow_up_accepted`], applying `permission_mode` atomically
-    /// only when the follow-up turn is durably created (`CreateOutcome::Created`).
+    /// Like [`Self::follow_up_accepted`], applying `permission_mode` and/or
+    /// asserting `expected_permission_mode` atomically inside the turn-start transaction.
+    #[allow(clippy::too_many_arguments)]
     pub async fn follow_up_accepted_with_mode(
         &self,
         session_id: SessionId,
@@ -1431,6 +1427,7 @@ impl SessionRuntimeService {
         expected_session_revision: u64,
         prompt: String,
         permission_mode: Option<latte_core::PermissionMode>,
+        expected_permission_mode: Option<latte_core::PermissionMode>,
         accept: oneshot::Sender<
             Result<latte_core::CreateOutcome<SessionSnapshot>, latte_core::CreateAcceptError>,
         >,
@@ -1449,6 +1446,7 @@ impl SessionRuntimeService {
                 prompt,
                 Some(command_id),
                 permission_mode,
+                expected_permission_mode,
                 Some(accept),
             )
             .await?;
@@ -1467,7 +1465,7 @@ impl SessionRuntimeService {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn follow_up_one(
         &self,
         session_id: SessionId,
@@ -1475,6 +1473,7 @@ impl SessionRuntimeService {
         prompt: String,
         command_id: Option<SessionCommandId>,
         permission_mode: Option<latte_core::PermissionMode>,
+        expected_permission_mode: Option<latte_core::PermissionMode>,
         accept: Option<
             oneshot::Sender<
                 Result<latte_core::CreateOutcome<SessionSnapshot>, latte_core::CreateAcceptError>,
@@ -1494,22 +1493,14 @@ impl SessionRuntimeService {
         // still-unexpired lease, and without failing the revision fence (the
         // client's expected revision predates the accepted follow-up).
         if let Some(command_id) = &command_id {
-            let replay = if permission_mode.is_some() {
-                self.engine.lookup_follow_up_replay_with_mode(
-                    command_id,
-                    session_id,
-                    expected_session_revision,
-                    &prompt,
-                    permission_mode,
-                )
-            } else {
-                self.engine.lookup_follow_up_replay(
-                    command_id,
-                    session_id,
-                    expected_session_revision,
-                    &prompt,
-                )
-            };
+            let replay = self.engine.lookup_follow_up_replay_with_mode(
+                command_id,
+                session_id,
+                expected_session_revision,
+                &prompt,
+                permission_mode,
+                expected_permission_mode,
+            );
             match replay {
                 Ok(Some(snapshot)) => {
                     signal_accept(
@@ -1528,6 +1519,7 @@ impl SessionRuntimeService {
         }
         if snapshot.session_revision != expected_session_revision
             || !snapshot.lifecycle.accepts_follow_up()
+            || expected_permission_mode.is_some_and(|expected| snapshot.permission_mode != expected)
         {
             signal_accept(
                 accept,
@@ -1578,6 +1570,7 @@ impl SessionRuntimeService {
             expected_session_revision,
             &prompt,
             permission_mode,
+            expected_permission_mode,
             &lease,
             now_ms(),
         ) {
@@ -1654,10 +1647,23 @@ impl SessionRuntimeService {
     /// only when the single session runner reaches the next safe child
     /// boundary. A restart therefore cannot mistake queued work for durable
     /// transcript history.
+    #[cfg(test)]
     pub fn queue_follow_up(
         &self,
         session_id: SessionId,
         prompt: String,
+    ) -> Result<usize, SessionRuntimeError> {
+        self.queue_follow_up_with_expected_mode(session_id, prompt, None)
+    }
+
+    /// Queues an in-memory follow-up prompt behind an active turn, rejecting
+    /// with [`SessionRuntimeError::InvalidState`] when `expected_permission_mode`
+    /// disagrees with the session's durable mode.
+    pub fn queue_follow_up_with_expected_mode(
+        &self,
+        session_id: SessionId,
+        prompt: String,
+        expected_permission_mode: Option<latte_core::PermissionMode>,
     ) -> Result<usize, SessionRuntimeError> {
         // Eager pre-validation against the base policy only; the
         // authoritative binding-aware budget check happens when the runner
@@ -1680,7 +1686,8 @@ impl SessionRuntimeService {
             SessionLifecycle::Running
                 | SessionLifecycle::WaitingInput
                 | SessionLifecycle::WaitingPermission
-        ) {
+        ) || expected_permission_mode.is_some_and(|expected| tail.permission_mode != expected)
+        {
             return Err(SessionRuntimeError::InvalidState);
         }
         let mut mailboxes = self.mailboxes.lock().expect("mailbox mutex poisoned");
@@ -1840,6 +1847,7 @@ impl SessionRuntimeService {
                             snapshot.session_revision,
                             prompt,
                             Some(command_id),
+                            None,
                             None,
                             None,
                         )
@@ -2335,6 +2343,7 @@ impl SessionRuntimeService {
 
     /// Cancellation is explicit. No composer input has a turn ID before start,
     /// so canceling it is necessarily local and never reaches this method.
+    #[cfg(test)]
     pub fn cancel(&self, session_id: SessionId) {
         if let Some(token) = self
             .active
@@ -9971,6 +9980,7 @@ mod tests {
             sequence: 1,
             lifecycle: SessionLifecycle::Running,
             permission_mode: latte_core::PermissionMode::Ask,
+            permission_mode_version: 0,
             binding: SessionProviderBinding {
                 binding_version: 2,
                 provider_name: String::new(),
@@ -15597,6 +15607,7 @@ mod tests {
             sequence: 7,
             lifecycle: SessionLifecycle::Ready,
             permission_mode: PermissionMode::Ask,
+            permission_mode_version: 0,
             binding: binding(),
             latest_turn_id: Some(t2),
             active_turn_id: None,

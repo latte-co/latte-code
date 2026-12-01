@@ -390,6 +390,8 @@ pub struct SessionSnapshot {
     pub lifecycle: SessionLifecycle,
     #[serde(default)]
     pub permission_mode: PermissionMode,
+    #[serde(default)]
+    pub permission_mode_version: u64,
     pub binding: SessionProviderBinding,
     // Always serialized (null when absent): this is a hard key rename only,
     // the wire shape must not change beyond the field name.

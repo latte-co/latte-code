@@ -346,19 +346,22 @@ pub struct FollowUpRequest {
     pub expected_session_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<latte_core::PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_permission_mode: Option<latte_core::PermissionMode>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SetPermissionModeRequest {
     pub permission_mode: latte_core::PermissionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sequence: Option<u64>,
+    pub expected_permission_mode_version: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PermissionModeResponse {
     pub session_id: String,
     pub permission_mode: latte_core::PermissionMode,
+    pub permission_mode_version: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -384,6 +387,8 @@ pub struct CancelRequest {
 #[derive(Debug, Deserialize)]
 pub struct QueueFollowUpRequest {
     pub prompt: String,
+    #[serde(default)]
+    pub expected_permission_mode: Option<latte_core::PermissionMode>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -917,6 +922,14 @@ async fn follow_up(
     {
         obj.insert("permission_mode".into(), serde_json::json!(mode));
     }
+    if let Some(expected_mode) = req.expected_permission_mode
+        && let Some(obj) = digest_body.as_object_mut()
+    {
+        obj.insert(
+            "expected_permission_mode".into(),
+            serde_json::json!(expected_mode),
+        );
+    }
     let payload_digest = canonical_digest(&digest_body);
     if let Some(key) = &idempotency {
         match state.idempotency_claim(key, &payload_digest) {
@@ -962,10 +975,11 @@ async fn follow_up_owned(
     let prompt = req.prompt;
     let expected = req.expected_session_revision;
     let permission_mode = req.permission_mode;
+    let expected_permission_mode = req.expected_permission_mode;
 
     let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let outcome = if permission_mode.is_some() {
+        let outcome = if permission_mode.is_some() || expected_permission_mode.is_some() {
             runtime
                 .follow_up_accepted_with_mode(
                     session_id,
@@ -973,6 +987,7 @@ async fn follow_up_owned(
                     expected,
                     prompt,
                     permission_mode,
+                    expected_permission_mode,
                     accept_tx,
                 )
                 .await
@@ -1017,7 +1032,11 @@ async fn set_permission_mode(
     let workspace = lookup_workspace(&state, session_id).await?;
     let snapshot = workspace
         .runtime
-        .set_permission_mode_sequenced(session_id, req.permission_mode, req.sequence)
+        .set_permission_mode_versioned(
+            session_id,
+            req.permission_mode,
+            req.expected_permission_mode_version,
+        )
         .map_err(|error| match error {
             SessionRuntimeError::Storage(latte_engine::StorageError::SessionNotFound(_)) => {
                 not_found("session not found")
@@ -1035,6 +1054,7 @@ async fn set_permission_mode(
     Ok(Json(PermissionModeResponse {
         session_id: session_id.to_string(),
         permission_mode: snapshot.permission_mode,
+        permission_mode_version: snapshot.permission_mode_version,
     }))
 }
 
@@ -1100,7 +1120,11 @@ async fn queue_follow_up(
     let session_id = parse_session_id(&id)?;
     let workspace = lookup_workspace(&state, session_id).await?;
 
-    match workspace.runtime.queue_follow_up(session_id, req.prompt) {
+    match workspace.runtime.queue_follow_up_with_expected_mode(
+        session_id,
+        req.prompt,
+        req.expected_permission_mode,
+    ) {
         Ok(position) => {
             let position =
                 u64::try_from(position).map_err(|_| failed("queue position exceeds u64"))?;
@@ -5333,35 +5357,67 @@ mod tests {
         .await;
         assert_eq!(mode_status, StatusCode::OK);
         assert_eq!(mode_body["permission_mode"], "auto_edit");
+        assert_eq!(mode_body["permission_mode_version"], 1);
         let (_, snap_after_mode) =
             call(&state, "GET", &format!("/v1/sessions/{sid_str}"), None).await;
         assert_eq!(snap_after_mode["snapshot"]["permission_mode"], "auto_edit");
+        assert_eq!(snap_after_mode["snapshot"]["permission_mode_version"], 1);
 
-        // Out-of-order sequenced permission-mode writes: user toggles `full_auto`
-        // (seq 10) then back to `ask` (seq 20), and server receives seq 20 BEFORE
-        // seq 10. Seq 10 MUST be rejected with 409 Conflict, leaving `ask` intact!
-        let (seq20_status, seq20_body) = call(
+        // Server-owned version CAS: updating from version 1 -> 2 (`ask`) succeeds,
+        // and a concurrent/stale writer holding version 1 (`full_auto`) is rejected
+        // with 409 Conflict + current_revision=2, leaving `ask` intact!
+        let (cas_ok_status, cas_ok_body) = call(
             &state,
             "POST",
             &format!("/v1/sessions/{sid_str}/permission-mode"),
-            Some(serde_json::json!({ "permission_mode": "ask", "sequence": 20 })),
+            Some(serde_json::json!({
+                "permission_mode": "ask",
+                "expected_permission_mode_version": 1
+            })),
         )
         .await;
-        assert_eq!(seq20_status, StatusCode::OK);
-        assert_eq!(seq20_body["permission_mode"], "ask");
+        assert_eq!(cas_ok_status, StatusCode::OK);
+        assert_eq!(cas_ok_body["permission_mode"], "ask");
+        assert_eq!(cas_ok_body["permission_mode_version"], 2);
 
-        let (seq10_status, seq10_body) = call(
+        let (cas_stale_status, cas_stale_body) = call(
             &state,
             "POST",
             &format!("/v1/sessions/{sid_str}/permission-mode"),
-            Some(serde_json::json!({ "permission_mode": "full_auto", "sequence": 10 })),
+            Some(serde_json::json!({
+                "permission_mode": "full_auto",
+                "expected_permission_mode_version": 1
+            })),
         )
         .await;
-        assert_eq!(seq10_status, StatusCode::CONFLICT, "{seq10_body}");
-        assert_eq!(seq10_body["error"]["current_revision"], 20);
+        assert_eq!(cas_stale_status, StatusCode::CONFLICT, "{cas_stale_body}");
+        assert_eq!(cas_stale_body["error"]["current_revision"], 2);
 
         let (_, snap_after_ooo) =
             call(&state, "GET", &format!("/v1/sessions/{sid_str}"), None).await;
         assert_eq!(snap_after_ooo["snapshot"]["permission_mode"], "ask");
+        assert_eq!(snap_after_ooo["snapshot"]["permission_mode_version"], 2);
+
+        // `FollowUpRequest.expected_permission_mode` mismatch rejects atomically with 409!
+        let cur_rev = snap_after_ooo["snapshot"]["revision"].as_u64().unwrap();
+        let mismatch_cid = uuid::Uuid::now_v7().to_string();
+        let (mismatch_status, mismatch_body) = call_with_headers(
+            &state,
+            "POST",
+            &format!("/v1/sessions/{sid_str}/follow-up"),
+            Some(serde_json::json!({
+                "command_id": mismatch_cid,
+                "prompt": "must not run under unexpected mode",
+                "expected_session_revision": cur_rev,
+                "expected_permission_mode": "full_auto"
+            })),
+            &[("idempotency-key", &mismatch_cid)],
+        )
+        .await;
+        assert_eq!(
+            mismatch_status,
+            StatusCode::CONFLICT,
+            "follow-up with mismatched expected_permission_mode must fail closed: {mismatch_body}"
+        );
     }
 }

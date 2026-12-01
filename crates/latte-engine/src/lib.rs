@@ -1,5 +1,6 @@
 //! Engine actor and its private durable state authority.
 #![allow(clippy::missing_errors_doc)]
+#[cfg(test)]
 pub mod config;
 mod conversation;
 mod policy;
@@ -9,9 +10,11 @@ mod tools;
 mod workspace;
 
 pub(crate) use latte_core::wall_time_ms as wall_now_ms;
+#[cfg(test)]
+use latte_core::{EventEnvelope, Transition};
 use latte_core::{
-    EventEnvelope, SessionEventEnvelope, SessionId, SessionProviderBinding, SessionSnapshot,
-    TranscriptEntry, TranscriptKind, TranscriptPage, Transition, TurnId, TurnState,
+    SessionEventEnvelope, SessionId, SessionProviderBinding, SessionSnapshot, TranscriptEntry,
+    TranscriptKind, TranscriptPage, TurnId, TurnState,
 };
 pub use process::{
     CancellationToken, ProcessDecision, ProcessError, ProcessInvocation, ProcessOutput,
@@ -610,9 +613,11 @@ impl EngineBuilder {
             .transpose()
             .map_err(StorageError::InvalidData)?
             .map(Arc::new);
+        #[cfg(test)]
         let (events, _) = broadcast::channel(32);
         let (session_events, _) = broadcast::channel(64);
         let handle = EngineHandle {
+            #[cfg(test)]
             events,
             session_events,
             storage: Arc::new(storage),
@@ -723,6 +728,7 @@ impl EngineBuilder {
 /// ```
 #[derive(Clone)]
 pub struct EngineHandle {
+    #[cfg(test)]
     events: broadcast::Sender<EventEnvelope>,
     session_events: broadcast::Sender<SessionEventEnvelope>,
     storage: Arc<storage::Storage>,
@@ -754,18 +760,19 @@ impl EngineHandle {
     }
 
     /// Durably updates the permission posture of an existing local session with
-    /// an optional monotonic sequence fence (`sequence <= current` rejects with
-    /// [`StorageError::StaleSessionRevision`] without overwriting newer writes).
-    pub fn set_session_permission_mode_sequenced_v2(
+    /// an optional server-owned version CAS fence (`expected != current` rejects
+    /// with [`StorageError::StaleSessionRevision`] without overwriting concurrent writes).
+    pub fn set_session_permission_mode_versioned_v2(
         &self,
         session_id: SessionId,
         mode: latte_core::PermissionMode,
-        sequence: Option<u64>,
+        expected_version: Option<u64>,
     ) -> Result<SessionSnapshot, StorageError> {
         self.require_local_session(session_id)?;
-        if !self
+        if self
             .storage
-            .set_session_permission_mode_sequenced(session_id, mode, sequence)?
+            .set_session_permission_mode_versioned(session_id, mode, expected_version)?
+            .is_none()
         {
             return Err(StorageError::SessionNotFound(session_id));
         }
@@ -1149,6 +1156,7 @@ fn find_missing_observed_effects(
 }
 
 impl EngineHandle {
+    #[cfg(test)]
     fn reject_linked_turn(&self, turn_id: TurnId) -> Result<(), StorageError> {
         if self.storage.is_session_linked_turn(turn_id)? {
             Err(StorageError::LinkedTurnRequiresSessionCommit)
@@ -1164,6 +1172,7 @@ impl EngineHandle {
             std::thread::yield_now();
         }
     }
+    #[cfg(test)]
     fn manifest_digest(&self) -> Result<String, ToolError> {
         use sha2::{Digest, Sha256};
         let manifest = self.tools.workspace_manifest()?;
@@ -1231,6 +1240,7 @@ impl EngineHandle {
         tools
     }
     /// Computes changed paths through the private fixed safe git profile.
+    #[cfg(test)]
     pub fn changed_files(&self) -> Result<Vec<String>, ToolError> {
         self.tools.changed_files()
     }
@@ -1241,6 +1251,7 @@ impl EngineHandle {
         self.tools.workspace_manifest()
     }
     /// Executes an engine-owned operation. Mutations cannot bypass the durable effect ledger.
+    #[cfg(test)]
     pub fn execute_tool(
         &self,
         turn_id: TurnId,
@@ -1331,6 +1342,7 @@ impl EngineHandle {
         }
     }
     /// Rebinds an expired tool approval to a new lease without executing it.
+    #[cfg(test)]
     pub fn reissue_tool_permission(
         &self,
         old_effect_id: &str,
@@ -1366,6 +1378,7 @@ impl EngineHandle {
         Ok(digest)
     }
     /// Subscribes to subsequent events.
+    #[cfg(test)]
     #[must_use]
     pub fn subscribe(&self) -> Subscription {
         Subscription {
@@ -1409,10 +1422,7 @@ impl EngineHandle {
     /// Atomically accepts a new Session submission and starts its first child
     /// under the exact session lease. A failure commits neither the user card nor
     /// a token-zero active child.
-    ///
-    /// `command_id` drives crash-safe idempotent creation: the caller must
-    /// first call [`Self::lookup_create_replay`] before acquiring the lease;
-    /// this method rechecks the dedup record inside the write transaction.
+    #[cfg(test)]
     #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
     pub fn create_started_session_v2(
         &self,
@@ -1451,102 +1461,66 @@ impl EngineHandle {
         let baseline = std::collections::BTreeMap::new();
         let effective_mode =
             permission_mode.unwrap_or_else(|| self.session_permission_mode(session_id));
-        if let Some(store) = &self.conversation_store {
-            match self.storage.begin_materializing_session_v2_with_mode(
-                command_id,
-                session_id,
-                turn_id,
-                &binding,
-                &self.workspace_root,
-                prompt,
-                permission_mode,
-                effective_mode,
-                lease,
-                now_ms,
-                focus,
-            )? {
-                storage::BeginMaterializingOutcome::Replayed => {
-                    self.sync_session_conversation(session_id)?;
-                    return Ok(latte_core::CreateOutcome::Replayed(
-                        self.session_snapshot_tail_v2(session_id, 500)?,
-                    ));
-                }
-                storage::BeginMaterializingOutcome::Prepared(prepared) => {
-                    #[cfg(test)]
-                    self.turn_completion_hook(10);
-                    if let Err(error) = store.sync(
-                        session_id,
-                        now_ms,
-                        std::slice::from_ref(&prepared.user_entry),
-                    ) {
-                        let _ = self
-                            .storage
-                            .abort_materializing_session_for_owner(session_id, lease);
-                        return Err(StorageError::InvalidData(error));
-                    }
-                    #[cfg(test)]
-                    self.turn_completion_hook(11);
-                    let (_, session_event) = self.storage.activate_materializing_session_v2(
-                        command_id,
-                        &prepared.command_digest,
-                        session_id,
-                        turn_id,
-                        &prepared.user_entry,
-                        &baseline,
-                        false,
-                        lease,
-                        now_ms,
-                    )?;
-                    self.storage
-                        .acknowledge_conversation_outbox(session_id, 1)?;
-                    let snapshot = self.session_snapshot_tail_v2(session_id, 500)?;
-                    let _ = self.session_events.send(session_event.envelope);
-                    return Ok(latte_core::CreateOutcome::Created(snapshot));
-                }
-            }
-        }
-        let outcome = self.storage.create_started_session_v2_with_mode(
-            Some(command_id),
+        match self.storage.begin_materializing_session_v2_with_mode(
+            command_id,
             session_id,
             turn_id,
             &binding,
             &self.workspace_root,
             prompt,
-            &baseline,
-            false,
             permission_mode,
             effective_mode,
             lease,
             now_ms,
             focus,
-        )?;
-        match outcome {
-            latte_core::CreateOutcome::Created(snapshot) => {
-                // Broadcast the session event for the new snapshot.
-                let _ = self.session_events.send(latte_core::SessionEventEnvelope {
-                    protocol_version: latte_core::SESSION_PROTOCOL_VERSION,
-                    event_id: latte_core::SessionEventId::from_uuid(uuid::Uuid::now_v7()),
-                    session_id,
-                    session_revision: snapshot.session_revision,
-                    sequence: snapshot.sequence,
-                    event: latte_core::SessionEvent::LifecycleChanged {
-                        lifecycle: snapshot.lifecycle,
-                        turn_id: snapshot.latest_turn_id,
-                    },
-                });
-                Ok(latte_core::CreateOutcome::Created(snapshot))
+        )? {
+            storage::BeginMaterializingOutcome::Replayed => {
+                self.sync_session_conversation(session_id)?;
+                Ok(latte_core::CreateOutcome::Replayed(
+                    self.session_snapshot_tail_v2(session_id, 500)?,
+                ))
             }
-            latte_core::CreateOutcome::Replayed(snapshot) => {
-                Ok(latte_core::CreateOutcome::Replayed(snapshot))
+            storage::BeginMaterializingOutcome::Prepared(prepared) => {
+                #[cfg(test)]
+                self.turn_completion_hook(10);
+                if let Some(store) = &self.conversation_store
+                    && let Err(error) = store.sync(
+                        session_id,
+                        now_ms,
+                        std::slice::from_ref(&prepared.user_entry),
+                    )
+                {
+                    let _ = self
+                        .storage
+                        .abort_materializing_session_for_owner(session_id, lease);
+                    return Err(StorageError::InvalidData(error));
+                }
+                #[cfg(test)]
+                self.turn_completion_hook(11);
+                let (_, session_event) = self.storage.activate_materializing_session_v2(
+                    command_id,
+                    &prepared.command_digest,
+                    session_id,
+                    turn_id,
+                    &prepared.user_entry,
+                    &baseline,
+                    false,
+                    lease,
+                    now_ms,
+                )?;
+                if self.conversation_store.is_some() {
+                    self.storage
+                        .acknowledge_conversation_outbox(session_id, 1)?;
+                }
+                let snapshot = self.session_snapshot_tail_v2(session_id, 500)?;
+                let _ = self.session_events.send(session_event.envelope);
+                Ok(latte_core::CreateOutcome::Created(snapshot))
             }
         }
     }
 
-    /// Pre-acquire durable dedup lookup for a session-create command. A hit
-    /// means the command was already durably accepted (possibly by a process
-    /// that crashed before responding); the caller replays the snapshot and
-    /// must not acquire a lease or start a runner. A miss proceeds to lease
-    /// acquisition and [`Self::create_started_session_v2`].
+    /// Pre-acquire durable dedup lookup for a session-create command.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn lookup_create_replay(
         &self,
@@ -1677,8 +1651,8 @@ impl EngineHandle {
 
     /// Convenience: create and return the snapshot, treating replay as success.
     /// Generates a fresh command id, so it is suitable for in-process callers
-    /// that do not need crash-safe replay; HTTP clients must use
-    /// [`Self::lookup_create_replay`] + [`Self::create_started_session_v2`].
+    /// Convenience wrapper for tests that do not need crash-safe replay.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn create_started_session_v2_snapshot(
         &self,
@@ -1727,13 +1701,7 @@ impl EngineHandle {
     }
     /// Atomically accepts and starts a follow-up child under the exact Session
     /// lease, preserving the completed parent if any precondition fails.
-    ///
-    /// When `command_id` is provided, the follow-up is crash-safe idempotent:
-    /// a same-id same-digest retry returns `Replayed` without starting a
-    /// runner (callers should first consult
-    /// [`Self::lookup_follow_up_replay`] before acquiring a lease), and a
-    /// same-id different-digest retry fails with
-    /// [`StorageError::SessionCommandReplayMismatch`].
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn create_started_session_follow_up_v2(
         &self,
@@ -1752,16 +1720,17 @@ impl EngineHandle {
             expected_session_revision,
             prompt,
             None,
+            None,
             lease,
             now_ms,
         )
     }
 
     /// Atomically accepts and starts a follow-up child, applying an optional
-    /// `permission_mode` ONLY when the new turn is durably created
-    /// (`CreateOutcome::Created`). Stale revisions, non-ready lifecycles,
-    /// replays, and idempotency mismatches leave the session's permission mode
-    /// untouched.
+    /// `permission_mode` and/or asserting `expected_permission_mode` inside the
+    /// same `SQLite` transaction. Stale revisions, stale permission modes,
+    /// non-ready lifecycles, replays, and idempotency mismatches leave the
+    /// session's permission mode untouched.
     #[allow(clippy::too_many_arguments)]
     pub fn create_started_session_follow_up_v2_with_mode(
         &self,
@@ -1771,6 +1740,7 @@ impl EngineHandle {
         expected_session_revision: u64,
         prompt: &str,
         permission_mode: Option<latte_core::PermissionMode>,
+        expected_permission_mode: Option<latte_core::PermissionMode>,
         lease: &Lease,
         now_ms: u64,
     ) -> Result<latte_core::CreateOutcome<SessionSnapshot>, StorageError> {
@@ -1784,6 +1754,7 @@ impl EngineHandle {
             &baseline,
             false,
             permission_mode,
+            expected_permission_mode,
             lease,
             now_ms,
         )?;
@@ -1805,11 +1776,8 @@ impl EngineHandle {
         }
     }
 
-    /// Pre-acquire durable dedup lookup for a follow-up command. A hit means
-    /// the follow-up was already durably accepted (possibly by a process that
-    /// crashed before responding); the caller replays the snapshot and must
-    /// not acquire a lease or start a runner. A miss proceeds to lease
-    /// acquisition and [`Self::create_started_session_follow_up_v2`].
+    /// Pre-acquire durable dedup lookup for a follow-up command.
+    #[cfg(test)]
     pub fn lookup_follow_up_replay(
         &self,
         command_id: &latte_core::SessionCommandId,
@@ -1823,6 +1791,7 @@ impl EngineHandle {
             expected_session_revision,
             prompt,
             None,
+            None,
         )
     }
 
@@ -1834,6 +1803,7 @@ impl EngineHandle {
         expected_session_revision: u64,
         prompt: &str,
         permission_mode: Option<latte_core::PermissionMode>,
+        expected_permission_mode: Option<latte_core::PermissionMode>,
     ) -> Result<Option<SessionSnapshot>, StorageError> {
         self.storage.lookup_follow_up_replay_with_mode(
             command_id,
@@ -1841,6 +1811,7 @@ impl EngineHandle {
             expected_session_revision,
             prompt,
             permission_mode,
+            expected_permission_mode,
         )
     }
 
@@ -1966,6 +1937,7 @@ impl EngineHandle {
         Ok(snapshots)
     }
     /// Lists session projections belonging to one exact workspace identity.
+    #[cfg(test)]
     pub fn list_sessions_for_workspace(
         &self,
         workspace_root: &str,
@@ -2093,6 +2065,7 @@ impl EngineHandle {
     }
     /// Finds exact-title matches across the full workspace catalogue without
     /// inheriting the recent-session picker window.
+    #[cfg(test)]
     pub fn find_sessions_by_exact_title_for_workspace(
         &self,
         workspace_root: &str,
@@ -3077,6 +3050,7 @@ impl EngineHandle {
         Ok((policy, digest))
     }
     /// Persists a new queued run.
+    #[cfg(test)]
     pub fn create_turn(&self, turn_id: TurnId, now_ms: u64) -> Result<TurnState, StorageError> {
         let state = TurnState::queued(turn_id);
         let baseline = self
@@ -3091,10 +3065,12 @@ impl EngineHandle {
         self.storage.load_turn(turn_id)
     }
     /// Lists durable run projections.
+    #[cfg(test)]
     pub fn list(&self) -> Result<Vec<TurnState>, StorageError> {
         self.storage.list_runs()
     }
     /// Applies one core-validated transition and emits its canonical event atomically.
+    #[cfg(test)]
     pub fn apply_transition(
         &self,
         turn_id: TurnId,
@@ -3116,6 +3092,7 @@ impl EngineHandle {
         Ok(next)
     }
     /// Completes only from engine-recorded passing verification at this exact revision.
+    #[cfg(test)]
     pub fn complete_verified_turn(
         &self,
         turn_id: TurnId,
@@ -3140,6 +3117,7 @@ impl EngineHandle {
         Ok(next)
     }
     /// Atomically cancels a run that is blocked on input or permission.
+    #[cfg(test)]
     pub fn cancel_waiting_turn(
         &self,
         turn_id: TurnId,
@@ -3157,6 +3135,7 @@ impl EngineHandle {
         Ok(state)
     }
     /// Atomically denies a waiting permission without constructing a provider.
+    #[cfg(test)]
     pub fn deny_waiting_permission(
         &self,
         turn_id: TurnId,
@@ -3174,6 +3153,7 @@ impl EngineHandle {
         Ok(state)
     }
     /// Acquires or renews one owner-scoped runtime lease.
+    #[cfg(test)]
     pub fn acquire_lease(
         &self,
         owner: &str,
@@ -3183,6 +3163,7 @@ impl EngineHandle {
         self.storage.acquire_lease(owner, now_ms, ttl_ms)
     }
     /// Acquires the legacy runtime scope and binds it to one exact unlinked run.
+    #[cfg(test)]
     pub fn acquire_turn_lease(
         &self,
         turn_id: TurnId,
@@ -3230,11 +3211,13 @@ impl EngineHandle {
         self.storage.session_effect_digest(effect_id)
     }
     /// Lists every unknown effect for a run, including allow-path effects without approval rows.
+    #[cfg(test)]
     pub fn unknown_effects_for_turn(&self, turn_id: TurnId) -> Result<Vec<String>, StorageError> {
         self.reject_linked_turn(turn_id)?;
         self.storage.unknown_effects_for_turn(turn_id)
     }
     /// Fences a stale owner and durably interrupts its run after heartbeat loss.
+    #[cfg(test)]
     pub fn interrupt_after_lease_loss(
         &self,
         turn_id: TurnId,
@@ -3266,6 +3249,7 @@ impl EngineHandle {
         )
     }
     /// Persists renderer-neutral runtime state under fenced run authority.
+    #[cfg(test)]
     pub fn persist_runtime_checkpoint(
         &self,
         turn_id: TurnId,
@@ -3279,11 +3263,13 @@ impl EngineHandle {
             .put_checkpoint(turn_id, expected_revision, lease, payload_json, now_ms)
     }
     /// Loads renderer-neutral agent runtime state.
+    #[cfg(test)]
     pub fn runtime_checkpoint(&self, turn_id: TurnId) -> Result<Option<String>, StorageError> {
         self.reject_linked_turn(turn_id)?;
         self.storage.checkpoint(turn_id)
     }
     /// Validates a durable permission without consuming it or starting the effect.
+    #[cfg(test)]
     pub fn permission_matches(
         &self,
         effect_id: &str,
@@ -3305,6 +3291,7 @@ impl EngineHandle {
     }
 }
 /// Event subscription.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct Subscription {
     receiver: broadcast::Receiver<EventEnvelope>,
@@ -3336,6 +3323,7 @@ impl SessionSubscription {
         })
     }
 }
+#[cfg(test)]
 impl Subscription {
     /// Polls an event without blocking the terminal renderer.
     pub fn try_recv(&mut self) -> Result<Option<EventEnvelope>, SubscriptionError> {
@@ -3365,6 +3353,7 @@ pub enum SubscriptionError {
     /// Subscriber missed this many events.
     Lagged(u64),
 }
+#[cfg(test)]
 #[allow(clippy::needless_pass_by_value)]
 fn tool_storage(error: StorageError) -> ToolError {
     ToolError::Input(format!("durable tool sequencing failed: {error}"))
@@ -5291,6 +5280,7 @@ mod tool_effect_tests {
             sequence: 0,
             lifecycle: latte_core::SessionLifecycle::Ready,
             permission_mode: latte_core::PermissionMode::Ask,
+            permission_mode_version: 0,
             binding: SessionProviderBinding {
                 binding_version: 2,
                 provider_name: String::new(),
@@ -7169,7 +7159,7 @@ mod tool_effect_tests {
 
         // Switch session to AutoEdit: write_file becomes Allow (no Ask), creating nested parent dirs.
         engine
-            .set_session_permission_mode_sequenced_v2(
+            .set_session_permission_mode_versioned_v2(
                 session_id,
                 latte_core::PermissionMode::AutoEdit,
                 None,
@@ -7275,7 +7265,7 @@ mod tool_effect_tests {
 
         // FullAuto promotes process shell Ask -> Allow as well.
         engine
-            .set_session_permission_mode_sequenced_v2(
+            .set_session_permission_mode_versioned_v2(
                 session_id,
                 latte_core::PermissionMode::FullAuto,
                 None,
@@ -8175,9 +8165,14 @@ mod tool_effect_tests {
 
         // Process B switches the session to Ask without holding the lease.
         let updated = engine_b
-            .set_session_permission_mode_sequenced_v2(sid, latte_core::PermissionMode::Ask, None)
+            .set_session_permission_mode_versioned_v2(
+                sid,
+                latte_core::PermissionMode::Ask,
+                Some(created.permission_mode_version),
+            )
             .unwrap();
         assert_eq!(updated.permission_mode, latte_core::PermissionMode::Ask);
+        assert_eq!(updated.permission_mode_version, 1);
         assert_eq!(
             engine_a.session_permission_mode(sid),
             latte_core::PermissionMode::Ask
@@ -8210,10 +8205,10 @@ mod tool_effect_tests {
 
         // `.git/config` write_file is rejected before PrepareEffect in every mode!
         engine_b
-            .set_session_permission_mode_sequenced_v2(
+            .set_session_permission_mode_versioned_v2(
                 sid,
                 latte_core::PermissionMode::FullAuto,
-                None,
+                Some(updated.permission_mode_version),
             )
             .unwrap();
         let git_sid = SessionId::from_uuid(ids.next_uuid_v7());

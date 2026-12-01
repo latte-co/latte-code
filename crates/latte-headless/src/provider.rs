@@ -49,6 +49,7 @@ pub enum Message {
     },
 }
 impl Message {
+    #[cfg(test)]
     #[must_use]
     pub fn is_role(&self, role: &str) -> bool {
         matches!(

@@ -199,6 +199,7 @@ impl AppConfig {
     /// Returns an actionable, secret-safe message when a present layer cannot
     /// be read or when the merged result is invalid. Missing optional files are
     /// ignored.
+    #[cfg(test)]
     pub fn load(root: &Path) -> Result<(Self, ProviderRegistry), String> {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         Self::load_with_home(root, home.as_deref())
@@ -1349,17 +1350,45 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
             })
             .and_then(|entry| entry.get("binding").cloned())
     };
-    let perm_mode_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (perm_mode_tx, mut perm_mode_rx) =
-        tokio::sync::mpsc::unbounded_channel::<(u64, SessionId, latte_core::PermissionMode, u64)>();
+    let perm_mode_enqueued =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            SessionId,
+            u64,
+        >::new()));
+    let (perm_settled_tx, perm_settled_rx) =
+        tokio::sync::watch::channel(std::collections::HashMap::<SessionId, u64>::new());
+    let (perm_mode_tx, mut perm_mode_rx) = tokio::sync::mpsc::unbounded_channel::<(
+        u64,
+        SessionId,
+        Option<u64>,
+        latte_core::PermissionMode,
+    )>();
     let perm_worker_handle = server_handle.clone();
     let perm_worker_feedback = feedback_tx.clone();
     let perm_mode_worker = tokio::spawn(async move {
-        while let Some((change_id, session_id, mode, seq)) = perm_mode_rx.recv().await {
+        let mut chain = std::collections::HashMap::<SessionId, (u64, u64)>::new();
+        let mut settled = std::collections::HashMap::<SessionId, u64>::new();
+        while let Some((change_id, session_id, expected_version, mode)) = perm_mode_rx.recv().await
+        {
+            let effective_expected =
+                expected_version.map(|client_base| match chain.get(&session_id).copied() {
+                    Some((prev_base, server_head)) if prev_base == client_base => server_head,
+                    _ => client_base,
+                });
             let result = perm_worker_handle
-                .set_permission_mode_sequenced(&session_id, mode, Some(seq))
+                .set_permission_mode_versioned(&session_id, mode, effective_expected)
                 .await
                 .map_err(|error| error.to_string());
+            match (&result, expected_version) {
+                (Ok(new_version), Some(client_base)) => {
+                    chain.insert(session_id, (client_base, *new_version));
+                }
+                _ => {
+                    chain.remove(&session_id);
+                }
+            }
+            settled.insert(session_id, change_id);
+            let _ = perm_settled_tx.send(settled.clone());
             let _ =
                 perm_worker_feedback.send(latte_tui::session::SessionUiFeedback::permission_mode(
                     change_id, session_id, mode, result,
@@ -1496,6 +1525,7 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                     submission_id,
                     session_id,
                     expected_session_revision,
+                    expected_permission_mode,
                     prompt,
                 } => {
                     let handle = server_handle.clone();
@@ -1507,7 +1537,13 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                         let command_id =
                             latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7());
                         let result = handle
-                            .follow_up(&session_id, &command_id, expected_session_revision, &prompt)
+                            .follow_up(
+                                &session_id,
+                                &command_id,
+                                expected_session_revision,
+                                &prompt,
+                                expected_permission_mode,
+                            )
                             .await
                             .map(|()| "follow-up completed".into())
                             .map_err(|error| error.to_string());
@@ -1517,13 +1553,14 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                 SessionUiAction::QueueFollowUp {
                     submission_id,
                     session_id,
+                    expected_permission_mode,
                     prompt,
                 } => {
                     let handle = server_handle.clone();
                     let feedback = feedback_tx.clone();
                     tokio::spawn(async move {
                         let result = handle
-                            .queue_follow_up(&session_id, &prompt)
+                            .queue_follow_up(&session_id, &prompt, expected_permission_mode)
                             .await
                             .map(|position| format!("follow-up queued at position {position}"))
                             .map_err(|error| error.to_string());
@@ -1597,7 +1634,21 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                 } => {
                     let handle = server_handle.clone();
                     let feedback = feedback_tx.clone();
+                    let required_change = perm_mode_enqueued
+                        .lock()
+                        .expect("perm mode enqueued lock")
+                        .get(&session_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let mut settled_rx = perm_settled_rx.clone();
                     tokio::spawn(async move {
+                        if required_change > 0 {
+                            let _ = settled_rx
+                                .wait_for(|map| {
+                                    map.get(&session_id).copied().unwrap_or(0) >= required_change
+                                })
+                                .await;
+                        }
                         let snapshot = handle.snapshot(&session_id).await;
                         let result = match snapshot {
                             Ok(snapshot) => {
@@ -1680,24 +1731,20 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                 SessionUiAction::SetPermissionMode {
                     change_id,
                     session_id,
+                    expected_permission_mode_version,
                     mode,
                 } => {
                     if let Some(session_id) = session_id {
-                        let floor = latte_core::wall_time_ms().saturating_mul(1_000);
-                        let mut prev = perm_mode_seq.load(std::sync::atomic::Ordering::Relaxed);
-                        let seq = loop {
-                            let candidate = prev.saturating_add(1).max(floor);
-                            match perm_mode_seq.compare_exchange_weak(
-                                prev,
-                                candidate,
-                                std::sync::atomic::Ordering::SeqCst,
-                                std::sync::atomic::Ordering::Relaxed,
-                            ) {
-                                Ok(_) => break candidate,
-                                Err(actual) => prev = actual,
-                            }
-                        };
-                        let _ = perm_mode_tx.send((change_id, session_id, mode, seq));
+                        perm_mode_enqueued
+                            .lock()
+                            .expect("perm mode enqueued lock")
+                            .insert(session_id, change_id);
+                        let _ = perm_mode_tx.send((
+                            change_id,
+                            session_id,
+                            expected_permission_mode_version,
+                            mode,
+                        ));
                     } else {
                         *current_permission_mode
                             .lock()
@@ -3058,7 +3105,13 @@ mod tests {
         // The runtime builder produces a durable engine for the workspace, so
         // the global database materializes under the storage home.
         let workspace = state.workspaces.get_or_create(root.path()).await.unwrap();
-        assert!(workspace.list_sessions().unwrap().is_empty());
+        assert!(
+            workspace
+                .list_sessions_paged(None, 50)
+                .unwrap()
+                .items
+                .is_empty()
+        );
         assert!(storage_home.join("state.db").is_file());
 
         // The durable session locator resolves nothing for an unknown session.
@@ -3073,6 +3126,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::too_many_lines)]
     async fn workspace_engine_supports_full_session_lifecycle() {
         // Exercises the engine session operations (create/list/rename/fork/
         // snapshot/search) through the server's workspace runtime, covering
@@ -3125,14 +3179,18 @@ mod tests {
         assert_eq!(snapshot.session_id, session_id);
 
         // List sessions.
-        let sessions = workspace.list_sessions().expect("list_sessions");
+        let sessions = workspace
+            .list_sessions_paged(None, 50)
+            .expect("list_sessions")
+            .items;
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id, session_id);
 
         // Search sessions.
         let results = workspace
-            .search_sessions("hello", 10)
-            .expect("search_sessions");
+            .search_sessions_paged("hello", None, 10)
+            .expect("search_sessions")
+            .items;
         assert!(!results.is_empty());
 
         // List session summaries (metadata-only, different from full snapshots).
@@ -3150,8 +3208,14 @@ mod tests {
         // Find by exact title.
         let exact = workspace
             .engine
-            .find_sessions_by_exact_title_for_workspace(&workspace_root, "hello world", 200)
-            .expect("find_sessions_by_exact_title_for_workspace");
+            .find_sessions_by_exact_title_for_workspace_paged(
+                &workspace_root,
+                "hello world",
+                None,
+                200,
+            )
+            .expect("find_sessions_by_exact_title_for_workspace")
+            .items;
         assert_eq!(exact.len(), 1);
 
         // List all sessions (not workspace-filtered) with conversation enrichment.
@@ -3189,7 +3253,10 @@ mod tests {
         assert_eq!(forked.session_id, fork_id);
 
         // List now shows both sessions.
-        let sessions = workspace.list_sessions().expect("list_sessions after fork");
+        let sessions = workspace
+            .list_sessions_paged(None, 50)
+            .expect("list_sessions after fork")
+            .items;
         assert_eq!(sessions.len(), 2);
     }
 
@@ -3477,11 +3544,22 @@ mod tests {
             data_scope_id: "workspace".into(),
             credential_generation: 1,
         };
-        let snapshot = workspace
+        let (accept_tx, _accept_rx) = tokio::sync::oneshot::channel();
+        let snapshot = match workspace
             .runtime
-            .start(session_id, "hello".into(), binding, None)
+            .start_accepted(
+                session_id,
+                latte_core::SessionCommandId::from_uuid(SystemIdSource::default().next_uuid_v7()),
+                "hello".into(),
+                binding,
+                None,
+                accept_tx,
+            )
             .await
-            .unwrap();
+            .unwrap()
+        {
+            latte_core::CreateOutcome::Created(s) | latte_core::CreateOutcome::Replayed(s) => s,
+        };
         assert_eq!(
             snapshot.lifecycle,
             SessionLifecycle::Ready,

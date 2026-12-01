@@ -639,6 +639,7 @@ impl ToolRegistry {
             })
         })
     }
+    #[cfg(test)]
     pub(crate) fn changed_files(&self) -> Result<Vec<String>, ToolError> {
         let (text, truncated) =
             crate::process::supervise_git_changed_files(self.workspace.root(), 64 * 1024)
@@ -756,6 +757,7 @@ impl ToolRegistry {
         Ok(authority)
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_for_engine(
         &self,
         invocation: &ToolInvocation<'_>,

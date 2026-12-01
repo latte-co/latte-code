@@ -230,4 +230,9 @@ fn portable_and_unix_e2e_targets_have_explicit_platform_boundaries() {
             "{target} must serialize scheduler-sensitive final-binary tests"
         );
     }
+    let coverage_e2e_script =
+        include_str!("../../../scripts/coverage-e2e.sh").replace("\r\n", "\n");
+    assert!(support.contains("-child-%p.profraw"));
+    assert!(coverage_e2e_script.contains("*-child-*.profraw)"));
+    assert!(coverage_e2e_script.contains("--fail-under-lines 90"));
 }
