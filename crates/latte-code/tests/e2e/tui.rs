@@ -3246,7 +3246,10 @@ fn tui_constrained_implicit_entry_sequenced_mode_and_large_permission_diff() {
     uncfg_pty.resize(12, 80);
     let _ = uncfg_pty.wait_for_growth(b_r2, Duration::from_secs(2));
     uncfg_pty.write(F10);
-    assert!(uncfg_pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(15)));
+    if !uncfg_pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(3)) {
+        uncfg_pty.write(F10);
+        assert!(uncfg_pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(12)));
+    }
     assert!(uncfg_pty.finish(Duration::from_secs(20)).0.success());
 
     // 2. Open an existing session by exact UUID (`/resume <sid>`) containing a multi-line

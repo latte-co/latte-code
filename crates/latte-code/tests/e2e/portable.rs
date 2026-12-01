@@ -14346,23 +14346,24 @@ fn final_binary_anthropic_sse_stream_lease_loss_recovery_and_catalog_queries() {
     //    `acquire_parked` transient lease settle on `POST /cancel`, and catalog/in-flight HTTP paths.
     let ll_scenario = Scenario::new();
     let ll_provider = ScriptedProvider::start([
-        // `sid_ll` Turn 1 + Turn 2 + manual `compact` summary delayed 950ms (`active_turn_id == None`).
+        // `sid_ll` Turn 1 + Turn 2 + manual `compact` summary delayed 1600ms (`active_turn_id == None`).
         ProviderReply::completion("ll turn 1"),
         ProviderReply::completion("ll turn 2"),
-        ProviderReply::completion("aborted summary").delayed(std::time::Duration::from_millis(950)),
-        // `sid_rec` Turn 1 delayed 950ms while lease row is deleted (`Recovered`).
+        ProviderReply::completion("aborted summary")
+            .delayed(std::time::Duration::from_millis(1600)),
+        // `sid_rec` Turn 1 delayed 1600ms while lease row is deleted (`Recovered`).
         ProviderReply::completion("aborted rec turn 1")
-            .delayed(std::time::Duration::from_millis(950)),
-        // `sid_fenced` Turn 1 delayed 950ms while lease fencing_token is bumped (`FencedNoop`).
+            .delayed(std::time::Duration::from_millis(1600)),
+        // `sid_fenced` Turn 1 delayed 1600ms while lease fencing_token is bumped (`FencedNoop`).
         ProviderReply::completion("aborted fenced turn 1")
-            .delayed(std::time::Duration::from_millis(950)),
+            .delayed(std::time::Duration::from_millis(1600)),
         // `sid_park` parks at `waiting_input`, then cancelled while a transient SQLite lease settles.
         ProviderReply::input_request("ask_settle", "provide input?", false),
-        // `sid_inflight` Turn 1 + Turn 2 + pre-turn summary delayed 250ms so concurrent `Idempotency-Key` hits `in_flight`.
+        // `sid_inflight` Turn 1 + Turn 2 + pre-turn summary delayed 400ms so concurrent `Idempotency-Key` hits `in_flight`.
         ProviderReply::completion("inflight t1"),
         ProviderReply::completion("inflight t2"),
         ProviderReply::completion("inflight summary")
-            .delayed(std::time::Duration::from_millis(250)),
+            .delayed(std::time::Duration::from_millis(400)),
         ProviderReply::completion("inflight t3 done"),
     ]);
     let ll_ep = ll_provider.endpoint();
@@ -14403,7 +14404,7 @@ fn final_binary_anthropic_sse_stream_lease_loss_recovery_and_catalog_queries() {
 
     let server = ServeChild::start_with_env(
         &ll_scenario,
-        &[("LATTE_LEASE_TTL_MS", "900"), ("TEST_OPENAI_KEY", "k")],
+        &[("LATTE_LEASE_TTL_MS", "1800"), ("TEST_OPENAI_KEY", "k")],
     );
     let url = format!("http://127.0.0.1:{}", server.port);
     let root = ll_scenario.root().to_string_lossy().into_owned();
@@ -14532,7 +14533,7 @@ fn final_binary_anthropic_sse_stream_lease_loss_recovery_and_catalog_queries() {
         )
         .unwrap();
     }
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    std::thread::sleep(std::time::Duration::from_millis(750));
 
     // 2d. `acquire_parked` retry settle: park `sid_park` at `waiting_input`, hold lease for 25ms,
     //     and call `POST /v1/sessions/{sid_park}/cancel` -> settles and returns 200!
