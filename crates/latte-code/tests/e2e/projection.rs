@@ -1,4 +1,6 @@
-use super::support::{ProviderReply, PtySession, Scenario, ScriptedProvider, wait_until};
+use super::support::{
+    ProviderReply, PtySession, ReplyGate, Scenario, ScriptedProvider, wait_until,
+};
 use latte_core::{
     EffectId, Evidence, FailureCode, Handoff, IdSource, PendingPermission, Retryability,
     SessionCommandId, SessionId, SessionProviderBinding, SystemIdSource, TranscriptKind,
@@ -386,32 +388,55 @@ fn constrained_idle_view_and_retry_progress_render_in_real_ptys() {
     assert!(narrow_pty.finish(Duration::from_secs(5)).0.success());
 
     let retry = Scenario::new();
+    let first_attempt_gate = ReplyGate::new();
+    let second_attempt_gate = ReplyGate::new();
     let provider = ScriptedProvider::start([
         ProviderReply::json(503, &serde_json::json!({"error":"retry matrix"}))
-            .header("Retry-After", "0"),
-        // Keep the second request in flight long enough for an instrumented,
-        // contended PTY renderer to expose the retry progress frame.
-        ProviderReply::completion("retry matrix completed").delayed(Duration::from_secs(1)),
+            .header("Retry-After", "0")
+            .gated(&first_attempt_gate),
+        ProviderReply::completion("retry matrix completed").gated(&second_attempt_gate),
     ]);
     retry.write_config_with_provider_fields(
         provider.endpoint(),
         r#"["/bin/pwd"]"#,
         ".latte/latte-code.db",
-        ",timeout_ms:2000,max_attempts:2",
+        ",timeout_ms:10000,max_attempts:2",
     );
     let mut command = retry.command(&["tui"]);
     command.env("TEST_OPENAI_KEY", "retry-secret");
     let mut retry_pty = PtySession::spawn_with_size(command, 24, 74);
-    assert!(retry_pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    assert!(retry_pty.wait_for_output(TUI_READY, Duration::from_secs(10)));
     retry_pty.write(b"retry with visible progress\r");
-    assert!(provider.wait_for_calls(2, Duration::from_secs(5)));
-    assert!(retry_pty.wait_for_output(b"provider attempt 2", Duration::from_secs(5)));
+    // Hold attempt 1 until the TUI has synchronized the newly created Running
+    // session; otherwise attempt 2 progress can arrive while selected_session
+    // is still None and be wiped by the initial snapshot load.
+    assert!(provider.wait_for_calls(1, Duration::from_secs(10)));
+    assert!(retry_pty.wait_for_output(b"Running", Duration::from_secs(10)));
+    first_attempt_gate.release();
+    assert!(provider.wait_for_calls(2, Duration::from_secs(10)));
+    let mut cols = 74_u16;
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            if retry_pty.wait_for_output(b"provider attempt 2", Duration::from_millis(200)) {
+                return true;
+            }
+            // Ratatui diffs `… provider attempt 1` → `… provider attempt 2` down to
+            // the single trailing digit `'2'`. Nudging the viewport width forces a
+            // full-buffer redraw so raw PTY capture observes the complete phrase.
+            cols = if cols == 74 { 75 } else { 74 };
+            retry_pty.resize(24, cols);
+            false
+        }),
+        "retry progress was not rendered in PTY: {}",
+        String::from_utf8_lossy(&retry_pty.output())
+    );
+    second_attempt_gate.release();
     let engine = latte_engine::EngineBuilder::new()
         .workspace_root(retry.root())
         .database_path(retry.database_path())
         .build()
         .unwrap();
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(Duration::from_secs(10), || {
         crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
             sessions.len() == 1
                 && sessions[0].lifecycle == latte_core::SessionLifecycle::Ready
@@ -423,7 +448,7 @@ fn constrained_idle_view_and_retry_progress_render_in_real_ptys() {
     }));
     provider.assert_consumed();
     retry_pty.write(F10);
-    assert!(retry_pty.finish(Duration::from_secs(5)).0.success());
+    assert!(retry_pty.finish(Duration::from_secs(10)).0.success());
 }
 
 #[cfg(unix)]

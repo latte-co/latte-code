@@ -338,6 +338,47 @@ pub struct ProviderRequest {
     pub body: Value,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ReplyGate {
+    shared: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl ReplyGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn release(&self) {
+        let (lock, condvar) = &*self.shared;
+        *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        condvar.notify_all();
+    }
+
+    fn wait_open(&self, stop: &AtomicBool, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let (lock, condvar) = &*self.shared;
+        let mut open = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*open {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("timed out waiting for ReplyGate release".into());
+            };
+            let slice = remaining.min(Duration::from_millis(50));
+            open = condvar
+                .wait_timeout(open, slice)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ProviderReply {
     status: u16,
@@ -345,6 +386,7 @@ pub struct ProviderReply {
     body: Vec<u8>,
     headers: BTreeMap<String, String>,
     delay_before_reply: Duration,
+    gate: Option<ReplyGate>,
     chunk_size: Option<usize>,
     inter_chunk_delay: Duration,
 }
@@ -424,6 +466,7 @@ impl ProviderReply {
             body: body.into(),
             headers: BTreeMap::new(),
             delay_before_reply: Duration::ZERO,
+            gate: None,
             chunk_size: None,
             inter_chunk_delay: Duration::ZERO,
         }
@@ -436,6 +479,11 @@ impl ProviderReply {
 
     pub fn delayed(mut self, delay: Duration) -> Self {
         self.delay_before_reply = delay;
+        self
+    }
+
+    pub fn gated(mut self, gate: &ReplyGate) -> Self {
+        self.gate = Some(gate.clone());
         self
     }
 
@@ -508,11 +556,12 @@ impl ScriptedProvider {
                         body: br#"{"error":"unexpected request"}"#.to_vec(),
                         headers: BTreeMap::new(),
                         delay_before_reply: Duration::ZERO,
+                        gate: None,
                         chunk_size: None,
                         inter_chunk_delay: Duration::ZERO,
                     })
                 };
-                if let Err(error) = write_provider_reply(&mut stream, &reply) {
+                if let Err(error) = write_provider_reply(&mut stream, &reply, &worker_stop) {
                     let mut state = worker_shared
                         .state
                         .lock()
@@ -651,7 +700,14 @@ fn read_provider_request(stream: &mut TcpStream) -> Result<ProviderRequest, Stri
     })
 }
 
-fn write_provider_reply(stream: &mut TcpStream, reply: &ProviderReply) -> Result<(), String> {
+fn write_provider_reply(
+    stream: &mut TcpStream,
+    reply: &ProviderReply,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    if let Some(gate) = &reply.gate {
+        gate.wait_open(stop, Duration::from_secs(10))?;
+    }
     if !reply.delay_before_reply.is_zero() {
         thread::sleep(reply.delay_before_reply);
     }
