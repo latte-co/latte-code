@@ -2225,6 +2225,9 @@ fn final_binary_git_diff_uses_isolated_git_dir_immune_to_concurrent_filter_confi
 
     let base_git_cfg = std::fs::read_to_string(scenario.root().join(".git/config")).unwrap();
     let included_cfg = scenario.home().join("included-evil.gitconfig");
+    let inc_tmp = scenario.home().join("included-evil.gitconfig.tmp");
+    let cfg_tmp = scenario.home().join("repo-gitconfig.tmp");
+    let attr_tmp = scenario.home().join("repo-gitattributes.tmp");
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
     let git_cfg_path = scenario.root().join(".git/config");
@@ -2232,31 +2235,43 @@ fn final_binary_git_diff_uses_isolated_git_dir_immune_to_concurrent_filter_confi
     let helper_str = helper.display().to_string();
 
     // Continuously rotate brand-new filter names across `.git/config`, included config,
-    // and `.gitattributes` while `latte-code` executes multiple `git_diff` rounds in Ask mode.
+    // and `.gitattributes` via atomic rename (matching `git config`'s lockfile replacement
+    // so `.git/config` is never observed truncated mid-write) while `latte-code` executes
+    // multiple `git_diff` rounds in Ask mode.
     let mutator = std::thread::spawn(move || {
         let mut idx = 0_u64;
         while !stop_bg.load(Ordering::Relaxed) {
             idx = idx.wrapping_add(1);
             let driver = format!("dynamic_{}", idx % 8);
             let inc_driver = format!("inc_{}", (idx + 1) % 8);
-            let _ = std::fs::write(
-                &included_cfg,
+            if std::fs::write(
+                &inc_tmp,
                 format!(
                     "[filter \"{inc_driver}\"]\n\tclean = {helper_str}\n\tprocess = {helper_str}\n\trequired = true\n"
                 ),
-            );
+            )
+            .is_ok()
+            {
+                let _ = std::fs::rename(&inc_tmp, &included_cfg);
+            }
             let mut full_cfg = base_git_cfg.clone();
             let _ = write!(
                 full_cfg,
                 "\n[include]\n\tpath = {}\n[filter \"{driver}\"]\n\tclean = {helper_str}\n\tprocess = {helper_str}\n\trequired = true\n",
                 included_cfg.display()
             );
-            let _ = std::fs::write(&git_cfg_path, full_cfg);
-            let _ = std::fs::write(
-                &git_attr_path,
+            if std::fs::write(&cfg_tmp, full_cfg).is_ok() {
+                let _ = std::fs::rename(&cfg_tmp, &git_cfg_path);
+            }
+            if std::fs::write(
+                &attr_tmp,
                 format!("*.rs filter={driver}\n*.rs filter={inc_driver}\n"),
-            );
-            std::thread::yield_now();
+            )
+            .is_ok()
+            {
+                let _ = std::fs::rename(&attr_tmp, &git_attr_path);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
     });
 
