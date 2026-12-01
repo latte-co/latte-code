@@ -810,7 +810,10 @@ where
         if remaining.is_zero() {
             return Err(ProviderError::Timeout);
         }
-        let sent = tokio::time::timeout(remaining, make_builder().json(body).send()).await;
+        let sent = tokio::select! {
+            res = tokio::time::timeout(remaining, make_builder().json(body).send()) => res,
+            () = context.cancellation.cancelled() => return Err(ProviderError::Cancelled),
+        };
         let response = match sent {
             Err(_) => return Err(ProviderError::Timeout),
             Ok(Err(error)) if error.is_connect() && attempt < max_attempts => {
@@ -972,10 +975,12 @@ async fn send_json_once(
     if remaining.is_zero() {
         return Err(ProviderError::Timeout);
     }
-    let response = tokio::time::timeout(remaining, builder.json(body).send())
-        .await
-        .map_err(|_| ProviderError::Timeout)?
-        .map_err(|error| ProviderError::Transport(error.to_string()))?;
+    let response = tokio::select! {
+        res = tokio::time::timeout(remaining, builder.json(body).send()) => res,
+        () = context.cancellation.cancelled() => return Err(ProviderError::Cancelled),
+    }
+    .map_err(|_| ProviderError::Timeout)?
+    .map_err(|error| ProviderError::Transport(error.to_string()))?;
     if !response.status().is_success() {
         let status = response.status().as_u16();
         let request_id = extract_request_id(response.headers());

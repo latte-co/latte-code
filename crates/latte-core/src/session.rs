@@ -86,6 +86,22 @@ impl SessionLifecycle {
     }
 }
 
+/// Observable lifecycle of one queued follow-up item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum QueuedFollowUpStatus {
+    Queued,
+    Dispatched {
+        turn_id: TurnId,
+    },
+    Rejected {
+        expected_permission_mode: PermissionMode,
+        actual_permission_mode: PermissionMode,
+    },
+    Discarded,
+    Expired,
+}
+
 /// Session-scoped permission posture enforced by `latte-engine`.
 ///
 /// Hard safety boundaries (workspace path containment, symlink mutation

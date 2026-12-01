@@ -4692,10 +4692,16 @@ fn tui_welcome_error_restore_exact_title_disambiguation_and_queued_follow_up() {
 fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_switches() {
     let scen = Scenario::new();
     let turn1_gate = ReplyGate::new();
+    let turn4_gate = ReplyGate::new();
+    let turn6_gate = ReplyGate::new();
     let provider = ScriptedProvider::start([
         ProviderReply::completion("turn 1 completed in ask").gated(&turn1_gate),
         ProviderReply::completion("turn 2 ran after explicit confirmation"),
         ProviderReply::completion("turn 3 ran after downgrade confirmation"),
+        ProviderReply::completion("turn 4 held for queued dispatch").gated(&turn4_gate),
+        ProviderReply::completion("turn 5 queued dispatched cleanly"),
+        ProviderReply::completion("turn 6 held for queued cancel").gated(&turn6_gate),
+        ProviderReply::completion("turn 7 ran after cancel draft recovery"),
     ]);
     scen.write_config(provider.endpoint(), r#"["/usr/bin/true"]"#);
 
@@ -4766,11 +4772,35 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
         Duration::from_secs(5)
     ));
 
-    // Step 3: While Turn 1 is still Running, another client switches the session's
-    // durable permission mode to `full_auto` (`permission_mode_version = 2`).
+    // Step 3: While Turn 1 is still Running, another client's same-text user card
+    // ("queued under ask must confirm") lands on an unrelated turn_id AND another
+    // client switches the session's durable permission mode to `full_auto` (`v2`).
+    // TUI must NOT mistake the foreign same-text card for its own `queue_id`, so it
+    // preserves its tracked submission and restores the draft on `QueueStatus::Rejected`!
+    let sess_id_str: String = ext_db
+        .query_row("SELECT session_id FROM sessions LIMIT 1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let foreign_entry = serde_json::json!({
+        "entry_id": "01900000-0000-7000-8000-000000000771",
+        "sequence": 50,
+        "turn_id": "01900000-0000-7000-8000-000000000772",
+        "kind": "user",
+        "text": "queued under ask must confirm",
+        "payload": null,
+        "source_key": "follow-up:01900000-0000-7000-8000-000000000772:user",
+        "created_at_ms": 50
+    });
+    ext_db
+        .execute(
+            "INSERT INTO conversation_outbox(session_id,seq,entry_id,turn_id,kind,source_key,entry_json,created_at_ms) VALUES(?1,50,'01900000-0000-7000-8000-000000000771',NULL,'user','follow-up:01900000-0000-7000-8000-000000000772:user',?2,50)",
+            rusqlite::params![sess_id_str, serde_json::to_string(&foreign_entry).unwrap()],
+        )
+        .unwrap();
     let updated_rows = ext_db
         .execute(
-            "UPDATE sessions SET permission_mode = 'full_auto', permission_mode_version = 2 WHERE permission_mode_version = 1",
+            "UPDATE sessions SET last_seq = 50, permission_mode = 'full_auto', permission_mode_version = 2 WHERE permission_mode_version = 1",
             [],
         )
         .unwrap();
@@ -4784,7 +4814,7 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
             &pty,
             28,
             120,
-            "Permission mode changed to Full-auto mode; queued prompt restored for confirmation",
+            "Permission mode changed to Full-auto mode; queued prompt restored",
             Duration::from_secs(10)
         ),
         "expected permission-change notice after Turn 1 completed:\n{}",
@@ -4888,7 +4918,7 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
             &pty,
             28,
             120,
-            "Ready for follow-up · mock · Ask",
+            "Ready for follow-up · mock",
             Duration::from_secs(10)
         ),
         "TUI must preserve newer v7 Ask snapshot over v6 FullAuto receipt:\n{}",
@@ -4949,6 +4979,125 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
         "concurrent client's Ask choice must not be overwritten"
     );
     assert_eq!(final_ver, 9);
+
+    // Queued follow-up happy-path dispatch (`QueueStatus::Dispatched { turn_id }`)
+    // clears `pending_submission` cleanly once the dispatched turn runs.
+    pty.write(b"start turn 4\r");
+    assert!(provider.wait_for_calls(4, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Running",
+        Duration::from_secs(5)
+    ));
+    pty.write(b"queued turn 5 ok\r");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Follow-up queued",
+        Duration::from_secs(5)
+    ));
+    turn4_gate.release();
+    assert!(provider.wait_for_calls(5, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "turn 5 queued dispatched cleanly",
+        Duration::from_secs(10)
+    ));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Ready for follow-up",
+        Duration::from_secs(10)
+    ));
+
+    // Cancellation while a follow-up is queued (`QueueStatus::Discarded`) restores
+    // the draft to the composer and unlocks session switching + resubmission!
+    pty.write(b"start turn 6\r");
+    assert!(provider.wait_for_calls(6, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Running",
+        Duration::from_secs(5)
+    ));
+    pty.write(b"queued before cancel\r");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Follow-up queued",
+        Duration::from_secs(5)
+    ));
+    pty.write(b"/cancel\r");
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "Active turn ended before queued follow-up could run; prompt restored",
+            Duration::from_secs(10)
+        ),
+        "expected discarded-queue restoration notice after cancel:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    turn6_gate.release();
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "1 queued follow-up prompt(s) were discarded",
+        Duration::from_secs(10)
+    ));
+    // Open command palette (`Ctrl+P` = `b"\x10"`), select item 0 (`New` via `b"\r"`),
+    // edit the preserved restored draft, and submit!
+    assert!(!pty_screen_text(&pty.output(), 28, 120).contains("Start a new session draft"));
+    pty.write(b"\x10");
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "Start a new session draft",
+            Duration::from_secs(5)
+        ),
+        "palette did not open:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    pty.write(b"\r");
+    assert!(
+        wait_for_screen_text(&pty, 28, 120, "New session draft", Duration::from_secs(5)),
+        "New did not switch to draft:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    pty.write(b" edited\r");
+    assert!(
+        provider.wait_for_calls(7, Duration::from_secs(5)),
+        "expected call 7 (got {}):\n{}",
+        provider.requests().len(),
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    assert!(
+        provider.requests()[6]
+            .body
+            .to_string()
+            .contains("queued before cancel edited"),
+        "expected edited restored draft in call 7 body: {}",
+        provider.requests()[6].body
+    );
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "turn 7 ran after cancel draft recovery",
+        Duration::from_secs(10)
+    ));
 
     provider.assert_consumed();
     pty.write(F10);

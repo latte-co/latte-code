@@ -550,15 +550,18 @@ async fn sse_event_type_completeness() {
     .unwrap();
     assert_eq!(progress["type"].as_str(), Some("progress"));
 
-    let queue_rejected = serde_json::to_value(latte_server::http::ServerEvent::QueueRejected {
+    let queue_status = serde_json::to_value(latte_server::http::ServerEvent::QueueStatus {
         session_id: "s".into(),
         queue_id: "q1".into(),
-        expected_permission_mode: latte_core::PermissionMode::Ask,
-        actual_permission_mode: latte_core::PermissionMode::FullAuto,
+        status: latte_core::QueuedFollowUpStatus::Rejected {
+            expected_permission_mode: latte_core::PermissionMode::Ask,
+            actual_permission_mode: latte_core::PermissionMode::FullAuto,
+        },
     })
     .unwrap();
-    assert_eq!(queue_rejected["type"].as_str(), Some("queue_rejected"));
-    assert_eq!(queue_rejected["queue_id"].as_str(), Some("q1"));
+    assert_eq!(queue_status["type"].as_str(), Some("queue_status"));
+    assert_eq!(queue_status["queue_id"].as_str(), Some("q1"));
+    assert_eq!(queue_status["status"]["status"].as_str(), Some("rejected"));
 
     let resync = serde_json::to_value(latte_server::http::ServerEvent::ResyncRequired).unwrap();
     assert_eq!(resync["type"].as_str(), Some("resync_required"));

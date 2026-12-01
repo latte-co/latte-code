@@ -133,7 +133,7 @@ Response: 202 { "queue_id": "...", "position": 1 }
 **查询排队项状态**
 ```
 GET /v1/sessions/{id}/queue/{queue_id}
-Response: 200 { "queue_id": "...", "status": "queued" | "rejected" | "dispatched_or_expired", ... }
+Response: 200 { "queue_id": "...", "status": "queued" | "dispatched" | "rejected" | "discarded" | "expired", ... }
 ```
 
 **解析权限请求**
@@ -253,7 +253,7 @@ SSE 是通知通道，不是持久事件日志：事件不带 `id:` 字段，ser
 **事件类型**：
 - `session_changed`：持久化唤醒信号。客户端应拉取 session 快照。
 - `progress`：瞬态流式进度通知，丢失只影响 UI 流畅度，不影响正确性。
-- `queue_rejected`：某条排队项在出队建轮时因 `expected_permission_mode` 失配被单项拒绝（不影响后续仍匹配的排队项）；客户端若重连丢失该帧，可通过 `GET /v1/sessions/{id}/queue/{queue_id}` 查询单项状态补齐。
+- `queue_status`：某条排队项离开等待队列时的单项结局通知（`dispatched` 携带启动轮次的 `turn_id`、`rejected` 携带期望与实际权限姿态、`discarded` 表示当前轮次取消或终态结束导致未执行即丢弃）；客户端若重连丢失该帧，可通过 `GET /v1/sessions/{id}/queue/{queue_id}` 查询单项状态补齐。
 - `resync_required`：客户端必须重新拉取全部状态。
 - 未知 event type：客户端必须忽略（不报错、不断开），以便 v1 内新增事件类型。
 

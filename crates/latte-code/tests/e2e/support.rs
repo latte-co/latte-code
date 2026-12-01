@@ -700,6 +700,21 @@ fn read_provider_request(stream: &mut TcpStream) -> Result<ProviderRequest, Stri
     })
 }
 
+fn map_reply_io_result(result: std::io::Result<()>) -> Result<(), String> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn write_provider_reply(
     stream: &mut TcpStream,
     reply: &ProviderReply,
@@ -725,35 +740,27 @@ fn write_provider_reply(
         504 => "Gateway Timeout",
         _ => "Response",
     };
-    write!(
+    map_reply_io_result(write!(
         stream,
         "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         reply.status,
         reply.content_type,
         reply.body.len()
-    )
-    .map_err(|error| error.to_string())?;
+    ))?;
     for (name, value) in &reply.headers {
-        write!(stream, "{name}: {value}\r\n").map_err(|error| error.to_string())?;
+        map_reply_io_result(write!(stream, "{name}: {value}\r\n"))?;
     }
-    stream
-        .write_all(b"\r\n")
-        .map_err(|error| error.to_string())?;
+    map_reply_io_result(stream.write_all(b"\r\n"))?;
     if let Some(chunk_size) = reply.chunk_size {
         for (index, chunk) in reply.body.chunks(chunk_size).enumerate() {
-            stream
-                .write_all(chunk)
-                .and_then(|()| stream.flush())
-                .map_err(|error| error.to_string())?;
+            map_reply_io_result(stream.write_all(chunk).and_then(|()| stream.flush()))?;
             if (index + 1) * chunk_size < reply.body.len() && !reply.inter_chunk_delay.is_zero() {
                 thread::sleep(reply.inter_chunk_delay);
             }
         }
         Ok(())
     } else {
-        stream
-            .write_all(&reply.body)
-            .map_err(|error| error.to_string())
+        map_reply_io_result(stream.write_all(&reply.body))
     }
 }
 

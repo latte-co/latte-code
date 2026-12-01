@@ -808,23 +808,21 @@ fn spawn_sse_bridge_with_feedback(
                             let _ = progress_tx.send(progress);
                         }
                     }
-                    Ok(Some(server_client::StreamEvent::QueueRejected {
+                    Ok(Some(server_client::StreamEvent::QueueStatus {
                         session_id,
                         queue_id,
-                        actual_permission_mode,
-                        ..
+                        status,
                     })) => {
                         if let Some(feedback) = &feedback_tx
                             && let Ok(parsed_session_id) =
                                 server_client::parse_session_id(&session_id)
                         {
-                            let _ = feedback.send(
-                                latte_tui::session::SessionUiFeedback::queue_rejected(
+                            let _ =
+                                feedback.send(latte_tui::session::SessionUiFeedback::queue_status(
                                     parsed_session_id,
                                     queue_id,
-                                    actual_permission_mode,
-                                ),
-                            );
+                                    status,
+                                ));
                         }
                         if event_tx.send(ProjectionEvent::SessionChanged).is_err() {
                             return; // TUI dropped the receiver
@@ -1601,49 +1599,25 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                     expected_permission_mode,
                     prompt,
                 } => {
-                    let handle = server_handle.clone();
-                    let feedback = feedback_tx.clone();
-                    tokio::spawn(async move {
-                        match handle
-                            .queue_follow_up(&session_id, &prompt, expected_permission_mode)
-                            .await
-                        {
-                            Ok((queue_id, position)) => {
-                                let _ = feedback.send(SessionUiFeedback::queue_accepted(
-                                    submission_id,
-                                    queue_id,
-                                ));
-                                let _ = feedback.send(SessionUiFeedback::submission(
-                                    submission_id,
-                                    Ok(format!("follow-up queued at position {position}")),
-                                ));
-                            }
-                            Err(error) => {
-                                let _ = feedback.send(SessionUiFeedback::submission(
-                                    submission_id,
-                                    Err(error.to_string()),
-                                ));
-                            }
-                        }
-                    });
+                    spawn_tui_queue_follow_up_action(
+                        server_handle.clone(),
+                        feedback_tx.clone(),
+                        submission_id,
+                        session_id,
+                        expected_permission_mode,
+                        prompt,
+                    );
                 }
                 SessionUiAction::CheckQueuedFollowUp {
                     session_id,
                     queue_id,
                 } => {
-                    let handle = server_handle.clone();
-                    let feedback = feedback_tx.clone();
-                    tokio::spawn(async move {
-                        if let Ok(Some(actual_mode)) =
-                            handle.queued_follow_up_status(&session_id, &queue_id).await
-                        {
-                            let _ = feedback.send(SessionUiFeedback::queue_rejected(
-                                session_id,
-                                queue_id,
-                                actual_mode,
-                            ));
-                        }
-                    });
+                    spawn_tui_check_queued_follow_up_action(
+                        server_handle.clone(),
+                        feedback_tx.clone(),
+                        session_id,
+                        queue_id,
+                    );
                 }
                 SessionUiAction::Cancel { session_id } => {
                     let handle = server_handle.clone();
@@ -1885,6 +1859,56 @@ fn spawn_tui_compact_action(
             .map(|outcome| server_client::render_compact(&outcome))
             .map_err(|error| error.to_string());
         let _ = feedback.send(latte_tui::session::SessionUiFeedback::compaction(result));
+    });
+}
+
+fn spawn_tui_queue_follow_up_action(
+    handle: server_client::ServerHandle,
+    feedback: std::sync::mpsc::Sender<latte_tui::session::SessionUiFeedback>,
+    submission_id: u64,
+    session_id: SessionId,
+    expected_permission_mode: Option<latte_core::PermissionMode>,
+    prompt: String,
+) {
+    tokio::spawn(async move {
+        match handle
+            .queue_follow_up(&session_id, &prompt, expected_permission_mode)
+            .await
+        {
+            Ok((queue_id, position)) => {
+                let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_accepted(
+                    submission_id,
+                    queue_id,
+                ));
+                let _ = feedback.send(latte_tui::session::SessionUiFeedback::submission(
+                    submission_id,
+                    Ok(format!("follow-up queued at position {position}")),
+                ));
+            }
+            Err(error) => {
+                let _ = feedback.send(latte_tui::session::SessionUiFeedback::submission(
+                    submission_id,
+                    Err(error.to_string()),
+                ));
+            }
+        }
+    });
+}
+
+fn spawn_tui_check_queued_follow_up_action(
+    handle: server_client::ServerHandle,
+    feedback: std::sync::mpsc::Sender<latte_tui::session::SessionUiFeedback>,
+    session_id: SessionId,
+    queue_id: String,
+) {
+    tokio::spawn(async move {
+        if let Ok(status) = handle.queued_follow_up_status(&session_id, &queue_id).await
+            && !matches!(status, latte_core::QueuedFollowUpStatus::Queued)
+        {
+            let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_status(
+                session_id, queue_id, status,
+            ));
+        }
     });
 }
 
@@ -5359,14 +5383,14 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn sse_bridge_forwards_queue_rejected_feedback() {
+    async fn sse_bridge_forwards_queue_status_feedback() {
         use axum::response::sse::{Event, Sse};
         use futures::stream;
 
         async fn events() -> Sse<impl stream::Stream<Item = Result<Event, std::convert::Infallible>>>
         {
-            let stream = stream::iter(vec![Ok(Event::default().event("queue_rejected").data(
-                r#"{"session_id":"01900000-0000-7000-8000-000000000001","queue_id":"q-99","expected_permission_mode":"ask","actual_permission_mode":"full_auto"}"#,
+            let stream = stream::iter(vec![Ok(Event::default().event("queue_status").data(
+                r#"{"session_id":"01900000-0000-7000-8000-000000000001","queue_id":"q-99","status":{"status":"rejected","expected_permission_mode":"ask","actual_permission_mode":"full_auto"}}"#,
             ))]);
             Sse::new(stream)
         }
@@ -5399,13 +5423,16 @@ mod tests {
 
         let fb = feedback_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("expected QueueRejected feedback");
+            .expect("expected QueueStatus feedback");
         assert_eq!(
             fb,
-            latte_tui::session::SessionUiFeedback::queue_rejected(
+            latte_tui::session::SessionUiFeedback::queue_status(
                 crate::server_client::parse_session_id(sid).unwrap(),
                 "q-99".into(),
-                latte_core::PermissionMode::FullAuto,
+                latte_core::QueuedFollowUpStatus::Rejected {
+                    expected_permission_mode: latte_core::PermissionMode::Ask,
+                    actual_permission_mode: latte_core::PermissionMode::FullAuto,
+                },
             )
         );
         let ev = event_rx
@@ -5750,6 +5777,216 @@ mod tests {
             err_feedback,
             latte_tui::session::SessionUiFeedback::Compaction(Err(message))
                 if message.contains("session is busy")
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::too_many_lines)]
+    async fn spawn_tui_queue_follow_up_and_status_actions_cover_v2_and_legacy_v1_contract() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use latte_tui::session::{SessionUiFeedback, SessionUiInput, SessionUiModel, reduce};
+
+        let session_id = SessionId::from_uuid(
+            uuid::Uuid::parse_str("01900000-0000-7000-8000-000000000021").unwrap(),
+        );
+        let active_turn_id = latte_core::TurnId::from_uuid(
+            uuid::Uuid::parse_str("01900000-0000-7000-8000-000000000022").unwrap(),
+        );
+        let dispatched_turn_id = latte_core::TurnId::from_uuid(
+            uuid::Uuid::parse_str("01900000-0000-7000-8000-000000000023").unwrap(),
+        );
+        let mut running_snapshot: latte_core::SessionSnapshot = serde_json::from_str(
+            &projection_snapshot_body(&session_id.to_string(), &projection_user_entry("init", 1)),
+        )
+        .unwrap();
+        running_snapshot.lifecycle = latte_core::SessionLifecycle::Running;
+        running_snapshot.active_turn_id = Some(active_turn_id);
+        running_snapshot.latest_turn_id = Some(active_turn_id);
+        running_snapshot.turns = vec![latte_core::SessionTurnSummary {
+            turn_id: active_turn_id,
+            parent_turn_id: None,
+            turn_ordinal: 1,
+            status: latte_core::SessionTurnStatus::Running,
+            turn_revision: 1,
+            completed_at_ms: None,
+            failure_code: None,
+        }];
+
+        // 1. Legacy v1 server returns `202 {"position":1}` without `queue_id`:
+        //    TUI accepts the queued prompt without retry error or restoring composer text.
+        let (v1_url, _v1_server) = start_session_mock_server(|method, path| {
+            if method == "POST" && path.ends_with("/queue") {
+                (202, "application/json".into(), r#"{"position":1}"#.into())
+            } else {
+                (404, "application/json".into(), "{}".into())
+            }
+        });
+        let v1_client = crate::server_client::ServerClient::new(v1_url, "token".into());
+        let mut v1_model = SessionUiModel::default();
+        reduce(
+            &mut v1_model,
+            SessionUiInput::Snapshot(vec![running_snapshot.clone()]),
+        );
+        v1_model.composer = "legacy v1 follow-up".into();
+        let _ = reduce(
+            &mut v1_model,
+            SessionUiInput::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        );
+        let (v1_tx, v1_rx) = std::sync::mpsc::channel();
+        super::spawn_tui_queue_follow_up_action(
+            v1_client.handle(),
+            v1_tx,
+            1,
+            session_id,
+            Some(latte_core::PermissionMode::Ask),
+            "legacy v1 follow-up".into(),
+        );
+        let fb1 = v1_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let fb2 = v1_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(fb1, SessionUiFeedback::queue_accepted(1, None));
+        assert!(matches!(
+            fb2,
+            SessionUiFeedback::SubmissionResult {
+                submission_id: 1,
+                result: Ok(_)
+            }
+        ));
+        reduce(
+            &mut v1_model,
+            SessionUiInput::QueueAccepted {
+                submission_id: 1,
+                queue_id: None,
+            },
+        );
+        reduce(
+            &mut v1_model,
+            SessionUiInput::SubmissionCompleted { submission_id: 1 },
+        );
+        reduce(
+            &mut v1_model,
+            SessionUiInput::Snapshot(vec![running_snapshot.clone()]),
+        );
+        assert!(v1_model.submission_error.is_none());
+        assert!(v1_model.composer.is_empty());
+        assert!(v1_model.pending_submission.is_some());
+
+        // 2. v2 queue receipt + status polling (`Queued` suppressed, `Dispatched` & `Discarded` forwarded) + error path.
+        let disp_tid = dispatched_turn_id;
+        let (v2_url, _v2_server) = start_session_mock_server(move |method, path| {
+            if method == "POST" && path.ends_with("/queue") {
+                (
+                    202,
+                    "application/json".into(),
+                    r#"{"queue_id":"q-v2","position":1}"#.into(),
+                )
+            } else if method == "GET" && path.ends_with("/queue/q-queued") {
+                (
+                    200,
+                    "application/json".into(),
+                    r#"{"queue_id":"q-queued","status":"queued"}"#.into(),
+                )
+            } else if method == "GET" && path.ends_with("/queue/q-disp") {
+                (
+                    200,
+                    "application/json".into(),
+                    format!(
+                        r#"{{"queue_id":"q-disp","status":"dispatched","turn_id":"{disp_tid}"}}"#
+                    ),
+                )
+            } else if method == "GET" && path.ends_with("/queue/q-disc") {
+                (
+                    200,
+                    "application/json".into(),
+                    r#"{"queue_id":"q-disc","status":"discarded"}"#.into(),
+                )
+            } else {
+                (
+                    409,
+                    "application/json".into(),
+                    r#"{"error":{"type":"conflict","message":"permission mode changed"}}"#.into(),
+                )
+            }
+        });
+        let v2_client = crate::server_client::ServerClient::new(v2_url, "token".into());
+        let (v2_tx, v2_rx) = std::sync::mpsc::channel();
+        super::spawn_tui_queue_follow_up_action(
+            v2_client.handle(),
+            v2_tx.clone(),
+            2,
+            session_id,
+            Some(latte_core::PermissionMode::Ask),
+            "v2 follow-up".into(),
+        );
+        assert_eq!(
+            v2_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_accepted(2, Some("q-v2".into()))
+        );
+        assert!(matches!(
+            v2_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::SubmissionResult {
+                submission_id: 2,
+                result: Ok(_)
+            }
+        ));
+
+        super::spawn_tui_check_queued_follow_up_action(
+            v2_client.handle(),
+            v2_tx.clone(),
+            session_id,
+            "q-queued".into(),
+        );
+        super::spawn_tui_check_queued_follow_up_action(
+            v2_client.handle(),
+            v2_tx.clone(),
+            session_id,
+            "q-disp".into(),
+        );
+        assert_eq!(
+            v2_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_status(
+                session_id,
+                "q-disp".into(),
+                latte_core::QueuedFollowUpStatus::Dispatched {
+                    turn_id: dispatched_turn_id,
+                },
+            )
+        );
+        super::spawn_tui_check_queued_follow_up_action(
+            v2_client.handle(),
+            v2_tx,
+            session_id,
+            "q-disc".into(),
+        );
+        assert_eq!(
+            v2_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_status(
+                session_id,
+                "q-disc".into(),
+                latte_core::QueuedFollowUpStatus::Discarded,
+            )
+        );
+
+        let (conflict_url, _conflict_server) = start_session_mock_server(|_method, _path| {
+            (
+                409,
+                "application/json".into(),
+                r#"{"error":{"type":"conflict","message":"mode mismatch"}}"#.into(),
+            )
+        });
+        let conflict_client = crate::server_client::ServerClient::new(conflict_url, "token".into());
+        let (c_tx, c_rx) = std::sync::mpsc::channel();
+        super::spawn_tui_queue_follow_up_action(
+            conflict_client.handle(),
+            c_tx,
+            3,
+            session_id,
+            Some(latte_core::PermissionMode::Ask),
+            "conflict".into(),
+        );
+        assert!(matches!(
+            c_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::SubmissionResult { submission_id: 3, result: Err(err) }
+                if err.contains("mode mismatch")
         ));
     }
 }

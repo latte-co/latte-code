@@ -1416,6 +1416,95 @@ fn parse_split_index_shared_oid(data: &[u8], oid_len: usize) -> Option<String> {
 }
 
 #[cfg(unix)]
+fn write_snapshot_preserving_mtime(
+    dst: &std::path::Path,
+    bytes: &[u8],
+    modified: Option<std::time::SystemTime>,
+    label: &str,
+) -> Result<(), ProcessError> {
+    use std::io::Write as _;
+    let mut out = std::fs::File::create(dst)
+        .map_err(|e| ProcessError::Supervision(format!("cannot write isolated {label}: {e}")))?;
+    out.write_all(bytes)
+        .map_err(|e| ProcessError::Supervision(format!("cannot write isolated {label}: {e}")))?;
+    if let Some(mtime) = modified {
+        let _ = out.set_modified(mtime);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn snapshot_isolated_git_index(
+    iso_path: &std::path::Path,
+    git_dir: &std::path::Path,
+    oid_len: usize,
+) -> Result<(), ProcessError> {
+    const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+    let index_src = git_dir.join("index");
+    for _ in 0..4 {
+        let index_mtime = match std::fs::symlink_metadata(&index_src) {
+            Ok(meta) if meta.file_type().is_file() && meta.len() <= MAX_INDEX_BYTES => {
+                meta.modified().ok()
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            _ => {
+                return Err(ProcessError::Supervision(
+                    "git index must be a regular bounded file".into(),
+                ));
+            }
+        };
+        let index_bytes = match std::fs::read(&index_src) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(ProcessError::Supervision(format!(
+                    "cannot read git index: {err}"
+                )));
+            }
+        };
+        if let Some(shared_hex) = parse_split_index_shared_oid(&index_bytes, oid_len) {
+            let shared_name = format!("sharedindex.{shared_hex}");
+            let shared_src = git_dir.join(&shared_name);
+            let shared_mtime = match std::fs::symlink_metadata(&shared_src) {
+                Ok(meta) if meta.file_type().is_file() && meta.len() <= MAX_INDEX_BYTES => {
+                    meta.modified().ok()
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => {
+                    return Err(ProcessError::Supervision(
+                        "git sharedindex must be a regular bounded file".into(),
+                    ));
+                }
+            };
+            let shared_bytes = match std::fs::read(&shared_src) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(ProcessError::Supervision(format!(
+                        "cannot read sharedindex: {err}"
+                    )));
+                }
+            };
+            write_snapshot_preserving_mtime(
+                &iso_path.join(&shared_name),
+                &shared_bytes,
+                shared_mtime,
+                "sharedindex",
+            )?;
+        }
+        return write_snapshot_preserving_mtime(
+            &iso_path.join("index"),
+            &index_bytes,
+            index_mtime,
+            "index",
+        );
+    }
+    Err(ProcessError::Supervision(
+        "git split-index rotated repeatedly during snapshot".into(),
+    ))
+}
+
+#[cfg(unix)]
 fn populate_isolated_git_dir(
     iso_path: &std::path::Path,
     git_dir: &std::path::Path,
@@ -1440,30 +1529,12 @@ fn populate_isolated_git_dir(
     std::fs::write(iso_path.join("config"), sanitized_cfg.as_bytes())
         .map_err(|e| ProcessError::Supervision(format!("cannot write isolated git config: {e}")))?;
 
-    let index_src = git_dir.join("index");
-    if let Ok(index_meta) = std::fs::symlink_metadata(&index_src) {
-        std::os::unix::fs::symlink(&index_src, iso_path.join("index"))
-            .map_err(|e| ProcessError::Supervision(format!("cannot link git index: {e}")))?;
-        if index_meta.file_type().is_file()
-            && index_meta.len() <= 64 * 1024 * 1024
-            && let Ok(index_bytes) = std::fs::read(&index_src)
-        {
-            let oid_len = if sanitized_cfg.contains("objectformat = sha256") {
-                32
-            } else {
-                20
-            };
-            if let Some(shared_hex) = parse_split_index_shared_oid(&index_bytes, oid_len) {
-                let shared_name = format!("sharedindex.{shared_hex}");
-                let shared_src = git_dir.join(&shared_name);
-                if std::fs::symlink_metadata(&shared_src).is_ok() {
-                    std::os::unix::fs::symlink(&shared_src, iso_path.join(&shared_name)).map_err(
-                        |e| ProcessError::Supervision(format!("cannot link sharedindex: {e}")),
-                    )?;
-                }
-            }
-        }
-    }
+    let oid_len = if sanitized_cfg.contains("objectformat = sha256") {
+        32
+    } else {
+        20
+    };
+    snapshot_isolated_git_index(iso_path, git_dir, oid_len)?;
     for entry in ["objects", "refs", "packed-refs", "shallow", "reftable"] {
         let src = common_dir.join(entry);
         if std::fs::symlink_metadata(&src).is_ok() {
@@ -3538,6 +3609,55 @@ mod tests {
             "expected split index to carry a `link` extension referencing sharedindex.<hash>"
         );
         let split_session = open_isolated_git_session(split_dir.path()).unwrap();
+        // Rotate the working repository's split index AND unlink the previous
+        // `sharedindex.<hash>` AFTER `open_isolated_git_session` has prepared its
+        // isolated GIT_DIR, reproducing concurrent `git add` / split-index expiry
+        // between isolation setup and `git diff`.
+        std::fs::write(split_dir.path().join("rotated.txt"), "staged-after-prep\n").unwrap();
+        for args in [
+            vec![
+                "-c",
+                "filter.race.clean=",
+                "-c",
+                "filter.race.required=false",
+                "add",
+                "rotated.txt",
+            ],
+            vec![
+                "-c",
+                "filter.race.clean=",
+                "-c",
+                "filter.race.required=false",
+                "-c",
+                "splitIndex.sharedIndexExpire=now",
+                "update-index",
+                "--split-index",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(split_dir.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let rotated_shared = parse_split_index_shared_oid(
+            &std::fs::read(split_dir.path().join(".git/index")).unwrap(),
+            20,
+        );
+        assert_ne!(
+            rotated_shared, active_shared,
+            "expected split-index rotation to switch active sharedindex base"
+        );
+        let old_shared_path = split_dir
+            .path()
+            .join(".git")
+            .join(format!("sharedindex.{}", active_shared.as_deref().unwrap()));
+        let _ = std::fs::remove_file(&old_shared_path);
+        assert!(!old_shared_path.exists());
+
         let (split_head_patch, _) = supervise_git_in_session(
             &split_session,
             split_dir.path(),
@@ -3554,24 +3674,46 @@ mod tests {
         )
         .unwrap();
         assert!(split_idx_patch.contains("+clean-v2"), "{split_idx_patch}");
-        // Also verify index v4 split-index (`varint` path prefix compression).
-        assert!(
-            std::process::Command::new("git")
-                .args([
-                    "-c",
-                    "filter.race.clean=",
-                    "-c",
-                    "filter.race.required=false",
-                    "update-index",
-                    "--index-version",
-                    "4",
-                    "--split-index",
-                ])
-                .current_dir(split_dir.path())
-                .status()
-                .unwrap()
-                .success()
-        );
+        // Also verify index v4 split-index (`varint` path prefix compression + `link` base).
+        std::fs::write(split_dir.path().join("v4_delta.txt"), "v4\n").unwrap();
+        for args in [
+            vec![
+                "-c",
+                "filter.race.clean=",
+                "-c",
+                "filter.race.required=false",
+                "update-index",
+                "--no-split-index",
+                "--index-version",
+                "4",
+            ],
+            vec![
+                "-c",
+                "filter.race.clean=",
+                "-c",
+                "filter.race.required=false",
+                "update-index",
+                "--split-index",
+            ],
+            vec![
+                "-c",
+                "filter.race.clean=",
+                "-c",
+                "filter.race.required=false",
+                "add",
+                "-N",
+                "v4_delta.txt",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(split_dir.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
         let split_v4_session = open_isolated_git_session(split_dir.path()).unwrap();
         let (split_v4_patch, _) = supervise_git_in_session(
             &split_v4_session,
@@ -3582,6 +3724,62 @@ mod tests {
         .unwrap();
         assert!(split_v4_patch.contains("+clean-v2"), "{split_v4_patch}");
         assert!(!marker.exists());
+
+        // Racy-git regression: same-length edit sharing `.git/index`'s exact mtime must
+        // still be detected when `open_isolated_git_session` runs later in wall-clock time.
+        let racy_path = split_dir.path().join("racy.txt");
+        std::fs::write(&racy_path, "same-size-1\n").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "racy.txt"])
+                .current_dir(split_dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let idx_mtime = std::fs::metadata(split_dir.path().join(".git/index"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        {
+            use std::io::Write as _;
+            let mut rf = std::fs::File::create(&racy_path).unwrap();
+            rf.write_all(b"same-size-2\n").unwrap();
+            rf.set_modified(idx_mtime).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let racy_session = open_isolated_git_session(split_dir.path()).unwrap();
+        let (same_mtime_patch, _) = supervise_git_in_session(
+            &racy_session,
+            split_dir.path(),
+            65_536,
+            GitQuery::UnifiedDiffIndexPaths(vec!["racy.txt".into()]),
+        )
+        .unwrap();
+        assert!(
+            same_mtime_patch.contains("+same-size-2"),
+            "isolated index snapshot must preserve mtime for racy-git detection: {same_mtime_patch}"
+        );
+
+        // Safety-negative checks: symlinked `sharedindex`, missing `sharedindex` across retries,
+        // and symlinked `index` fail closed before spawning `git diff`.
+        let v4_shared = parse_split_index_shared_oid(
+            &std::fs::read(split_dir.path().join(".git/index")).unwrap(),
+            20,
+        )
+        .unwrap();
+        let v4_shared_path = split_dir
+            .path()
+            .join(".git")
+            .join(format!("sharedindex.{v4_shared}"));
+        std::fs::remove_file(&v4_shared_path).unwrap();
+        assert!(open_isolated_git_session(split_dir.path()).is_err());
+        std::os::unix::fs::symlink(split_dir.path().join("doc.txt"), &v4_shared_path).unwrap();
+        assert!(open_isolated_git_session(split_dir.path()).is_err());
+        let split_index_path = split_dir.path().join(".git/index");
+        std::fs::remove_file(&split_index_path).unwrap();
+        std::os::unix::fs::symlink(split_dir.path().join("doc.txt"), &split_index_path).unwrap();
+        assert!(open_isolated_git_session(split_dir.path()).is_err());
 
         let head_path = dir.path().join(".git/HEAD");
         std::fs::remove_file(&head_path).unwrap();

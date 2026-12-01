@@ -161,11 +161,10 @@ pub enum ServerEvent {
         turn_id: String,
         progress: serde_json::Value,
     },
-    QueueRejected {
+    QueueStatus {
         session_id: String,
         queue_id: String,
-        expected_permission_mode: latte_core::PermissionMode,
-        actual_permission_mode: latte_core::PermissionMode,
+        status: latte_core::QueuedFollowUpStatus,
     },
     ResyncRequired,
 }
@@ -1530,7 +1529,7 @@ async fn workspace_events(
             let event_type = match &event {
                 ServerEvent::SessionChanged { .. } => "session_changed",
                 ServerEvent::Progress { .. } => "progress",
-                ServerEvent::QueueRejected { .. } => "queue_rejected",
+                ServerEvent::QueueStatus { .. } => "queue_status",
                 ServerEvent::ResyncRequired => "resync_required",
             };
             let data = serde_json::to_string(&event).unwrap_or_default();

@@ -468,12 +468,11 @@ pub enum StreamEvent {
         turn_id: String,
         progress: Value,
     },
-    /// A previously queued follow-up item was rejected at drain time.
-    QueueRejected {
+    /// A previously queued follow-up item settled (`dispatched`, `rejected`, or `discarded`).
+    QueueStatus {
         session_id: String,
         queue_id: String,
-        expected_permission_mode: latte_core::PermissionMode,
-        actual_permission_mode: latte_core::PermissionMode,
+        status: latte_core::QueuedFollowUpStatus,
     },
     /// The client fell behind or the server signalled a resync.
     ResyncRequired,
@@ -496,20 +495,18 @@ pub fn parse_sse_frame(event_type: Option<&str>, data: &str) -> Option<StreamEve
             turn_id: value.get("turn_id")?.as_str()?.to_string(),
             progress: value.get("progress")?.clone(),
         }),
-        Some("queue_rejected") => {
+        Some("queue_status") => {
             #[derive(serde::Deserialize)]
             struct Payload {
                 session_id: String,
                 queue_id: String,
-                expected_permission_mode: latte_core::PermissionMode,
-                actual_permission_mode: latte_core::PermissionMode,
+                status: latte_core::QueuedFollowUpStatus,
             }
             let p: Payload = serde_json::from_value(value).ok()?;
-            Some(StreamEvent::QueueRejected {
+            Some(StreamEvent::QueueStatus {
                 session_id: p.session_id,
                 queue_id: p.queue_id,
-                expected_permission_mode: p.expected_permission_mode,
-                actual_permission_mode: p.actual_permission_mode,
+                status: p.status,
             })
         }
         Some("resync_required") => Some(StreamEvent::ResyncRequired),
@@ -1022,7 +1019,7 @@ async fn observe_session(
                     }
                     Some(
                         StreamEvent::SessionChanged { .. }
-                        | StreamEvent::QueueRejected { .. }
+                        | StreamEvent::QueueStatus { .. }
                         | StreamEvent::ResyncRequired,
                     ) => {
                         let changed_terminal = tokio::select! {
@@ -1618,13 +1615,14 @@ impl ServerHandle {
     }
 
     /// Queues a follow-up prompt while asserting `expected_permission_mode` when provided,
-    /// returning `(queue_id, position)`.
+    /// returning `(queue_id, position)`. Older v1 servers return `202 {"position": n}`
+    /// without `queue_id`, which maps cleanly to `Ok((None, position))` instead of failing.
     pub async fn queue_follow_up(
         &self,
         session_id: &SessionId,
         prompt: &str,
         expected_permission_mode: Option<latte_core::PermissionMode>,
-    ) -> Result<(String, u64), ClientError> {
+    ) -> Result<(Option<String>, u64), ClientError> {
         let mut body = json!({ "prompt": prompt });
         if let Some(expected_mode) = expected_permission_mode
             && let Some(obj) = body.as_object_mut()
@@ -1634,11 +1632,17 @@ impl ServerHandle {
         let value = self
             .post(&format!("/v1/sessions/{session_id}/queue"), body, None)
             .await?;
-        let queue_id = value
-            .get("queue_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ClientError::Unclassified("queue response missing queue_id".into()))?
-            .to_owned();
+        let queue_id = match value.get("queue_id") {
+            None | Some(Value::Null) => None,
+            Some(raw) => Some(
+                raw.as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
+                        ClientError::Unclassified("queue response invalid queue_id".into())
+                    })?
+                    .to_owned(),
+            ),
+        };
         let position = value
             .get("position")
             .and_then(Value::as_u64)
@@ -1646,29 +1650,17 @@ impl ServerHandle {
         Ok((queue_id, position))
     }
 
-    /// Queries the status of a queued follow-up item, returning `Some(actual_mode)`
-    /// if the item was rejected due to a permission-mode change before drain.
+    /// Queries the authoritative status of a queued follow-up item by `queue_id`.
     pub async fn queued_follow_up_status(
         &self,
         session_id: &SessionId,
         queue_id: &str,
-    ) -> Result<Option<latte_core::PermissionMode>, ClientError> {
+    ) -> Result<latte_core::QueuedFollowUpStatus, ClientError> {
         let value = self
             .get(&format!("/v1/sessions/{session_id}/queue/{queue_id}"))
             .await?;
-        if value.get("status").and_then(Value::as_str) != Some("rejected") {
-            return Ok(None);
-        }
-        value
-            .get("actual_permission_mode")
-            .cloned()
-            .and_then(|raw| serde_json::from_value(raw).ok())
-            .ok_or_else(|| {
-                ClientError::Unclassified(
-                    "rejected queue status missing actual_permission_mode".into(),
-                )
-            })
-            .map(Some)
+        serde_json::from_value(value)
+            .map_err(|err| ClientError::Unclassified(format!("invalid queue status: {err}")))
     }
 
     /// Provides input for a waiting-input session.
@@ -3601,7 +3593,7 @@ mod tests {
             .queue_follow_up(&session_id, "queued", Some(latte_core::PermissionMode::Ask))
             .await
             .unwrap();
-        assert_eq!(position, ("q-1".to_owned(), 1));
+        assert_eq!(position, (Some("q-1".to_owned()), 1));
         client
             .handle()
             .provide_input(&session_id, 1, 1, "req-1", "answer")
@@ -3928,9 +3920,9 @@ mod tests {
         // fork_session: missing snapshot field.
         let error = handle.fork_session(&id, None).await.unwrap_err();
         assert!(error.to_string().contains("missing snapshot"), "{error}");
-        // queue_follow_up: missing queue_id.
+        // queue_follow_up: missing position (omitted queue_id is valid legacy v1).
         let error = handle.queue_follow_up(&id, "p", None).await.unwrap_err();
-        assert!(error.to_string().contains("missing queue_id"), "{error}");
+        assert!(error.to_string().contains("missing position"), "{error}");
         let _ = mock;
     }
 
@@ -5134,46 +5126,94 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queue_follow_up_and_status_and_sse_queue_rejected_round_trip() {
+    #[allow(clippy::too_many_lines)]
+    async fn queue_follow_up_and_status_and_sse_queue_status_round_trip() {
+        let dispatched_tid = latte_core::TurnId::from_uuid(Uuid::now_v7());
         assert_eq!(
             parse_sse_frame(
-                Some("queue_rejected"),
-                r#"{"session_id":"s1","queue_id":"q1","expected_permission_mode":"ask","actual_permission_mode":"full_auto"}"#,
+                Some("queue_status"),
+                r#"{"session_id":"s1","queue_id":"q1","status":{"status":"rejected","expected_permission_mode":"ask","actual_permission_mode":"full_auto"}}"#,
             ),
-            Some(StreamEvent::QueueRejected {
+            Some(StreamEvent::QueueStatus {
                 session_id: "s1".into(),
                 queue_id: "q1".into(),
-                expected_permission_mode: latte_core::PermissionMode::Ask,
-                actual_permission_mode: latte_core::PermissionMode::FullAuto,
+                status: latte_core::QueuedFollowUpStatus::Rejected {
+                    expected_permission_mode: latte_core::PermissionMode::Ask,
+                    actual_permission_mode: latte_core::PermissionMode::FullAuto,
+                },
             })
         );
-        assert!(parse_sse_frame(Some("queue_rejected"), r#"{"session_id":"s1"}"#).is_none());
+        assert_eq!(
+            parse_sse_frame(
+                Some("queue_status"),
+                &format!(
+                    r#"{{"session_id":"s1","queue_id":"q2","status":{{"status":"dispatched","turn_id":"{dispatched_tid}"}}}}"#
+                ),
+            ),
+            Some(StreamEvent::QueueStatus {
+                session_id: "s1".into(),
+                queue_id: "q2".into(),
+                status: latte_core::QueuedFollowUpStatus::Dispatched {
+                    turn_id: dispatched_tid,
+                },
+            })
+        );
+        assert_eq!(
+            parse_sse_frame(
+                Some("queue_status"),
+                r#"{"session_id":"s1","queue_id":"q3","status":{"status":"discarded"}}"#,
+            ),
+            Some(StreamEvent::QueueStatus {
+                session_id: "s1".into(),
+                queue_id: "q3".into(),
+                status: latte_core::QueuedFollowUpStatus::Discarded,
+            })
+        );
+        assert!(parse_sse_frame(Some("queue_status"), r#"{"session_id":"s1"}"#).is_none());
 
+        let tid_for_mock = dispatched_tid;
         let app = axum::Router::new()
             .route(
                 "/v1/sessions/{id}/queue",
                 axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
-                    if body.get("prompt").and_then(Value::as_str) == Some("no-pos") {
-                        axum::Json(json!({ "queue_id": "q-no-pos" }))
-                    } else {
-                        axum::Json(json!({ "queue_id": "q-ok", "position": 1 }))
+                    match body.get("prompt").and_then(Value::as_str) {
+                        Some("no-pos") => axum::Json(json!({ "queue_id": "q-no-pos" })),
+                        Some("legacy-v1") => axum::Json(json!({ "position": 1 })),
+                        Some("bad-qid") => axum::Json(json!({ "queue_id": "", "position": 1 })),
+                        _ => axum::Json(json!({ "queue_id": "q-ok", "position": 1 })),
                     }
                 }),
             )
             .route(
                 "/v1/sessions/{id}/queue/{qid}",
-                axum::routing::get(|axum::extract::Path((_id, qid)): axum::extract::Path<(String, String)>| async move {
-                    match qid.as_str() {
-                        "q-queued" => axum::Json(json!({ "queue_id": qid, "status": "queued" })),
-                        "q-rej" => axum::Json(json!({
-                            "queue_id": qid,
-                            "status": "rejected",
-                            "expected_permission_mode": "ask",
-                            "actual_permission_mode": "full_auto",
-                        })),
-                        _ => axum::Json(json!({ "queue_id": qid, "status": "rejected" })),
-                    }
-                }),
+                axum::routing::get(
+                    move |axum::extract::Path((_id, qid)): axum::extract::Path<(
+                        String,
+                        String,
+                    )>| async move {
+                        match qid.as_str() {
+                            "q-queued" => {
+                                axum::Json(json!({ "queue_id": qid, "status": "queued" }))
+                            }
+                            "q-disp" => axum::Json(json!({
+                                "queue_id": qid,
+                                "status": "dispatched",
+                                "turn_id": tid_for_mock,
+                            })),
+                            "q-disc" => {
+                                axum::Json(json!({ "queue_id": qid, "status": "discarded" }))
+                            }
+                            "q-exp" => axum::Json(json!({ "queue_id": qid, "status": "expired" })),
+                            "q-rej" => axum::Json(json!({
+                                "queue_id": qid,
+                                "status": "rejected",
+                                "expected_permission_mode": "ask",
+                                "actual_permission_mode": "full_auto",
+                            })),
+                            _ => axum::Json(json!({ "queue_id": qid, "status": "rejected" })),
+                        }
+                    },
+                ),
             );
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -5199,8 +5239,17 @@ mod tests {
                 .queue_follow_up(&sid, "hi", Some(latte_core::PermissionMode::Ask))
                 .await
                 .unwrap(),
-            ("q-ok".to_owned(), 1)
+            (Some("q-ok".to_owned()), 1)
         );
+        // Legacy v1 server response `202 {"position": 1}` without `queue_id` succeeds cleanly.
+        assert_eq!(
+            handle
+                .queue_follow_up(&sid, "legacy-v1", None)
+                .await
+                .unwrap(),
+            (None, 1)
+        );
+        assert!(handle.queue_follow_up(&sid, "bad-qid", None).await.is_err());
         assert!(
             handle
                 .queue_follow_up(&sid, "no-pos", None)
@@ -5214,11 +5263,34 @@ mod tests {
                 .queued_follow_up_status(&sid, "q-queued")
                 .await
                 .unwrap(),
-            None
+            latte_core::QueuedFollowUpStatus::Queued
+        );
+        assert_eq!(
+            handle
+                .queued_follow_up_status(&sid, "q-disp")
+                .await
+                .unwrap(),
+            latte_core::QueuedFollowUpStatus::Dispatched {
+                turn_id: dispatched_tid,
+            }
+        );
+        assert_eq!(
+            handle
+                .queued_follow_up_status(&sid, "q-disc")
+                .await
+                .unwrap(),
+            latte_core::QueuedFollowUpStatus::Discarded
+        );
+        assert_eq!(
+            handle.queued_follow_up_status(&sid, "q-exp").await.unwrap(),
+            latte_core::QueuedFollowUpStatus::Expired
         );
         assert_eq!(
             handle.queued_follow_up_status(&sid, "q-rej").await.unwrap(),
-            Some(latte_core::PermissionMode::FullAuto)
+            latte_core::QueuedFollowUpStatus::Rejected {
+                expected_permission_mode: latte_core::PermissionMode::Ask,
+                actual_permission_mode: latte_core::PermissionMode::FullAuto,
+            }
         );
         assert!(handle.queued_follow_up_status(&sid, "q-bad").await.is_err());
         let _ = mock;

@@ -6051,9 +6051,11 @@ fn final_binary_server_rejects_only_stale_queued_item_and_runs_matching_tail_onc
 
     let scenario = Scenario::new();
     let turn1_gate = crate::support::ReplyGate::new();
+    let turn3_gate = crate::support::ReplyGate::new();
     let provider = ScriptedProvider::start([
         ProviderReply::completion("turn 1 done").gated(&turn1_gate),
         ProviderReply::completion("item B completed once"),
+        ProviderReply::completion("turn 3 cancelled").gated(&turn3_gate),
     ]);
     let endpoint = provider.endpoint();
     std::fs::create_dir_all(scenario.home().join(".latte")).unwrap();
@@ -6077,12 +6079,12 @@ fn final_binary_server_rejects_only_stale_queued_item_and_runs_matching_tail_onc
     let workspace_id = ws_body["workspace_id"].as_str().unwrap().to_string();
     let binding = server_binding(&scenario);
 
-    // Subscribe to the workspace SSE stream before Turn 1 finishes so we observe `queue_rejected`.
+    // Subscribe to the workspace SSE stream before Turn 1 finishes so we observe `queue_status`.
     let sse_port = server.port;
     let sse_token = server.token.clone();
     let sse_ws = workspace_id.clone();
     let (sse_ready_tx, sse_ready_rx) = std::sync::mpsc::channel::<()>();
-    let (sse_rejected_tx, sse_rejected_rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    let (sse_status_tx, sse_status_rx) = std::sync::mpsc::channel::<serde_json::Value>();
     std::thread::spawn(move || {
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", sse_port)).unwrap();
         write!(
@@ -6106,10 +6108,10 @@ fn final_binary_server_rejects_only_stale_queued_item_and_runs_matching_tail_onc
             if let Some(ev) = trimmed.strip_prefix("event: ") {
                 current_event = ev.to_owned();
             } else if let Some(data) = trimmed.strip_prefix("data: ")
-                && current_event == "queue_rejected"
+                && current_event == "queue_status"
                 && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data)
+                && sse_status_tx.send(parsed).is_err()
             {
-                let _ = sse_rejected_tx.send(parsed);
                 return;
             }
             line.clear();
@@ -6173,22 +6175,41 @@ fn final_binary_server_rejects_only_stale_queued_item_and_runs_matching_tail_onc
     assert_eq!(second_post_body["position"].as_u64(), Some(2));
     assert_ne!(first_queue_id, second_queue_id);
 
-    // Release Turn 1: A must be rejected with `queue_rejected` + `GET /queue/{qA}` == rejected,
-    // and B must execute ONCE!
+    // Release Turn 1: A must be rejected with `queue_status` (`rejected`) and
+    // B must emit `queue_status` (`dispatched` with Turn 2's `turn_id`) and execute ONCE!
     turn1_gate.release();
 
-    let sse_event = sse_rejected_rx
+    let sse_rejected = sse_status_rx
         .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("expected queue_rejected SSE event for item A");
-    assert_eq!(sse_event["session_id"].as_str(), Some(session_id.as_str()));
+        .expect("expected queue_status rejected SSE event for item A");
     assert_eq!(
-        sse_event["queue_id"].as_str(),
+        sse_rejected["session_id"].as_str(),
+        Some(session_id.as_str())
+    );
+    assert_eq!(
+        sse_rejected["queue_id"].as_str(),
         Some(first_queue_id.as_str())
     );
-    assert_eq!(sse_event["expected_permission_mode"].as_str(), Some("ask"));
+    assert_eq!(sse_rejected["status"]["status"].as_str(), Some("rejected"));
     assert_eq!(
-        sse_event["actual_permission_mode"].as_str(),
+        sse_rejected["status"]["expected_permission_mode"].as_str(),
+        Some("ask")
+    );
+    assert_eq!(
+        sse_rejected["status"]["actual_permission_mode"].as_str(),
         Some("full_auto")
+    );
+
+    let sse_dispatched = sse_status_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("expected queue_status dispatched SSE event for item B");
+    assert_eq!(
+        sse_dispatched["queue_id"].as_str(),
+        Some(second_queue_id.as_str())
+    );
+    assert_eq!(
+        sse_dispatched["status"]["status"].as_str(),
+        Some("dispatched")
     );
 
     let mut settled_snap = serde_json::Value::Null;
@@ -6224,6 +6245,11 @@ fn final_binary_server_rejects_only_stale_queued_item_and_runs_matching_tail_onc
     assert!(!transcript_str.contains("item A submitted under Ask"));
     assert!(transcript_str.contains("item B submitted under Full Auto"));
     assert!(transcript_str.contains("item B completed once"));
+    let turn_b_id = settled_snap["turns"][1]["turn_id"].as_str().unwrap();
+    assert_eq!(
+        sse_dispatched["status"]["turn_id"].as_str(),
+        Some(turn_b_id)
+    );
 
     let (first_get_code, first_get_body) = server.request(
         "GET",
@@ -6251,10 +6277,80 @@ fn final_binary_server_rejects_only_stale_queued_item_and_runs_matching_tail_onc
         &[],
     );
     assert_eq!(second_get_code, 200);
-    assert_eq!(
-        second_get_body["status"].as_str(),
-        Some("dispatched_or_expired")
+    assert_eq!(second_get_body["status"].as_str(), Some("dispatched"));
+    assert_eq!(second_get_body["turn_id"].as_str(), Some(turn_b_id));
+
+    // Peer cancellation while item C is queued emits `queue_status` (`discarded`)
+    // and exposes `status == "discarded"` via `GET /queue/{qC}`.
+    let follow_cid = "01900000-0000-7000-8000-000000000901";
+    let (f3_code, _) = server.request(
+        "POST",
+        &format!("/v1/sessions/{session_id}/follow-up"),
+        Some(&server.token),
+        Some(&serde_json::json!({
+            "command_id": follow_cid,
+            "expected_session_revision": settled_snap["revision"].as_u64().unwrap(),
+            "prompt": "turn 3 to cancel",
+        })),
+        &[("Idempotency-Key", follow_cid)],
     );
+    assert_eq!(f3_code, 202);
+    assert!(provider.wait_for_calls(3, std::time::Duration::from_secs(10)));
+
+    let (third_post_code, third_post_body) = server.request(
+        "POST",
+        &format!("/v1/sessions/{session_id}/queue"),
+        Some(&server.token),
+        Some(&serde_json::json!({ "prompt": "item C queued before peer cancel" })),
+        &[],
+    );
+    assert_eq!(third_post_code, 202);
+    let third_queue_id = third_post_body["queue_id"].as_str().unwrap().to_string();
+
+    let (_, active_snap_body) = server.request(
+        "GET",
+        &format!("/v1/sessions/{session_id}"),
+        Some(&server.token),
+        None,
+        &[],
+    );
+    let active_snap = &active_snap_body["snapshot"];
+    let active_turn_rev = active_snap["turns"].as_array().unwrap().last().unwrap()["turn_revision"]
+        .as_u64()
+        .unwrap();
+    let (cancel_code, _) = server.request(
+        "POST",
+        &format!("/v1/sessions/{session_id}/cancel"),
+        Some(&server.token),
+        Some(&serde_json::json!({
+            "expected_session_revision": active_snap["revision"].as_u64().unwrap(),
+            "expected_turn_revision": active_turn_rev,
+        })),
+        &[],
+    );
+    assert_eq!(cancel_code, 200);
+    turn3_gate.release();
+
+    let sse_discarded = sse_status_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("expected queue_status discarded SSE event for item C");
+    assert_eq!(
+        sse_discarded["queue_id"].as_str(),
+        Some(third_queue_id.as_str())
+    );
+    assert_eq!(
+        sse_discarded["status"]["status"].as_str(),
+        Some("discarded")
+    );
+    let (third_get_code, third_get_body) = server.request(
+        "GET",
+        &format!("/v1/sessions/{session_id}/queue/{third_queue_id}"),
+        Some(&server.token),
+        None,
+        &[],
+    );
+    assert_eq!(third_get_code, 200);
+    assert_eq!(third_get_body["status"].as_str(), Some("discarded"));
 }
 
 #[test]
@@ -8823,8 +8919,8 @@ fn handle_rich_sse_request(
                     "event: session_changed\n",
                     "data: {{\"session_id\":\"{sid}\",\"revision\":2}}\n",
                     "\n",
-                    "event: queue_rejected\n",
-                    "data: {{\"session_id\":\"{sid}\",\"queue_id\":\"q1\",\"expected_permission_mode\":\"ask\",\"actual_permission_mode\":\"full_auto\"}}\n",
+                    "event: queue_status\n",
+                    "data: {{\"session_id\":\"{sid}\",\"queue_id\":\"q1\",\"status\":{{\"status\":\"rejected\",\"expected_permission_mode\":\"ask\",\"actual_permission_mode\":\"full_auto\"}}}}\n",
                     "\n",
                     "event: resync_required\n",
                     "data: {{}}\n",

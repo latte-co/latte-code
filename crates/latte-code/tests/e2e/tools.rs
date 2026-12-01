@@ -2207,9 +2207,12 @@ fn final_binary_git_diff_uses_isolated_git_dir_immune_to_concurrent_filter_confi
     )
     .unwrap();
     std::fs::write(scenario.root().join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    std::fs::write(scenario.root().join("rot.txt"), "r0\n").unwrap();
     for args in [
-        &["add", ".gitattributes", "lib.rs"][..],
+        &["add", ".gitattributes", "lib.rs", "rot.txt"][..],
         &["commit", "-qm", "init"][..],
+        &["config", "core.splitIndex", "true"][..],
+        &["update-index", "--split-index"][..],
     ] {
         assert!(
             std::process::Command::new("git")
@@ -2221,6 +2224,40 @@ fn final_binary_git_diff_uses_isolated_git_dir_immune_to_concurrent_filter_confi
                 .success()
         );
     }
+    let first_blob_out = std::process::Command::new("git")
+        .args(["hash-object", "-w", "--stdin"])
+        .current_dir(scenario.root())
+        .env("HOME", scenario.home())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            child.stdin.take().unwrap().write_all(b"rA\n")?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    let second_blob_out = std::process::Command::new("git")
+        .args(["hash-object", "-w", "--stdin"])
+        .current_dir(scenario.root())
+        .env("HOME", scenario.home())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            child.stdin.take().unwrap().write_all(b"rB\n")?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    let first_blob = String::from_utf8(first_blob_out.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let second_blob = String::from_utf8(second_blob_out.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
     std::fs::write(scenario.root().join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
 
     let base_git_cfg = std::fs::read_to_string(scenario.root().join(".git/config")).unwrap();
@@ -2232,18 +2269,43 @@ fn final_binary_git_diff_uses_isolated_git_dir_immune_to_concurrent_filter_confi
     let stop_bg = Arc::clone(&stop);
     let git_cfg_path = scenario.root().join(".git/config");
     let git_attr_path = scenario.root().join(".gitattributes");
+    let repo_root = scenario.root().to_path_buf();
+    let home_root = scenario.home().clone();
     let helper_str = helper.display().to_string();
 
     // Continuously rotate brand-new filter names across `.git/config`, included config,
-    // and `.gitattributes` via atomic rename (matching `git config`'s lockfile replacement
-    // so `.git/config` is never observed truncated mid-write) while `latte-code` executes
-    // multiple `git_diff` rounds in Ask mode.
+    // `.gitattributes`, AND rotate the repository's split-index (`sharedindex.<hash>`
+    // with immediate expiry) while `latte-code` executes multiple `git_diff` rounds.
     let mutator = std::thread::spawn(move || {
         let mut idx = 0_u64;
         while !stop_bg.load(Ordering::Relaxed) {
             idx = idx.wrapping_add(1);
             let driver = format!("dynamic_{}", idx % 8);
             let inc_driver = format!("inc_{}", (idx + 1) % 8);
+            let active_blob = if idx.is_multiple_of(2) {
+                &first_blob
+            } else {
+                &second_blob
+            };
+            let _ = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.attributesFile=/dev/null",
+                    "-c",
+                    "splitIndex.sharedIndexExpire=now",
+                    "update-index",
+                    "--cacheinfo",
+                    &format!("100644,{active_blob},rot.txt"),
+                    "--split-index",
+                    "--force-write-index",
+                ])
+                .current_dir(&repo_root)
+                .env("HOME", &home_root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status();
             if std::fs::write(
                 &inc_tmp,
                 format!(

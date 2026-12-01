@@ -278,8 +278,8 @@ pub struct SessionRuntimeService {
     provider: SessionProviderFactory,
     active: Arc<Mutex<HashMap<SessionId, CancellationToken>>>,
     mailboxes: Arc<Mutex<HashMap<SessionId, VecDeque<QueuedFollowUp>>>>,
-    rejected_queue_items: Arc<Mutex<HashMap<SessionId, VecDeque<QueuedFollowUpRejection>>>>,
-    queue_rejection: Option<Arc<dyn SessionQueueRejectionSink>>,
+    queue_outcomes: Arc<Mutex<HashMap<SessionId, SessionQueueOutcomes>>>,
+    queue_status: Option<Arc<dyn SessionQueueStatusSink>>,
     /// Consecutive compaction failures per session. After
     /// [`MAX_COMPACTION_FAILURES`] the loop stops issuing summary requests
     /// for the session (silent-discard fallback) until a restart clears the
@@ -310,38 +310,76 @@ pub struct QueuedFollowUpReceipt {
     pub position: usize,
 }
 
-/// Recorded rejection when a queued follow-up's `expected_permission_mode` no longer
-/// matches the session's durable mode at drain time.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct QueuedFollowUpRejection {
-    pub queue_id: String,
-    pub expected_permission_mode: latte_core::PermissionMode,
-    pub actual_permission_mode: latte_core::PermissionMode,
+pub use latte_core::QueuedFollowUpStatus;
+
+const SETTLED_QUEUE_HISTORY_CAPACITY: usize = 64;
+
+#[derive(Default)]
+struct SessionQueueOutcomes {
+    draining: Option<String>,
+    settled: VecDeque<(String, QueuedFollowUpStatus)>,
 }
 
-/// Observable lifecycle of one queued follow-up item.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum QueuedFollowUpStatus {
-    Queued,
-    Rejected {
-        expected_permission_mode: latte_core::PermissionMode,
-        actual_permission_mode: latte_core::PermissionMode,
-    },
-    DispatchedOrExpired,
+/// Observer invoked whenever a queued follow-up item leaves the pending queue
+/// (`Dispatched`, `Rejected`, or `Discarded`).
+pub trait SessionQueueStatusSink: Send + Sync {
+    fn observe(&self, session_id: SessionId, queue_id: &str, status: QueuedFollowUpStatus);
 }
 
-/// Observer invoked whenever a queued follow-up item is rejected at drain time.
-pub trait SessionQueueRejectionSink: Send + Sync {
-    fn observe(&self, session_id: SessionId, rejection: &QueuedFollowUpRejection);
-}
-
-impl<F> SessionQueueRejectionSink for F
+impl<F> SessionQueueStatusSink for F
 where
-    F: Fn(SessionId, &QueuedFollowUpRejection) + Send + Sync,
+    F: Fn(SessionId, &str, QueuedFollowUpStatus) + Send + Sync,
 {
-    fn observe(&self, session_id: SessionId, rejection: &QueuedFollowUpRejection) {
-        self(session_id, rejection);
+    fn observe(&self, session_id: SessionId, queue_id: &str, status: QueuedFollowUpStatus) {
+        self(session_id, queue_id, status);
+    }
+}
+
+fn push_settled_queue_outcome(
+    outcomes: &mut SessionQueueOutcomes,
+    queue_id: String,
+    status: QueuedFollowUpStatus,
+) {
+    if outcomes.settled.len() >= SETTLED_QUEUE_HISTORY_CAPACITY {
+        outcomes.settled.pop_front();
+    }
+    outcomes.settled.push_back((queue_id, status));
+}
+
+fn record_discarded_items(
+    queue_outcomes: &Mutex<HashMap<SessionId, SessionQueueOutcomes>>,
+    sink: Option<&Arc<dyn SessionQueueStatusSink>>,
+    session_id: SessionId,
+    take_draining: bool,
+    removed: Option<VecDeque<QueuedFollowUp>>,
+) {
+    let mut emitted = Vec::new();
+    {
+        let mut guard = queue_outcomes
+            .lock()
+            .expect("queue outcomes mutex poisoned");
+        let outcomes = guard.entry(session_id).or_default();
+        if take_draining && let Some(draining_id) = outcomes.draining.take() {
+            push_settled_queue_outcome(
+                outcomes,
+                draining_id.clone(),
+                QueuedFollowUpStatus::Discarded,
+            );
+            emitted.push(draining_id);
+        }
+        for item in removed.into_iter().flatten() {
+            push_settled_queue_outcome(
+                outcomes,
+                item.queue_id.clone(),
+                QueuedFollowUpStatus::Discarded,
+            );
+            emitted.push(item.queue_id);
+        }
+    }
+    if let Some(sink) = sink {
+        for queue_id in emitted {
+            sink.observe(session_id, &queue_id, QueuedFollowUpStatus::Discarded);
+        }
     }
 }
 
@@ -366,6 +404,8 @@ impl From<&str> for QueuedFollowUp {
 struct SessionRunnerGuard {
     session_id: SessionId,
     mailboxes: Arc<Mutex<HashMap<SessionId, VecDeque<QueuedFollowUp>>>>,
+    queue_outcomes: Arc<Mutex<HashMap<SessionId, SessionQueueOutcomes>>>,
+    queue_status: Option<Arc<dyn SessionQueueStatusSink>>,
     closed: bool,
 }
 
@@ -669,10 +709,18 @@ impl SessionRunnerGuard {
 impl Drop for SessionRunnerGuard {
     fn drop(&mut self) {
         if !self.closed {
-            self.mailboxes
+            let removed = self
+                .mailboxes
                 .lock()
                 .expect("mailbox mutex poisoned")
                 .remove(&self.session_id);
+            record_discarded_items(
+                &self.queue_outcomes,
+                self.queue_status.as_ref(),
+                self.session_id,
+                true,
+                removed,
+            );
         }
     }
 }
@@ -708,8 +756,8 @@ impl SessionRuntimeService {
             provider,
             active: Arc::new(Mutex::new(HashMap::new())),
             mailboxes: Arc::new(Mutex::new(HashMap::new())),
-            rejected_queue_items: Arc::new(Mutex::new(HashMap::new())),
-            queue_rejection: None,
+            queue_outcomes: Arc::new(Mutex::new(HashMap::new())),
+            queue_status: None,
             compaction_failures: Arc::new(Mutex::new(HashMap::new())),
             pending_reminders: Arc::new(Mutex::new(HashMap::new())),
             progress: None,
@@ -1129,9 +1177,31 @@ impl SessionRuntimeService {
     }
 
     #[must_use]
-    pub fn with_queue_rejection_sink(mut self, sink: Arc<dyn SessionQueueRejectionSink>) -> Self {
-        self.queue_rejection = Some(sink);
+    pub fn with_queue_status_sink(mut self, sink: Arc<dyn SessionQueueStatusSink>) -> Self {
+        self.queue_status = Some(sink);
         self
+    }
+
+    fn settle_queue_item(
+        &self,
+        session_id: SessionId,
+        queue_id: &str,
+        status: QueuedFollowUpStatus,
+    ) {
+        {
+            let mut guard = self
+                .queue_outcomes
+                .lock()
+                .expect("queue outcomes mutex poisoned");
+            let outcomes = guard.entry(session_id).or_default();
+            if outcomes.draining.as_deref() == Some(queue_id) {
+                outcomes.draining = None;
+            }
+            push_settled_queue_outcome(outcomes, queue_id.to_owned(), status);
+        }
+        if let Some(sink) = &self.queue_status {
+            sink.observe(session_id, queue_id, status);
+        }
     }
 
     /// Queries the current status of a previously accepted mailbox item by `queue_id`.
@@ -1141,28 +1211,59 @@ impl SessionRuntimeService {
         session_id: SessionId,
         queue_id: &str,
     ) -> QueuedFollowUpStatus {
-        if self
+        let in_mailbox = self
             .mailboxes
             .lock()
             .expect("mailbox mutex poisoned")
             .get(&session_id)
-            .is_some_and(|queue| queue.iter().any(|item| item.queue_id == queue_id))
-        {
+            .is_some_and(|queue| queue.iter().any(|item| item.queue_id == queue_id));
+        if in_mailbox {
+            let orphaned_terminal = !self
+                .active
+                .lock()
+                .expect("active mutex poisoned")
+                .contains_key(&session_id)
+                && self
+                    .engine
+                    .session_snapshot_tail_v2(session_id, 1)
+                    .is_ok_and(|tail| {
+                        matches!(
+                            tail.lifecycle,
+                            SessionLifecycle::Failed | SessionLifecycle::Interrupted
+                        )
+                    });
+            if !orphaned_terminal {
+                return QueuedFollowUpStatus::Queued;
+            }
+            let removed = self
+                .mailboxes
+                .lock()
+                .expect("mailbox mutex poisoned")
+                .remove(&session_id);
+            record_discarded_items(
+                &self.queue_outcomes,
+                self.queue_status.as_ref(),
+                session_id,
+                false,
+                removed,
+            );
+        }
+        let guard = self
+            .queue_outcomes
+            .lock()
+            .expect("queue outcomes mutex poisoned");
+        let Some(outcomes) = guard.get(&session_id) else {
+            return QueuedFollowUpStatus::Expired;
+        };
+        if outcomes.draining.as_deref() == Some(queue_id) {
             return QueuedFollowUpStatus::Queued;
         }
-        if let Some(rejection) = self
-            .rejected_queue_items
-            .lock()
-            .expect("rejected queue mutex poisoned")
-            .get(&session_id)
-            .and_then(|items| items.iter().find(|item| item.queue_id == queue_id).cloned())
-        {
-            return QueuedFollowUpStatus::Rejected {
-                expected_permission_mode: rejection.expected_permission_mode,
-                actual_permission_mode: rejection.actual_permission_mode,
-            };
-        }
-        QueuedFollowUpStatus::DispatchedOrExpired
+        outcomes
+            .settled
+            .iter()
+            .rev()
+            .find_map(|(id, status)| (id == queue_id).then_some(*status))
+            .unwrap_or(QueuedFollowUpStatus::Expired)
     }
 
     /// Adds the workspace-configured verification contract.  A child which
@@ -1264,7 +1365,7 @@ impl SessionRuntimeService {
             .await?;
         match outcome {
             latte_core::CreateOutcome::Created(snapshot) => {
-                let drained = self.drain_mailbox(snapshot, runner).await?;
+                let drained = Box::pin(self.drain_mailbox(snapshot, runner)).await?;
                 Ok(latte_core::CreateOutcome::Created(drained))
             }
             // A replay owns no runner: the accepted submission is already
@@ -1482,6 +1583,7 @@ impl SessionRuntimeService {
                 None,
                 None,
                 None,
+                None,
             )
             .await?
         {
@@ -1548,12 +1650,13 @@ impl SessionRuntimeService {
                 Some(command_id),
                 permission_mode,
                 expected_permission_mode,
+                None,
                 Some(accept),
             )
             .await?;
         match outcome {
             latte_core::CreateOutcome::Created(snapshot) => {
-                let drained = self.drain_mailbox(snapshot, runner).await?;
+                let drained = Box::pin(self.drain_mailbox(snapshot, runner)).await?;
                 Ok(latte_core::CreateOutcome::Created(drained))
             }
             // A replay owns no runner: the accepted submission is already
@@ -1575,6 +1678,7 @@ impl SessionRuntimeService {
         command_id: Option<SessionCommandId>,
         permission_mode: Option<latte_core::PermissionMode>,
         expected_permission_mode: Option<latte_core::PermissionMode>,
+        queued_id: Option<&str>,
         accept: Option<
             oneshot::Sender<
                 Result<latte_core::CreateOutcome<SessionSnapshot>, latte_core::CreateAcceptError>,
@@ -1701,6 +1805,16 @@ impl SessionRuntimeService {
                 // the provider; return the existing snapshot and give the
                 // consumed reminder back — no turn of this submission owns it.
                 self.restore_reminder(session_id, armed_reminder);
+                if let Some(qid) = queued_id {
+                    let dispatched_turn_id = snapshot.latest_turn_id.unwrap_or(turn_id);
+                    self.settle_queue_item(
+                        session_id,
+                        qid,
+                        QueuedFollowUpStatus::Dispatched {
+                            turn_id: dispatched_turn_id,
+                        },
+                    );
+                }
                 signal_accept(
                     accept,
                     Ok(latte_core::CreateOutcome::Replayed(snapshot.clone())),
@@ -1708,6 +1822,16 @@ impl SessionRuntimeService {
                 return Ok(latte_core::CreateOutcome::Replayed(snapshot));
             }
         };
+        if let Some(qid) = queued_id {
+            let dispatched_turn_id = started.latest_turn_id.unwrap_or(turn_id);
+            self.settle_queue_item(
+                session_id,
+                qid,
+                QueuedFollowUpStatus::Dispatched {
+                    turn_id: dispatched_turn_id,
+                },
+            );
+        }
         // The follow-up submission is now durable — acknowledge acceptance.
         signal_accept(
             accept,
@@ -1833,6 +1957,8 @@ impl SessionRuntimeService {
         Ok(SessionRunnerGuard {
             session_id,
             mailboxes: Arc::clone(&self.mailboxes),
+            queue_outcomes: Arc::clone(&self.queue_outcomes),
+            queue_status: self.queue_status.clone(),
             closed: false,
         })
     }
@@ -1895,6 +2021,8 @@ impl SessionRuntimeService {
         SessionRunnerGuard {
             session_id,
             mailboxes: Arc::clone(&self.mailboxes),
+            queue_outcomes: Arc::clone(&self.queue_outcomes),
+            queue_status: self.queue_status.clone(),
             closed: false,
         }
     }
@@ -1940,6 +2068,12 @@ impl SessionRuntimeService {
                     .then(|| mailbox.pop_front())
                     .flatten()
                 {
+                    self.queue_outcomes
+                        .lock()
+                        .expect("queue outcomes mutex poisoned")
+                        .entry(snapshot.session_id)
+                        .or_default()
+                        .draining = Some(prompt.queue_id.clone());
                     DrainOutcome::Prompt(prompt)
                 } else if snapshot.lifecycle.accepts_follow_up() {
                     mailboxes.remove(&snapshot.session_id);
@@ -1971,6 +2105,7 @@ impl SessionRuntimeService {
                             Some(command_id),
                             None,
                             queued.expected_permission_mode,
+                            Some(&queue_id),
                             None,
                         )
                         .await
@@ -1984,25 +2119,14 @@ impl SessionRuntimeService {
                         Err(SessionRuntimeError::Storage(
                             latte_engine::StorageError::StalePermissionMode { expected, actual },
                         )) => {
-                            let rejection = QueuedFollowUpRejection {
-                                queue_id,
-                                expected_permission_mode: expected,
-                                actual_permission_mode: actual,
-                            };
-                            {
-                                let mut rejected = self
-                                    .rejected_queue_items
-                                    .lock()
-                                    .expect("rejected queue mutex poisoned");
-                                let items = rejected.entry(snapshot.session_id).or_default();
-                                if items.len() >= SESSION_MAILBOX_CAPACITY {
-                                    items.pop_front();
-                                }
-                                items.push_back(rejection.clone());
-                            }
-                            if let Some(sink) = &self.queue_rejection {
-                                sink.observe(snapshot.session_id, &rejection);
-                            }
+                            self.settle_queue_item(
+                                snapshot.session_id,
+                                &queue_id,
+                                QueuedFollowUpStatus::Rejected {
+                                    expected_permission_mode: expected,
+                                    actual_permission_mode: actual,
+                                },
+                            );
                         }
                         Err(error) => return Err(error),
                     }
@@ -2087,6 +2211,13 @@ impl SessionRuntimeService {
         snapshot: &SessionSnapshot,
         discarded: Option<VecDeque<QueuedFollowUp>>,
     ) -> SessionSnapshot {
+        record_discarded_items(
+            &self.queue_outcomes,
+            self.queue_status.as_ref(),
+            snapshot.session_id,
+            false,
+            discarded.clone(),
+        );
         match self.acquire(snapshot.session_id) {
             Ok(lease) => self.audit_discarded_queue(snapshot, discarded, &lease),
             Err(_) => snapshot.clone(),
@@ -16429,18 +16560,34 @@ mod tests {
             response(Some("turn 1 done"), vec![]),
             response(Some("item B ran once under FullAuto"), vec![]),
             response(Some("turn 3 after explicit re-confirm"), vec![]),
+            ProviderResponse {
+                message: None,
+                tool_calls: Vec::new(),
+                input_request: Some(InputRequest {
+                    id: "park-4".into(),
+                    prompt: "hold turn 4 for cancel".into(),
+                    secret: false,
+                }),
+                usage: crate::provider::ProviderUsage::default(),
+                finish_reason: None,
+                provider_state: None,
+            },
         ]));
-        let rejections = Arc::new(std::sync::Mutex::new(Vec::<(
+        let transitions = Arc::new(std::sync::Mutex::new(Vec::<(
             SessionId,
-            QueuedFollowUpRejection,
+            String,
+            QueuedFollowUpStatus,
         )>::new()));
-        let sink_rejections = Arc::clone(&rejections);
-        let sink: Arc<dyn SessionQueueRejectionSink> =
-            Arc::new(move |sid: SessionId, rej: &QueuedFollowUpRejection| {
-                sink_rejections.lock().unwrap().push((sid, rej.clone()));
+        let sink_transitions = Arc::clone(&transitions);
+        let sink: Arc<dyn SessionQueueStatusSink> =
+            Arc::new(move |sid: SessionId, qid: &str, st: QueuedFollowUpStatus| {
+                sink_transitions
+                    .lock()
+                    .unwrap()
+                    .push((sid, qid.to_owned(), st));
             });
-        let service = recording_service(root.path(), engine, Arc::clone(&provider))
-            .with_queue_rejection_sink(sink);
+        let service = recording_service(root.path(), engine.clone(), Arc::clone(&provider))
+            .with_queue_status_sink(sink);
         let session_id = SessionId::from_uuid(Uuid::now_v7());
         let parked = service
             .start(session_id, "turn 1".into(), binding(), None)
@@ -16524,6 +16671,7 @@ mod tests {
                 .any(|e| e.text.contains("item B ran once under FullAuto")),
             "matching item B must execute once"
         );
+        let dispatched_turn_b = settled.turns[1].turn_id;
         assert_eq!(
             service.queued_follow_up_status(session_id, &first_receipt.queue_id),
             QueuedFollowUpStatus::Rejected {
@@ -16533,12 +16681,37 @@ mod tests {
         );
         assert_eq!(
             service.queued_follow_up_status(session_id, &second_receipt.queue_id),
-            QueuedFollowUpStatus::DispatchedOrExpired
+            QueuedFollowUpStatus::Dispatched {
+                turn_id: dispatched_turn_b,
+            }
         );
-        let recorded = rejections.lock().unwrap().clone();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].0, session_id);
-        assert_eq!(recorded[0].1.queue_id, first_receipt.queue_id);
+        assert_eq!(
+            service.queued_follow_up_status(session_id, "never-queued-id"),
+            QueuedFollowUpStatus::Expired
+        );
+        let recorded = transitions.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[0],
+            (
+                session_id,
+                first_receipt.queue_id.clone(),
+                QueuedFollowUpStatus::Rejected {
+                    expected_permission_mode: latte_core::PermissionMode::Ask,
+                    actual_permission_mode: latte_core::PermissionMode::FullAuto,
+                },
+            )
+        );
+        assert_eq!(
+            recorded[1],
+            (
+                session_id,
+                second_receipt.queue_id.clone(),
+                QueuedFollowUpStatus::Dispatched {
+                    turn_id: dispatched_turn_b,
+                },
+            )
+        );
         assert!(service.mailboxes.lock().unwrap().get(&session_id).is_none());
 
         // Session remains cleanly reusable for subsequent turns.
@@ -16560,6 +16733,57 @@ mod tests {
             | latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
         };
         assert_eq!(confirmed.lifecycle, SessionLifecycle::Ready);
+
+        // Cancellation (both same-service and cross-process parked cancel) marks
+        // queued items `Discarded` instead of `Expired`.
+        let (park4_tx, _park4_rx) = oneshot::channel();
+        let parked4 = match service
+            .follow_up_accepted_with_mode(
+                session_id,
+                SessionCommandId::from_uuid(Uuid::now_v7()),
+                confirmed.session_revision,
+                "turn 4 parks".into(),
+                None,
+                Some(latte_core::PermissionMode::FullAuto),
+                park4_tx,
+            )
+            .await
+            .unwrap()
+        {
+            latte_core::CreateOutcome::Created(snapshot)
+            | latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
+        };
+        assert_eq!(parked4.lifecycle, SessionLifecycle::WaitingInput);
+        let cancel_receipt = service
+            .queue_follow_up_with_expected_mode(
+                session_id,
+                "queued behind turn 4 before peer cancel".into(),
+                Some(latte_core::PermissionMode::FullAuto),
+            )
+            .unwrap();
+        assert_eq!(
+            service.queued_follow_up_status(session_id, &cancel_receipt.queue_id),
+            QueuedFollowUpStatus::Queued
+        );
+        // Peer service B sharing the same Engine cancels the parked turn in SQLite.
+        let peer_service = recording_service(root.path(), engine, Arc::clone(&provider));
+        let cancelled = peer_service
+            .cancel_durable(
+                session_id,
+                parked4.session_revision,
+                test_turn_revision(&parked4),
+            )
+            .unwrap();
+        assert_eq!(cancelled.lifecycle, SessionLifecycle::Failed);
+        assert_eq!(
+            service.queued_follow_up_status(session_id, &cancel_receipt.queue_id),
+            QueuedFollowUpStatus::Discarded
+        );
+        assert!(transitions.lock().unwrap().contains(&(
+            session_id,
+            cancel_receipt.queue_id.clone(),
+            QueuedFollowUpStatus::Discarded,
+        )));
         assert_eq!(confirmed.turns.len(), 3);
     }
 }
