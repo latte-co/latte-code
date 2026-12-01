@@ -706,7 +706,9 @@ fn map_reply_io_result(result: std::io::Result<()>) -> Result<(), String> {
         Err(error)
             if matches!(
                 error.kind(),
-                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
             ) =>
         {
             Ok(())

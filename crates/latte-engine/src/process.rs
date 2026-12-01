@@ -1416,6 +1416,35 @@ fn parse_split_index_shared_oid(data: &[u8], oid_len: usize) -> Option<String> {
 }
 
 #[cfg(unix)]
+type GitSnapshotSource = (Vec<u8>, Option<std::time::SystemTime>);
+
+#[cfg(unix)]
+fn read_regular_git_snapshot_source(
+    src: &std::path::Path,
+    label: &str,
+) -> Result<Option<GitSnapshotSource>, ProcessError> {
+    const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+    let mtime = match std::fs::symlink_metadata(src) {
+        Ok(meta) if meta.file_type().is_file() && meta.len() <= MAX_INDEX_BYTES => {
+            meta.modified().ok()
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => {
+            return Err(ProcessError::Supervision(format!(
+                "git {label} must be a regular bounded file"
+            )));
+        }
+    };
+    match std::fs::read(src) {
+        Ok(bytes) => Ok(Some((bytes, mtime))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(ProcessError::Supervision(format!(
+            "cannot read git {label}: {err}"
+        ))),
+    }
+}
+
+#[cfg(unix)]
 fn write_snapshot_preserving_mtime(
     dst: &std::path::Path,
     bytes: &[u8],
@@ -1439,51 +1468,19 @@ fn snapshot_isolated_git_index(
     git_dir: &std::path::Path,
     oid_len: usize,
 ) -> Result<(), ProcessError> {
-    const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
     let index_src = git_dir.join("index");
     for _ in 0..4 {
-        let index_mtime = match std::fs::symlink_metadata(&index_src) {
-            Ok(meta) if meta.file_type().is_file() && meta.len() <= MAX_INDEX_BYTES => {
-                meta.modified().ok()
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            _ => {
-                return Err(ProcessError::Supervision(
-                    "git index must be a regular bounded file".into(),
-                ));
-            }
-        };
-        let index_bytes = match std::fs::read(&index_src) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(ProcessError::Supervision(format!(
-                    "cannot read git index: {err}"
-                )));
-            }
+        let Some((index_bytes, index_mtime)) =
+            read_regular_git_snapshot_source(&index_src, "index")?
+        else {
+            return Ok(());
         };
         if let Some(shared_hex) = parse_split_index_shared_oid(&index_bytes, oid_len) {
             let shared_name = format!("sharedindex.{shared_hex}");
-            let shared_src = git_dir.join(&shared_name);
-            let shared_mtime = match std::fs::symlink_metadata(&shared_src) {
-                Ok(meta) if meta.file_type().is_file() && meta.len() <= MAX_INDEX_BYTES => {
-                    meta.modified().ok()
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                _ => {
-                    return Err(ProcessError::Supervision(
-                        "git sharedindex must be a regular bounded file".into(),
-                    ));
-                }
-            };
-            let shared_bytes = match std::fs::read(&shared_src) {
-                Ok(bytes) => bytes,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    return Err(ProcessError::Supervision(format!(
-                        "cannot read sharedindex: {err}"
-                    )));
-                }
+            let Some((shared_bytes, shared_mtime)) =
+                read_regular_git_snapshot_source(&git_dir.join(&shared_name), "sharedindex")?
+            else {
+                continue;
             };
             write_snapshot_preserving_mtime(
                 &iso_path.join(&shared_name),

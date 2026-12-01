@@ -6056,13 +6056,14 @@ fn final_binary_server_rejects_only_stale_queued_item_and_runs_matching_tail_onc
         ProviderReply::completion("turn 1 done").gated(&turn1_gate),
         ProviderReply::completion("item B completed once"),
         ProviderReply::completion("turn 3 cancelled").gated(&turn3_gate),
+        ProviderReply::input_request("ask_orphan", "park?", false),
     ]);
     let endpoint = provider.endpoint();
     std::fs::create_dir_all(scenario.home().join(".latte")).unwrap();
     std::fs::write(
         scenario.home().join(".latte/latte-code.jsonc"),
         format!(
-            r#"{{version:1,default_model:"main/mock",providers:{{main:{{type:"openai-chat",models:["mock"],endpoint:{endpoint:?},api_key:{{source:"env",name:"TEST_OPENAI_KEY"}}}}}},database:{{path:".latte/latte-code.db"}},verification:{{argv:["true"]}}}}"#
+            r#"{{version:1,default_model:"main/mock",providers:{{main:{{type:"openai-chat",models:["mock"],endpoint:{endpoint:?},api_key:{{source:"env",name:"TEST_OPENAI_KEY"}},compatibility_input_request:true}}}},database:{{path:".latte/latte-code.db"}},verification:{{argv:["true"]}}}}"#
         ),
     )
     .unwrap();
@@ -6351,6 +6352,80 @@ fn final_binary_server_rejects_only_stale_queued_item_and_runs_matching_tail_onc
     );
     assert_eq!(third_get_code, 200);
     assert_eq!(third_get_body["status"].as_str(), Some("discarded"));
+
+    // Unknown `queue_id` (both on a session with settled history and on a session with none)
+    // returns `200 {"status": "expired"}`.
+    let (exp1_code, exp1_body) = server.request(
+        "GET",
+        &format!("/v1/sessions/{session_id}/queue/unknown-qid"),
+        Some(&server.token),
+        None,
+        &[],
+    );
+    assert_eq!(exp1_code, 200);
+    assert_eq!(exp1_body["status"].as_str(), Some("expired"));
+
+    // Parked `waiting_input` session whose durable lifecycle becomes terminal externally
+    // sweeps its orphaned mailbox into `discarded` when queried over HTTP.
+    let (park_st, park_body) = server.create_session(&workspace_id, "park turn", &binding);
+    assert_eq!(park_st, 202);
+    let park_sid = park_body["session_id"].as_str().unwrap().to_owned();
+    let (exp2_code, exp2_body) = server.request(
+        "GET",
+        &format!("/v1/sessions/{park_sid}/queue/never-queued"),
+        Some(&server.token),
+        None,
+        &[],
+    );
+    assert_eq!(exp2_code, 200);
+    assert_eq!(exp2_body["status"].as_str(), Some("expired"));
+    let mut parked = false;
+    for _ in 0..200 {
+        let (st, sb) = server.request(
+            "GET",
+            &format!("/v1/sessions/{park_sid}"),
+            Some(&server.token),
+            None,
+            &[],
+        );
+        if st == 200 && sb["snapshot"]["lifecycle"].as_str() == Some("waiting_input") {
+            parked = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(parked, "expected park_sid to reach waiting_input");
+    let (q4_code, q4_body) = server.request(
+        "POST",
+        &format!("/v1/sessions/{park_sid}/queue"),
+        Some(&server.token),
+        Some(&serde_json::json!({ "prompt": "orphaned parked item" })),
+        &[],
+    );
+    assert_eq!(q4_code, 202);
+    let fourth_queue_id = q4_body["queue_id"].as_str().unwrap().to_owned();
+    {
+        let conn = rusqlite::Connection::open(scenario.database_path()).unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            conn.execute(
+                "UPDATE sessions SET lifecycle = 'interrupted' WHERE session_id = ?1",
+                [&park_sid],
+            )
+            .unwrap(),
+            1
+        );
+    }
+    let (q4_get_code, q4_get_body) = server.request(
+        "GET",
+        &format!("/v1/sessions/{park_sid}/queue/{fourth_queue_id}"),
+        Some(&server.token),
+        None,
+        &[],
+    );
+    assert_eq!(q4_get_code, 200);
+    assert_eq!(q4_get_body["status"].as_str(), Some("discarded"));
 }
 
 #[test]

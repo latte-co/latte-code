@@ -1234,17 +1234,18 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             if let Some((queued_id, tracker)) = model.queued_submission.as_mut()
                 && *queued_id == submission_id
             {
-                if let Some(server_queue_id) = queue_id {
-                    *tracker = QueuedSubmissionTracker::Tracked {
-                        queue_id: server_queue_id,
+                *tracker = queue_id.map_or(QueuedSubmissionTracker::LegacyUntracked, |queue_id| {
+                    QueuedSubmissionTracker::Tracked {
+                        queue_id,
                         dispatched_turn_id: None,
-                    };
-                    return pending_queued_follow_up_check_actions(model);
+                    }
+                });
+                if matches!(tracker, QueuedSubmissionTracker::LegacyUntracked) {
+                    reconcile_pending_submission(model);
+                    restore_stranded_legacy_queued_submission(model);
+                    return Vec::new();
                 }
-                *tracker = QueuedSubmissionTracker::LegacyUntracked;
-                reconcile_pending_submission(model);
-                restore_stranded_legacy_queued_submission(model);
-                return Vec::new();
+                return pending_queued_follow_up_check_actions(model);
             }
         }
         SessionUiInput::QueueStatus {
@@ -1259,13 +1260,7 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                 .is_some_and(|(pending, (tracked_id, tracker))| {
                     pending.submission_id == *tracked_id
                         && pending.session_id == Some(session_id)
-                        && matches!(
-                            tracker,
-                            QueuedSubmissionTracker::Tracked {
-                                queue_id: stored_qid,
-                                ..
-                            } if stored_qid == &queue_id
-                        )
+                        && matches!(tracker, QueuedSubmissionTracker::Tracked { queue_id: stored, .. } if stored == &queue_id)
                 });
             if matches_tracked {
                 match status {
@@ -1288,27 +1283,21 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                     QueuedFollowUpStatus::Rejected {
                         actual_permission_mode,
                         ..
-                    } => {
-                        restore_queued_submission_with_notice(
-                            model,
-                            format!(
-                                "Permission mode changed to {}; queued prompt restored for confirmation",
-                                actual_permission_mode.card_label()
-                            ),
-                        );
-                    }
-                    QueuedFollowUpStatus::Discarded => {
-                        restore_queued_submission_with_notice(
-                            model,
-                            "Active turn ended before queued follow-up could run; prompt restored",
-                        );
-                    }
-                    QueuedFollowUpStatus::Expired => {
-                        restore_queued_submission_with_notice(
-                            model,
-                            "Queued follow-up status expired; prompt restored for confirmation",
-                        );
-                    }
+                    } => restore_queued_submission_with_notice(
+                        model,
+                        format!(
+                            "Permission mode changed to {}; queued prompt restored for confirmation",
+                            actual_permission_mode.card_label()
+                        ),
+                    ),
+                    QueuedFollowUpStatus::Discarded => restore_queued_submission_with_notice(
+                        model,
+                        "Active turn ended before queued follow-up could run; prompt restored",
+                    ),
+                    QueuedFollowUpStatus::Expired => restore_queued_submission_with_notice(
+                        model,
+                        "Queued follow-up status expired; prompt restored for confirmation",
+                    ),
                 }
             }
         }
@@ -3062,15 +3051,15 @@ fn restore_stranded_legacy_queued_submission(model: &mut SessionUiModel) {
         .pending_submission
         .as_ref()
         .zip(model.queued_submission.as_ref())
-        .is_some_and(|(pending, (tracked_id, tracker))| {
-            pending.submission_id == *tracked_id
-                && matches!(tracker, QueuedSubmissionTracker::LegacyUntracked)
-                && pending.session_id.is_some_and(|session_id| {
-                    model.sessions.iter().any(|session| {
-                        session.session_id == session_id
-                            && session.active_turn_id.is_none()
-                            && session.pending.is_none()
-                            && session.lifecycle != SessionLifecycle::Ready
+        .is_some_and(|(p, (id, t))| {
+            p.submission_id == *id
+                && matches!(t, QueuedSubmissionTracker::LegacyUntracked)
+                && p.session_id.is_some_and(|sid| {
+                    model.sessions.iter().any(|s| {
+                        s.session_id == sid
+                            && s.active_turn_id.is_none()
+                            && s.pending.is_none()
+                            && s.lifecycle != SessionLifecycle::Ready
                     })
                 })
         });

@@ -495,20 +495,11 @@ pub fn parse_sse_frame(event_type: Option<&str>, data: &str) -> Option<StreamEve
             turn_id: value.get("turn_id")?.as_str()?.to_string(),
             progress: value.get("progress")?.clone(),
         }),
-        Some("queue_status") => {
-            #[derive(serde::Deserialize)]
-            struct Payload {
-                session_id: String,
-                queue_id: String,
-                status: latte_core::QueuedFollowUpStatus,
-            }
-            let p: Payload = serde_json::from_value(value).ok()?;
-            Some(StreamEvent::QueueStatus {
-                session_id: p.session_id,
-                queue_id: p.queue_id,
-                status: p.status,
-            })
-        }
+        Some("queue_status") => Some(StreamEvent::QueueStatus {
+            session_id: value.get("session_id")?.as_str()?.to_string(),
+            queue_id: value.get("queue_id")?.as_str()?.to_string(),
+            status: serde_json::from_value(value.get("status")?.clone()).ok()?,
+        }),
         Some("resync_required") => Some(StreamEvent::ResyncRequired),
         _ => None,
     }

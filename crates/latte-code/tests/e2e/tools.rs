@@ -2381,4 +2381,29 @@ fn final_binary_git_diff_uses_isolated_git_dir_immune_to_concurrent_filter_confi
         last_body.contains("+pub fn v() -> u32 { 2 }"),
         "{last_body}"
     );
+
+    // Symlinked `.git/index` fails closed before spawning `git diff`.
+    let idx_path = scenario.root().join(".git/index");
+    std::fs::remove_file(&idx_path).unwrap();
+    std::os::unix::fs::symlink(scenario.root().join("src/lib.rs"), &idx_path).unwrap();
+    let sym_provider = ScriptedProvider::start([
+        ProviderReply::tool_call("gd-sym", "git_diff", &serde_json::json!({})),
+        ProviderReply::completion("symlinked index rejected"),
+    ]);
+    let sym_out = scenario.output(&["--json", "run", "reject symlink index"], |cmd| {
+        scenario.configure_provider(
+            cmd,
+            sym_provider.endpoint(),
+            r#"["/usr/bin/true"]"#,
+            "iso-secret",
+        );
+    });
+    assert!(sym_out.status.success());
+    let sym_reqs = sym_provider.requests();
+    assert_eq!(sym_reqs.len(), 2);
+    assert!(
+        serde_json::to_string(&sym_reqs[1].body)
+            .unwrap()
+            .contains("git index must be a regular bounded file")
+    );
 }
