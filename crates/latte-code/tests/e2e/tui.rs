@@ -3001,6 +3001,16 @@ fn tui_compacted_projection_live_permission_mode_multiline_editor_and_sigint() {
             "source_key": summary_record["source_key"],
             "created_at_ms": summary_record["created_at_ms"],
         });
+        let completion_outbox_entry = serde_json::json!({
+            "entry_id": completion_record["entry_id"],
+            "sequence": completion_record["seq"],
+            "turn_id": completion_record["turn_id"],
+            "kind": "completion",
+            "text": completion_record["content"],
+            "payload": serde_json::Value::Null,
+            "source_key": completion_record["source_key"],
+            "created_at_ms": completion_record["created_at_ms"],
+        });
         let conn = Connection::open(scenario.database_path()).unwrap();
         let _ = conn.busy_timeout(Duration::from_secs(5));
         conn.execute(
@@ -3012,6 +3022,19 @@ fn tui_compacted_projection_live_permission_mode_multiline_editor_and_sigint() {
                 summary_record["entry_id"].as_str().unwrap(),
                 summary_record["source_key"].as_str().unwrap(),
                 serde_json::to_string(&summary_outbox_entry).unwrap(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_outbox(session_id,seq,entry_id,turn_id,kind,source_key,entry_json,created_at_ms) \
+             VALUES(?1,?2,?3,?4,'completion',?5,?6,2)",
+            rusqlite::params![
+                &sid,
+                i64::try_from(completion_record["seq"].as_u64().unwrap()).unwrap(),
+                completion_record["entry_id"].as_str().unwrap(),
+                completion_record["turn_id"].as_str(),
+                completion_record["source_key"].as_str().unwrap(),
+                serde_json::to_string(&completion_outbox_entry).unwrap(),
             ],
         )
         .unwrap();
@@ -5125,4 +5148,103 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
         "output={}",
         String::from_utf8_lossy(&foreign_out)
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
+    let scen = Scenario::new();
+    let turn1_gate = ReplyGate::new();
+    let provider = ScriptedProvider::start([
+        ProviderReply::completion(&format!("turn 1 answer {}", "y".repeat(700))).gated(&turn1_gate),
+        ProviderReply::completion(&format!("turn 2 dispatched from queue {}", "z".repeat(700))),
+        ProviderReply::completion("Summary covering turn 1 and queued turn 2."),
+        ProviderReply::completion("turn 3 submitted cleanly after compaction"),
+    ]);
+    let endpoint = provider.endpoint();
+    std::fs::create_dir_all(scen.home().join(".latte")).unwrap();
+    std::fs::write(
+        scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"main/mock",providers:{{main:{{type:"openai-chat",models:["mock"],endpoint:{endpoint:?},api_key:{{source:"env",name:"TEST_OPENAI_KEY"}}}}}},verification:{{argv:["/usr/bin/true"]}},session:{{max_request_bytes:5600,max_input_bytes:5600,reserved_output_bytes:1,context_cap_bytes:65536,provider_timeout_ms:60000,compaction:{{enabled:true,max_summary_source_bytes:8192,trigger_ratio:100}}}}}}"#
+        ),
+    )
+    .unwrap();
+
+    let mut cmd = scen.command(&["tui"]);
+    cmd.env("TEST_OPENAI_KEY", "compact-queue-e2e-key");
+    let mut pty = PtySession::spawn_with_size(cmd, 28, 120);
+    assert!(pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Describe an outcome",
+        Duration::from_secs(5)
+    ));
+
+    pty.write(b"first compactable turn\r");
+    assert!(provider.wait_for_calls(1, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Running",
+        Duration::from_secs(5)
+    ));
+
+    pty.write(b"second queued turn before compact\r");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Follow-up queued",
+        Duration::from_secs(5)
+    ));
+
+    // Release turn 1 so queued turn 2 dispatches and completes, then compact history
+    // and submit turn 3 through the live TUI composer.
+    turn1_gate.release();
+    assert!(provider.wait_for_calls(2, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "turn 2 dispatched from queue",
+        Duration::from_secs(10)
+    ));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Ready for follow-up",
+        Duration::from_secs(10)
+    ));
+    pty.write(b"/compact\r");
+    assert!(provider.wait_for_calls(3, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Summary covering turn 1 and queued turn 2.",
+        Duration::from_secs(10)
+    ));
+
+    pty.write(b"turn 3 after compaction\r");
+    assert!(provider.wait_for_calls(4, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "turn 3 submitted cleanly after compaction",
+        Duration::from_secs(10)
+    ));
+    provider.assert_consumed();
+
+    pty.write(F10);
+    if !pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(3)) {
+        pty.write(F10);
+        assert!(pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(10)));
+    }
+    assert!(pty.finish(Duration::from_secs(10)).0.success());
 }

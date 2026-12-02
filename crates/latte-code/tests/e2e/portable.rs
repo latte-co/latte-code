@@ -18521,6 +18521,165 @@ data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"inpu
     assert_eq!(pm_bad_id, 400);
     drop(swap_srv);
 
+    // Idempotent `queue_id` contract on `ServeChild` (`POST /v1/sessions/{id}/queue`):
+    // invalid `queue_id` -> 400, duplicate `queue_id` while parked -> 202 (`position: 1`),
+    // mismatched payload -> 422 (`idempotency_mismatch`), single turn execution, and
+    // post-dispatch replay -> 202 (`position: 0`).
+    let qid_scen = Scenario::new();
+    let qid_gate = super::support::ReplyGate::new();
+    let qid_prov = ScriptedProvider::start([
+        ProviderReply::completion("turn 1 done").gated(&qid_gate),
+        ProviderReply::completion("turn 2 queued once"),
+    ]);
+    let qid_ep = qid_prov.endpoint();
+    std::fs::create_dir_all(qid_scen.home().join(".latte")).unwrap();
+    std::fs::write(
+        qid_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"o/m",providers:{{o:{{type:"openai-chat",max_attempts:1,models:["m"],endpoint:{qid_ep:?},api_key:"k"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let qid_srv = ServeChild::start(&qid_scen);
+    let (ws_st, ws_body) = qid_srv.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&qid_srv.token),
+        Some(&serde_json::json!({ "path": qid_scen.root() })),
+        &[],
+    );
+    assert_eq!(ws_st, 200);
+    let qid_ws = ws_body["workspace_id"].as_str().unwrap();
+    let (_, bind_body) = qid_srv.request(
+        "GET",
+        &format!("/v1/workspaces/{qid_ws}/bindings"),
+        Some(&qid_srv.token),
+        None,
+        &[],
+    );
+    let qid_binding = bind_body["bindings"][0]["binding"].clone();
+    let qid_sid = "01900000-0000-7000-8000-000000007771";
+    let qid_cid = "01900000-0000-7000-8000-000000007772";
+    let (create_st, _) = qid_srv.request(
+        "POST",
+        &format!("/v1/workspaces/{qid_ws}/sessions"),
+        Some(&qid_srv.token),
+        Some(&serde_json::json!({
+            "session_id": qid_sid,
+            "command_id": qid_cid,
+            "prompt": "start qid session",
+            "binding": qid_binding,
+        })),
+        &[("Idempotency-Key", qid_cid)],
+    );
+    assert_eq!(create_st, 202);
+    assert!(qid_prov.wait_for_calls(1, std::time::Duration::from_secs(5)));
+    let (bad_qid_st, _) = qid_srv.request(
+        "POST",
+        &format!("/v1/sessions/{qid_sid}/queue"),
+        Some(&qid_srv.token),
+        Some(&serde_json::json!({ "queue_id": "bad/id", "prompt": "queued" })),
+        &[],
+    );
+    assert_eq!(bad_qid_st, 400);
+    // Simulate a lost HTTP 202 acknowledgement: send `POST /queue` with explicit `queue_id`,
+    // close the client socket without reading the response once the server has enqueued it,
+    // then retry with the same `queue_id` and prove it deduplicates (`position: 1`) and runs once!
+    {
+        use std::io::{Read as _, Write as _};
+        let lost_payload = serde_json::json!({
+            "queue_id": "portable-qid-1",
+            "prompt": "queued once",
+            "expected_permission_mode": "ask"
+        })
+        .to_string();
+        let mut raw_sock = std::net::TcpStream::connect(("127.0.0.1", qid_srv.port)).unwrap();
+        write!(
+            raw_sock,
+            "POST /v1/sessions/{qid_sid}/queue HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{lost_payload}",
+            qid_srv.token,
+            lost_payload.len()
+        )
+        .unwrap();
+        let _ = raw_sock.flush();
+        let mut first_byte = [0_u8; 1];
+        assert_eq!(raw_sock.read(&mut first_byte).unwrap(), 1);
+        drop(raw_sock);
+    }
+    assert!(super::support::wait_until(
+        std::time::Duration::from_secs(5),
+        || {
+            let (st, b) = qid_srv.request(
+                "GET",
+                &format!("/v1/sessions/{qid_sid}/queue/portable-qid-1"),
+                Some(&qid_srv.token),
+                None,
+                &[],
+            );
+            st == 200 && b["status"] == "queued"
+        }
+    ));
+    let (q_st, q_body) = qid_srv.request(
+        "POST",
+        &format!("/v1/sessions/{qid_sid}/queue"),
+        Some(&qid_srv.token),
+        Some(&serde_json::json!({
+            "queue_id": "portable-qid-1",
+            "prompt": "queued once",
+            "expected_permission_mode": "ask"
+        })),
+        &[],
+    );
+    assert_eq!(q_st, 202);
+    assert_eq!(q_body["queue_id"], "portable-qid-1");
+    assert_eq!(q_body["position"], 1);
+    let (mis_qid_st, mis_qid_body) = qid_srv.request(
+        "POST",
+        &format!("/v1/sessions/{qid_sid}/queue"),
+        Some(&qid_srv.token),
+        Some(&serde_json::json!({
+            "queue_id": "portable-qid-1",
+            "prompt": "different prompt",
+            "expected_permission_mode": "ask"
+        })),
+        &[],
+    );
+    assert_eq!(mis_qid_st, 422);
+    assert_eq!(mis_qid_body["error"]["type"], "idempotency_mismatch");
+    qid_gate.release();
+    assert!(super::support::wait_until(
+        std::time::Duration::from_secs(5),
+        || {
+            let (st, b) = qid_srv.request(
+                "GET",
+                &format!("/v1/sessions/{qid_sid}"),
+                Some(&qid_srv.token),
+                None,
+                &[],
+            );
+            st == 200
+                && b["snapshot"]["lifecycle"] == "ready"
+                && b["snapshot"]["turns"]
+                    .as_array()
+                    .is_some_and(|t| t.len() == 2)
+        }
+    ));
+    let (replay_qid_st, replay_qid_body) = qid_srv.request(
+        "POST",
+        &format!("/v1/sessions/{qid_sid}/queue"),
+        Some(&qid_srv.token),
+        Some(&serde_json::json!({
+            "queue_id": "portable-qid-1",
+            "prompt": "queued once",
+            "expected_permission_mode": "ask"
+        })),
+        &[],
+    );
+    assert_eq!(replay_qid_st, 202);
+    assert_eq!(replay_qid_body["position"], 0);
+    qid_prov.assert_consumed();
+    drop(qid_srv);
+
     // Anthropic `resolve_anthropic_budgets` (`minimal`, `low`, `medium`, `xhigh`, `2048`, `off`,
     // `max_tokens` clamp), `temperature`, `prompt_caching: false`, `sanitize_anthropic_tool_id` (`id:with:colons`),
     // `stop_reason: "refusal"` / `"max_tokens"`, non-streaming malformed JSON, and Claude `Grep`

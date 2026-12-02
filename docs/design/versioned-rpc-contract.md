@@ -112,7 +112,7 @@ server-client-integration 三个阶段合并后，HTTP+SSE 成为唯一的前端
 - `POST /v1/sessions/{id}/follow-up` → `FollowUpResponse { accepted_revision: u64, workspace_id: String }`（`workspace_id` 是客户端订阅正确事件流的必需字段，当前实现已返回）
 - `POST /v1/sessions/{id}/cancel` → `SessionResponse`
 - `POST /v1/sessions/{id}/model` → `SessionResponse`
-- `POST /v1/sessions/{id}/queue` → `QueueResponse { queue_id: String, position: u64 }`（返回服务端为该排队项签发的 `queue_id` 与队内位置；新版客户端连接旧版无 `queue_id` 的 v1 服务端时将 `202 {"position": n}` 兼容识别为无单项追踪的已接受排队，不会误判失败触发重复重试）
+- `POST /v1/sessions/{id}/queue` → `QueueResponse { queue_id: String, position: u64 }`（支持客户端预先生成并传入可选 `queue_id` 以在 `202` 回执丢失后幂等去重、查询状态；同一 `queue_id` 携带不同载荷返回 `422 idempotency_mismatch`；新版客户端连接旧版无 `queue_id` 的 v1 服务端时将 `202 {"position": n}` 兼容识别为无单项追踪的已接受排队，不会误判失败触发重复重试）
 - `GET /v1/sessions/{id}/queue/{queue_id}` → `QueueItemStatusResponse { queue_id: String, status: "queued" | "dispatched" | "rejected" | "discarded" | "expired", ... }`（按 `queue_id` 查询单项状态：出队建轮成功返回 `status: "dispatched"` 与关联 `turn_id` 供客户端精确匹配本人提交；因权限姿态已变化而被拒返回 `status: "rejected"` 及 `expected_permission_mode`、`actual_permission_mode`；因当前轮次被取消或终态丢弃返回 `status: "discarded"`；超出有界历史或未知 `queue_id` 返回 `status: "expired"`）
 - `POST /v1/sessions/{id}/permissions/{req_id}` → `SessionResponse`
 - `POST /v1/sessions/{id}/input` → `SessionResponse`

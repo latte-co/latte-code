@@ -1392,6 +1392,8 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
             SessionId,
             u64,
         >::new()));
+    let uncertain_queue_ids: UncertainQueueMap =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let (perm_settled_tx, perm_settled_rx) =
         tokio::sync::watch::channel(std::collections::HashMap::<SessionId, u64>::new());
     let (perm_mode_tx, mut perm_mode_rx) = tokio::sync::mpsc::unbounded_channel::<(
@@ -1571,30 +1573,20 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                     expected_permission_mode,
                     prompt,
                 } => {
-                    let handle = server_handle.clone();
-                    let feedback = feedback_tx.clone();
-                    tokio::spawn(async move {
-                        // One stable command identity per follow-up turn: a
-                        // retry of this submission replays instead of
-                        // appending a duplicate turn.
-                        let command_id =
-                            latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7());
-                        let result = handle
-                            .follow_up(
-                                &session_id,
-                                &command_id,
-                                expected_session_revision,
-                                &prompt,
-                                expected_permission_mode,
-                            )
-                            .await
-                            .map(|()| "follow-up completed".into())
-                            .map_err(|error| error.to_string());
-                        let _ = feedback.send(SessionUiFeedback::submission(submission_id, result));
-                    });
+                    spawn_tui_follow_up_action(
+                        server_handle.clone(),
+                        feedback_tx.clone(),
+                        std::sync::Arc::clone(&uncertain_queue_ids),
+                        submission_id,
+                        session_id,
+                        expected_session_revision,
+                        expected_permission_mode,
+                        prompt,
+                    );
                 }
                 SessionUiAction::QueueFollowUp {
                     submission_id,
+                    queue_id,
                     session_id,
                     expected_permission_mode,
                     prompt,
@@ -1602,7 +1594,9 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                     spawn_tui_queue_follow_up_action(
                         server_handle.clone(),
                         feedback_tx.clone(),
+                        std::sync::Arc::clone(&uncertain_queue_ids),
                         submission_id,
+                        queue_id,
                         session_id,
                         expected_permission_mode,
                         prompt,
@@ -1615,6 +1609,7 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                     spawn_tui_check_queued_follow_up_action(
                         server_handle.clone(),
                         feedback_tx.clone(),
+                        std::sync::Arc::clone(&uncertain_queue_ids),
                         session_id,
                         queue_id,
                     );
@@ -1862,33 +1857,158 @@ fn spawn_tui_compact_action(
     });
 }
 
+type UncertainQueueMap =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<SessionId, (String, String)>>>;
+
+fn clear_uncertain_queue_id(map: &UncertainQueueMap, session_id: SessionId) {
+    map.lock()
+        .expect("uncertain queue map lock")
+        .remove(&session_id);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_tui_follow_up_action(
+    handle: server_client::ServerHandle,
+    feedback: std::sync::mpsc::Sender<latte_tui::session::SessionUiFeedback>,
+    uncertain_queue_ids: UncertainQueueMap,
+    submission_id: u64,
+    session_id: SessionId,
+    expected_session_revision: u64,
+    expected_permission_mode: Option<latte_core::PermissionMode>,
+    prompt: String,
+) {
+    tokio::spawn(async move {
+        let matching_qid = {
+            let mut guard = uncertain_queue_ids
+                .lock()
+                .expect("uncertain queue map lock");
+            match guard.get(&session_id) {
+                Some((saved_prompt, qid)) if *saved_prompt == prompt => Some(qid.clone()),
+                _ => {
+                    guard.remove(&session_id);
+                    None
+                }
+            }
+        };
+        if let Some(qid) = matching_qid {
+            match handle.queued_follow_up_status(&session_id, &qid).await {
+                Ok(
+                    status @ (latte_core::QueuedFollowUpStatus::Queued
+                    | latte_core::QueuedFollowUpStatus::Dispatched { .. }),
+                ) => {
+                    clear_uncertain_queue_id(&uncertain_queue_ids, session_id);
+                    let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_accepted(
+                        submission_id,
+                        Some(qid.clone()),
+                    ));
+                    let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_status(
+                        session_id, qid, status,
+                    ));
+                    return;
+                }
+                Ok(_) => clear_uncertain_queue_id(&uncertain_queue_ids, session_id),
+                Err(error) if error.is_certified_rejection() => {
+                    clear_uncertain_queue_id(&uncertain_queue_ids, session_id);
+                }
+                Err(error) => {
+                    let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_uncertain(
+                        submission_id,
+                        error.to_string(),
+                    ));
+                    return;
+                }
+            }
+        }
+        // One stable command identity per follow-up turn: a retry of this
+        // submission replays instead of appending a duplicate turn.
+        let command_id = latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7());
+        let result = handle
+            .follow_up(
+                &session_id,
+                &command_id,
+                expected_session_revision,
+                &prompt,
+                expected_permission_mode,
+            )
+            .await
+            .map(|()| "follow-up completed".into())
+            .map_err(|error| error.to_string());
+        let _ = feedback.send(latte_tui::session::SessionUiFeedback::submission(
+            submission_id,
+            result,
+        ));
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_tui_queue_follow_up_action(
     handle: server_client::ServerHandle,
     feedback: std::sync::mpsc::Sender<latte_tui::session::SessionUiFeedback>,
+    uncertain_queue_ids: UncertainQueueMap,
     submission_id: u64,
+    queue_id: String,
     session_id: SessionId,
     expected_permission_mode: Option<latte_core::PermissionMode>,
     prompt: String,
 ) {
     tokio::spawn(async move {
         match handle
-            .queue_follow_up(&session_id, &prompt, expected_permission_mode)
+            .queue_follow_up_with_id(
+                &session_id,
+                Some(&queue_id),
+                &prompt,
+                expected_permission_mode,
+            )
             .await
         {
-            Ok((queue_id, position)) => {
+            Ok((accepted_id, position)) => {
+                clear_uncertain_queue_id(&uncertain_queue_ids, session_id);
                 let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_accepted(
                     submission_id,
-                    queue_id,
+                    accepted_id.clone(),
                 ));
                 let _ = feedback.send(latte_tui::session::SessionUiFeedback::submission(
                     submission_id,
                     Ok(format!("follow-up queued at position {position}")),
                 ));
+                if position == 0
+                    && let Some(qid) = accepted_id
+                    && let Ok(status) = handle.queued_follow_up_status(&session_id, &qid).await
+                    && !matches!(status, latte_core::QueuedFollowUpStatus::Queued)
+                {
+                    let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_status(
+                        session_id, qid, status,
+                    ));
+                }
             }
-            Err(error) => {
+            Err(error) if error.is_certified_rejection() => {
+                clear_uncertain_queue_id(&uncertain_queue_ids, session_id);
                 let _ = feedback.send(latte_tui::session::SessionUiFeedback::submission(
                     submission_id,
                     Err(error.to_string()),
+                ));
+            }
+            Err(error) => {
+                if let Ok(status) = handle.queued_follow_up_status(&session_id, &queue_id).await
+                    && !matches!(status, latte_core::QueuedFollowUpStatus::Expired)
+                {
+                    clear_uncertain_queue_id(&uncertain_queue_ids, session_id);
+                    let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_accepted(
+                        submission_id,
+                        Some(queue_id.clone()),
+                    ));
+                    let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_status(
+                        session_id, queue_id, status,
+                    ));
+                    return;
+                }
+                uncertain_queue_ids
+                    .lock()
+                    .expect("uncertain queue map lock")
+                    .insert(session_id, (prompt, queue_id));
+                let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_uncertain(
+                    submission_id,
+                    error.to_string(),
                 ));
             }
         }
@@ -1898,16 +2018,34 @@ fn spawn_tui_queue_follow_up_action(
 fn spawn_tui_check_queued_follow_up_action(
     handle: server_client::ServerHandle,
     feedback: std::sync::mpsc::Sender<latte_tui::session::SessionUiFeedback>,
+    uncertain_queue_ids: UncertainQueueMap,
     session_id: SessionId,
     queue_id: String,
 ) {
     tokio::spawn(async move {
-        if let Ok(status) = handle.queued_follow_up_status(&session_id, &queue_id).await
-            && !matches!(status, latte_core::QueuedFollowUpStatus::Queued)
-        {
-            let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_status(
-                session_id, queue_id, status,
-            ));
+        if let Ok(status) = handle.queued_follow_up_status(&session_id, &queue_id).await {
+            let was_uncertain = {
+                let mut guard = uncertain_queue_ids
+                    .lock()
+                    .expect("uncertain queue map lock");
+                let matched = guard
+                    .get(&session_id)
+                    .is_some_and(|(_, saved_qid)| saved_qid == &queue_id);
+                if matched && !matches!(status, latte_core::QueuedFollowUpStatus::Expired) {
+                    guard.remove(&session_id);
+                }
+                matched
+            };
+            let forward = if was_uncertain {
+                !matches!(status, latte_core::QueuedFollowUpStatus::Expired)
+            } else {
+                !matches!(status, latte_core::QueuedFollowUpStatus::Queued)
+            };
+            if forward {
+                let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_status(
+                    session_id, queue_id, status,
+                ));
+            }
         }
     });
 }
@@ -5832,11 +5970,15 @@ mod tests {
             &mut v1_model,
             SessionUiInput::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         );
+        let uncertain_map: super::UncertainQueueMap =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let (v1_tx, v1_rx) = std::sync::mpsc::channel();
         super::spawn_tui_queue_follow_up_action(
             v1_client.handle(),
             v1_tx,
+            std::sync::Arc::clone(&uncertain_map),
             1,
+            "tui-q-v1-1".into(),
             session_id,
             Some(latte_core::PermissionMode::Ask),
             "legacy v1 follow-up".into(),
@@ -5912,7 +6054,9 @@ mod tests {
         super::spawn_tui_queue_follow_up_action(
             v2_client.handle(),
             v2_tx.clone(),
+            std::sync::Arc::clone(&uncertain_map),
             2,
+            "q-v2".into(),
             session_id,
             Some(latte_core::PermissionMode::Ask),
             "v2 follow-up".into(),
@@ -5932,12 +6076,14 @@ mod tests {
         super::spawn_tui_check_queued_follow_up_action(
             v2_client.handle(),
             v2_tx.clone(),
+            std::sync::Arc::clone(&uncertain_map),
             session_id,
             "q-queued".into(),
         );
         super::spawn_tui_check_queued_follow_up_action(
             v2_client.handle(),
             v2_tx.clone(),
+            std::sync::Arc::clone(&uncertain_map),
             session_id,
             "q-disp".into(),
         );
@@ -5954,6 +6100,7 @@ mod tests {
         super::spawn_tui_check_queued_follow_up_action(
             v2_client.handle(),
             v2_tx,
+            std::sync::Arc::clone(&uncertain_map),
             session_id,
             "q-disc".into(),
         );
@@ -5978,7 +6125,9 @@ mod tests {
         super::spawn_tui_queue_follow_up_action(
             conflict_client.handle(),
             c_tx,
+            std::sync::Arc::clone(&uncertain_map),
             3,
+            "q-conflict".into(),
             session_id,
             Some(latte_core::PermissionMode::Ask),
             "conflict".into(),
@@ -5988,5 +6137,128 @@ mod tests {
             SessionUiFeedback::SubmissionResult { submission_id: 3, result: Err(err) }
                 if err.contains("mode mismatch")
         ));
+
+        // 3. Lost HTTP 202 recovery:
+        //    (a) POST /queue returns 502 after server accepted, immediate GET /queue/{id} recovers `Dispatched`;
+        //    (b) Both POST /queue and GET /queue/{id} fail -> emits `QueueUncertain` and records `queue_id`;
+        //    (c) Subsequent `spawn_tui_follow_up_action` with the same prompt checks `GET /queue/{id}`,
+        //        discovers `Dispatched`, and avoids calling `POST /turns` (zero duplicate execution)!
+        let follow_up_posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let follow_up_posts_srv = std::sync::Arc::clone(&follow_up_posts);
+        let probe_available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let probe_available_srv = std::sync::Arc::clone(&probe_available);
+        let (lost_url, _lost_server) = start_session_mock_server(move |method, path| {
+            if method == "POST" && path.ends_with("/queue") {
+                (
+                    502,
+                    "application/json".into(),
+                    r#"{"error":{"type":"bad_gateway","message":"lost 202"}}"#.into(),
+                )
+            } else if method == "GET" && path.contains("/queue/q-lost-") {
+                if probe_available_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                    (
+                        200,
+                        "application/json".into(),
+                        format!(
+                            r#"{{"queue_id":"{}","status":"dispatched","turn_id":"{disp_tid}"}}"#,
+                            path.rsplit('/').next().unwrap_or_default()
+                        ),
+                    )
+                } else {
+                    (
+                        503,
+                        "application/json".into(),
+                        r#"{"error":{"type":"unavailable","message":"probe down"}}"#.into(),
+                    )
+                }
+            } else if method == "POST" && path.ends_with("/turns") {
+                follow_up_posts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (
+                    202,
+                    "application/json".into(),
+                    r#"{"session_id":"ok"}"#.into(),
+                )
+            } else {
+                (404, "application/json".into(), "{}".into())
+            }
+        });
+        let lost_client = crate::server_client::ServerClient::new(lost_url, "token".into());
+        let (l_tx, l_rx) = std::sync::mpsc::channel();
+        // (a) Immediate probe succeeds -> recovers `QueueAccepted` + `QueueStatus(Dispatched)`.
+        super::spawn_tui_queue_follow_up_action(
+            lost_client.handle(),
+            l_tx.clone(),
+            std::sync::Arc::clone(&uncertain_map),
+            4,
+            "q-lost-1".into(),
+            session_id,
+            Some(latte_core::PermissionMode::Ask),
+            "recover immediately".into(),
+        );
+        assert_eq!(
+            l_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_accepted(4, Some("q-lost-1".into()))
+        );
+        assert_eq!(
+            l_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_status(
+                session_id,
+                "q-lost-1".into(),
+                latte_core::QueuedFollowUpStatus::Dispatched {
+                    turn_id: dispatched_turn_id,
+                },
+            )
+        );
+        // (b) Both POST /queue and probe fail -> emits `QueueUncertain`.
+        probe_available.store(false, std::sync::atomic::Ordering::SeqCst);
+        super::spawn_tui_queue_follow_up_action(
+            lost_client.handle(),
+            l_tx.clone(),
+            std::sync::Arc::clone(&uncertain_map),
+            5,
+            "q-lost-2".into(),
+            session_id,
+            Some(latte_core::PermissionMode::Ask),
+            "retry when ready".into(),
+        );
+        assert!(matches!(
+            l_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::QueueUncertain {
+                submission_id: 5,
+                ..
+            }
+        ));
+        // (c) Session is now Ready, probe recovers -> `spawn_tui_follow_up_action` reconciles `q-lost-2`
+        //     without posting a duplicate `/turns` request!
+        probe_available.store(true, std::sync::atomic::Ordering::SeqCst);
+        super::spawn_tui_follow_up_action(
+            lost_client.handle(),
+            l_tx,
+            std::sync::Arc::clone(&uncertain_map),
+            6,
+            session_id,
+            2,
+            Some(latte_core::PermissionMode::Ask),
+            "retry when ready".into(),
+        );
+        assert_eq!(
+            l_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_accepted(6, Some("q-lost-2".into()))
+        );
+        assert_eq!(
+            l_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_status(
+                session_id,
+                "q-lost-2".into(),
+                latte_core::QueuedFollowUpStatus::Dispatched {
+                    turn_id: dispatched_turn_id,
+                },
+            )
+        );
+        assert_eq!(
+            follow_up_posts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "must not start a second turn when uncertain queue_id already dispatched"
+        );
     }
 }

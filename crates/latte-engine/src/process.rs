@@ -1286,6 +1286,7 @@ async fn build_sanitized_git_config(
     base_env: &BTreeMap<String, String>,
     cwd: &std::path::Path,
     common_dir: &std::path::Path,
+    iso_path: &std::path::Path,
 ) -> Result<String, ProcessError> {
     use std::fmt::Write as _;
 
@@ -1297,57 +1298,63 @@ async fn build_sanitized_git_config(
     let mut ext_entries = BTreeMap::<&'static str, String>::new();
 
     let repo_config = common_dir.join("config");
-    if let Ok(meta) = std::fs::symlink_metadata(&repo_config)
-        && meta.file_type().is_file()
-        && meta.len() <= 256 * 1024
-        && let Some(cfg_str) = repo_config.to_str()
+    let staged_cfg = iso_path.join("source-config");
+    if let Ok(Some((cfg_bytes, _))) =
+        read_regular_git_snapshot_source(&repo_config, 256 * 1024, "config")
+        && std::fs::write(&staged_cfg, &cfg_bytes).is_ok()
     {
-        let argv = vec![
-            git_bin.to_owned(),
-            "--no-pager".into(),
-            "config".into(),
-            "--file".into(),
-            cfg_str.to_owned(),
-            "--null".into(),
-            "--list".into(),
-        ];
-        let invocation = ProcessInvocation {
-            argv: &argv,
-            shell: None,
-            cwd: ".",
-            env: base_env,
-            timeout_ms: 5_000,
-            grace_ms: 100,
-            stdout_cap: 256 * 1024,
-            stderr_cap: 1024,
-            turn_revision: 0,
-            effect_id: "internal-git-config-snapshot",
-            attempt: 1,
-            approval_digest: None,
-            lease_owner: "internal",
-            lease_token: 0,
-        };
-        let out = supervise(&invocation, cwd, &CancellationToken::new(), None).await?;
-        if out.exit_code == Some(0) && !out.stdout_truncated {
-            for raw in complete_nul_entries(&out.stdout) {
-                let Some((raw_key, raw_val)) = raw.split_once('\n') else {
-                    continue;
-                };
-                let lower_key = raw_key.trim().to_ascii_lowercase();
-                if let Some((section, field, clean_val)) =
-                    is_safe_git_format_entry(&lower_key, raw_val.trim())
-                {
-                    match section {
-                        "core" => {
-                            core_entries.insert(field, clean_val.to_owned());
+        if let Some(cfg_str) = staged_cfg.to_str() {
+            let argv = vec![
+                git_bin.to_owned(),
+                "--no-pager".into(),
+                "config".into(),
+                "--file".into(),
+                cfg_str.to_owned(),
+                "--null".into(),
+                "--list".into(),
+            ];
+            let invocation = ProcessInvocation {
+                argv: &argv,
+                shell: None,
+                cwd: ".",
+                env: base_env,
+                timeout_ms: 5_000,
+                grace_ms: 100,
+                stdout_cap: 256 * 1024,
+                stderr_cap: 1024,
+                turn_revision: 0,
+                effect_id: "internal-git-config-snapshot",
+                attempt: 1,
+                approval_digest: None,
+                lease_owner: "internal",
+                lease_token: 0,
+            };
+            let out = supervise(&invocation, cwd, &CancellationToken::new(), None).await;
+            let _ = std::fs::remove_file(&staged_cfg);
+            let out = out?;
+            if out.exit_code == Some(0) && !out.stdout_truncated {
+                for raw in complete_nul_entries(&out.stdout) {
+                    let Some((raw_key, raw_val)) = raw.split_once('\n') else {
+                        continue;
+                    };
+                    let lower_key = raw_key.trim().to_ascii_lowercase();
+                    if let Some((section, field, clean_val)) =
+                        is_safe_git_format_entry(&lower_key, raw_val.trim())
+                    {
+                        match section {
+                            "core" => {
+                                core_entries.insert(field, clean_val.to_owned());
+                            }
+                            "extensions" => {
+                                ext_entries.insert(field, clean_val.to_owned());
+                            }
+                            _ => {}
                         }
-                        "extensions" => {
-                            ext_entries.insert(field, clean_val.to_owned());
-                        }
-                        _ => {}
                     }
                 }
             }
+        } else {
+            let _ = std::fs::remove_file(&staged_cfg);
         }
     }
 
@@ -1419,27 +1426,72 @@ fn parse_split_index_shared_oid(data: &[u8], oid_len: usize) -> Option<String> {
 type GitSnapshotSource = (Vec<u8>, Option<std::time::SystemTime>);
 
 #[cfg(unix)]
+fn is_non_regular_open_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::IsADirectory
+        || matches!(
+            err.raw_os_error(),
+            Some(nix::libc::ELOOP | nix::libc::EMLINK | nix::libc::EISDIR)
+        )
+}
+
+#[cfg(unix)]
+fn read_bounded_open_git_file(
+    file: std::fs::File,
+    stat_len: u64,
+    mtime: Option<std::time::SystemTime>,
+    max_bytes: u64,
+    label: &str,
+) -> Result<GitSnapshotSource, ProcessError> {
+    use std::io::Read as _;
+
+    let initial_cap = usize::try_from(stat_len).unwrap_or(0).min(64 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| ProcessError::Supervision(format!("cannot read git {label}: {err}")))?;
+    if !u64::try_from(bytes.len()).is_ok_and(|len| len <= max_bytes) {
+        return Err(ProcessError::Supervision(format!(
+            "git {label} exceeds {max_bytes}-byte limit"
+        )));
+    }
+    Ok((bytes, mtime))
+}
+
+#[cfg(unix)]
 fn read_regular_git_snapshot_source(
     src: &std::path::Path,
     max_bytes: u64,
     label: &str,
 ) -> Result<Option<GitSnapshotSource>, ProcessError> {
-    let mtime = match std::fs::symlink_metadata(src) {
-        Ok(meta) if meta.file_type().is_file() && meta.len() <= max_bytes => meta.modified().ok(),
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(src)
+    {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        _ => {
+        Err(err) if is_non_regular_open_error(&err) => {
             return Err(ProcessError::Supervision(format!(
                 "git {label} must be a regular bounded file"
             )));
         }
+        Err(err) => {
+            return Err(ProcessError::Supervision(format!(
+                "cannot open git {label}: {err}"
+            )));
+        }
     };
-    match std::fs::read(src) {
-        Ok(bytes) => Ok(Some((bytes, mtime))),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(ProcessError::Supervision(format!(
-            "cannot read git {label}: {err}"
-        ))),
+    let meta = file
+        .metadata()
+        .map_err(|err| ProcessError::Supervision(format!("cannot stat git {label}: {err}")))?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return Err(ProcessError::Supervision(format!(
+            "git {label} must be a regular bounded file"
+        )));
     }
+    read_bounded_open_git_file(file, meta.len(), meta.modified().ok(), max_bytes, label).map(Some)
 }
 
 #[cfg(unix)]
@@ -1610,11 +1662,12 @@ fn open_isolated_git_session(cwd: &std::path::Path) -> Result<IsolatedGitSession
                 let git_dir = std::path::PathBuf::from(lines[0]);
                 let common_dir = std::path::PathBuf::from(lines[1]);
                 let work_tree = lines[2].to_owned();
-                let sanitized_cfg =
-                    build_sanitized_git_config(&git_bin, &env, &cwd, &common_dir).await?;
                 let temp_dir = ScopedGitTempDir::create().map_err(|e| {
                     ProcessError::Supervision(format!("cannot create isolated git dir: {e}"))
                 })?;
+                let sanitized_cfg =
+                    build_sanitized_git_config(&git_bin, &env, &cwd, &common_dir, temp_dir.path())
+                        .await?;
                 populate_isolated_git_dir(temp_dir.path(), &git_dir, &common_dir, &sanitized_cfg)?;
                 let iso_str = temp_dir
                     .path()
@@ -3776,5 +3829,46 @@ mod tests {
         std::fs::remove_file(&head_path).unwrap();
         std::os::unix::fs::symlink(dir.path().join("doc.txt"), &head_path).unwrap();
         assert!(open_isolated_git_session(dir.path()).is_err());
+
+        // Single-handle `O_NOFOLLOW` + bounded read checks: directory, oversized stat,
+        // concurrent growth past `max_bytes` on the open handle, and path replacement after open.
+        let probe_dir = tempfile::tempdir().unwrap();
+        let dir_entry = probe_dir.path().join("dir-as-index");
+        std::fs::create_dir(&dir_entry).unwrap();
+        let dir_err = read_regular_git_snapshot_source(&dir_entry, 64, "index")
+            .unwrap_err()
+            .to_string();
+        assert!(dir_err.contains("git index must be a regular bounded file"));
+
+        let capped_file = probe_dir.path().join("capped");
+        std::fs::write(&capped_file, vec![b'x'; 33]).unwrap();
+        let over_stat = read_regular_git_snapshot_source(&capped_file, 32, "HEAD")
+            .unwrap_err()
+            .to_string();
+        assert!(over_stat.contains("git HEAD must be a regular bounded file"));
+
+        std::fs::write(&capped_file, b"initial8").unwrap();
+        let open_reader = std::fs::File::open(&capped_file).unwrap();
+        {
+            use std::io::Write as _;
+            let mut appender = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&capped_file)
+                .unwrap();
+            appender.write_all(&[b'y'; 64]).unwrap();
+        }
+        let grew_err = read_bounded_open_git_file(open_reader, 8, None, 16, "index")
+            .unwrap_err()
+            .to_string();
+        assert!(grew_err.contains("git index exceeds 16-byte limit"));
+
+        let replaced_file = probe_dir.path().join("replaced");
+        std::fs::write(&replaced_file, b"v1-exact").unwrap();
+        let pinned_reader = std::fs::File::open(&replaced_file).unwrap();
+        std::fs::remove_file(&replaced_file).unwrap();
+        std::fs::write(&replaced_file, vec![b'z'; 4096]).unwrap();
+        let (pinned_bytes, _) =
+            read_bounded_open_git_file(pinned_reader, 8, None, 16, "index").unwrap();
+        assert_eq!(pinned_bytes, b"v1-exact");
     }
 }

@@ -86,6 +86,21 @@ impl ClientError {
             | Self::Unclassified(message) => message,
         }
     }
+
+    /// Returns `true` when the server explicitly rejected the request without
+    /// accepting it, as opposed to an ambiguous transport/server failure where
+    /// the request may already have landed.
+    #[must_use]
+    pub const fn is_certified_rejection(&self) -> bool {
+        matches!(
+            self,
+            Self::Usage(_)
+                | Self::NotFound(_)
+                | Self::Unauthorized(_)
+                | Self::Conflict(_)
+                | Self::IdempotencyMismatch(_)
+        )
+    }
 }
 
 impl std::fmt::Display for ClientError {
@@ -1605,23 +1620,41 @@ impl ServerHandle {
         Ok(())
     }
 
-    /// Queues a follow-up prompt while asserting `expected_permission_mode` when provided,
-    /// returning `(queue_id, position)`. Older v1 servers return `202 {"position": n}`
-    /// without `queue_id`, which maps cleanly to `Ok((None, position))` instead of failing.
+    #[cfg(test)]
     pub async fn queue_follow_up(
         &self,
         session_id: &SessionId,
         prompt: &str,
         expected_permission_mode: Option<latte_core::PermissionMode>,
     ) -> Result<(Option<String>, u64), ClientError> {
+        self.queue_follow_up_with_id(session_id, None, prompt, expected_permission_mode)
+            .await
+    }
+
+    /// Queues a follow-up prompt with an optional client-generated `queue_id` so
+    /// retries after a lost `202` response deduplicate idempotently on v2 servers.
+    /// Older v1 servers returning `202 {"position": n}` without `queue_id` map
+    /// cleanly to `Ok((None, position))`.
+    pub async fn queue_follow_up_with_id(
+        &self,
+        session_id: &SessionId,
+        queue_id: Option<&str>,
+        prompt: &str,
+        expected_permission_mode: Option<latte_core::PermissionMode>,
+    ) -> Result<(Option<String>, u64), ClientError> {
         let mut body = json!({ "prompt": prompt });
+        if let Some(qid) = queue_id
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("queue_id".into(), json!(qid));
+        }
         if let Some(expected_mode) = expected_permission_mode
             && let Some(obj) = body.as_object_mut()
         {
             obj.insert("expected_permission_mode".into(), json!(expected_mode));
         }
         let value = self
-            .post(&format!("/v1/sessions/{session_id}/queue"), body, None)
+            .post(&format!("/v1/sessions/{session_id}/queue"), body, queue_id)
             .await?;
         let queue_id = match value.get("queue_id") {
             None | Some(Value::Null) => None,

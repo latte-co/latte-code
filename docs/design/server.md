@@ -126,7 +126,7 @@ Response: 200 { "snapshot": {...} }
 **排队 Follow Up**
 ```
 POST /v1/sessions/{id}/queue
-Body: { "prompt": "...", "expected_permission_mode": "ask" }
+Body: { "queue_id": "...", "prompt": "...", "expected_permission_mode": "ask" }
 Response: 202 { "queue_id": "...", "position": 1 }
 ```
 

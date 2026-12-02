@@ -316,8 +316,8 @@ const SETTLED_QUEUE_HISTORY_CAPACITY: usize = 64;
 
 #[derive(Default)]
 struct SessionQueueOutcomes {
-    draining: Option<String>,
-    settled: VecDeque<(String, QueuedFollowUpStatus)>,
+    draining: Option<(String, String)>,
+    settled: VecDeque<(String, String, QueuedFollowUpStatus)>,
 }
 
 /// Observer invoked whenever a queued follow-up item leaves the pending queue
@@ -335,15 +335,23 @@ where
     }
 }
 
+fn queue_payload_digest(
+    prompt: &str,
+    expected_permission_mode: Option<latte_core::PermissionMode>,
+) -> String {
+    serde_json::to_string(&(prompt, expected_permission_mode)).unwrap_or_default()
+}
+
 fn push_settled_queue_outcome(
     outcomes: &mut SessionQueueOutcomes,
     queue_id: String,
+    digest: String,
     status: QueuedFollowUpStatus,
 ) {
     if outcomes.settled.len() >= SETTLED_QUEUE_HISTORY_CAPACITY {
         outcomes.settled.pop_front();
     }
-    outcomes.settled.push_back((queue_id, status));
+    outcomes.settled.push_back((queue_id, digest, status));
 }
 
 fn record_discarded_items(
@@ -359,10 +367,11 @@ fn record_discarded_items(
             .lock()
             .expect("queue outcomes mutex poisoned");
         let outcomes = guard.entry(session_id).or_default();
-        if take_draining && let Some(draining_id) = outcomes.draining.take() {
+        if take_draining && let Some((draining_id, draining_digest)) = outcomes.draining.take() {
             push_settled_queue_outcome(
                 outcomes,
                 draining_id.clone(),
+                draining_digest,
                 QueuedFollowUpStatus::Discarded,
             );
             emitted.push(draining_id);
@@ -371,6 +380,7 @@ fn record_discarded_items(
             push_settled_queue_outcome(
                 outcomes,
                 item.queue_id.clone(),
+                item.digest,
                 QueuedFollowUpStatus::Discarded,
             );
             emitted.push(item.queue_id);
@@ -386,6 +396,7 @@ fn record_discarded_items(
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct QueuedFollowUp {
     queue_id: String,
+    digest: String,
     prompt: String,
     expected_permission_mode: Option<latte_core::PermissionMode>,
 }
@@ -395,6 +406,7 @@ impl From<&str> for QueuedFollowUp {
     fn from(prompt: &str) -> Self {
         Self {
             queue_id: format!("test-queue-{prompt}"),
+            digest: queue_payload_digest(prompt, None),
             prompt: prompt.to_owned(),
             expected_permission_mode: None,
         }
@@ -1194,10 +1206,19 @@ impl SessionRuntimeService {
                 .lock()
                 .expect("queue outcomes mutex poisoned");
             let outcomes = guard.entry(session_id).or_default();
-            if outcomes.draining.as_deref() == Some(queue_id) {
-                outcomes.draining = None;
-            }
-            push_settled_queue_outcome(outcomes, queue_id.to_owned(), status);
+            let digest = if outcomes
+                .draining
+                .as_ref()
+                .is_some_and(|(id, _)| id == queue_id)
+            {
+                outcomes
+                    .draining
+                    .take()
+                    .map_or_else(String::new, |(_, d)| d)
+            } else {
+                String::new()
+            };
+            push_settled_queue_outcome(outcomes, queue_id.to_owned(), digest, status);
         }
         if let Some(sink) = &self.queue_status {
             sink.observe(session_id, queue_id, status);
@@ -1255,14 +1276,18 @@ impl SessionRuntimeService {
         let Some(outcomes) = guard.get(&session_id) else {
             return QueuedFollowUpStatus::Expired;
         };
-        if outcomes.draining.as_deref() == Some(queue_id) {
+        if outcomes
+            .draining
+            .as_ref()
+            .is_some_and(|(id, _)| id == queue_id)
+        {
             return QueuedFollowUpStatus::Queued;
         }
         outcomes
             .settled
             .iter()
             .rev()
-            .find_map(|(id, status)| (id == queue_id).then_some(*status))
+            .find_map(|(id, _, status)| (id == queue_id).then_some(*status))
             .unwrap_or(QueuedFollowUpStatus::Expired)
     }
 
@@ -1901,6 +1926,35 @@ impl SessionRuntimeService {
         prompt: String,
         expected_permission_mode: Option<latte_core::PermissionMode>,
     ) -> Result<QueuedFollowUpReceipt, SessionRuntimeError> {
+        self.queue_follow_up_with_id(session_id, None, prompt, expected_permission_mode)
+    }
+
+    /// Like [`Self::queue_follow_up_with_expected_mode`], accepting an optional
+    /// caller-supplied `queue_id` so retries after a lost `202` acknowledgement
+    /// deduplicate idempotently instead of enqueuing a second item.
+    pub fn queue_follow_up_with_id(
+        &self,
+        session_id: SessionId,
+        queue_id: Option<String>,
+        prompt: String,
+        expected_permission_mode: Option<latte_core::PermissionMode>,
+    ) -> Result<QueuedFollowUpReceipt, SessionRuntimeError> {
+        let explicit_id = match queue_id {
+            Some(raw) => {
+                if raw.is_empty()
+                    || raw.len() > 128
+                    || !raw
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                {
+                    return Err(SessionRuntimeError::Storage(
+                        latte_engine::StorageError::InvalidData("invalid queue id".into()),
+                    ));
+                }
+                Some(raw)
+            }
+            None => None,
+        };
         // Eager pre-validation against the base policy only; the
         // authoritative binding-aware budget check happens when the runner
         // reaches the next child boundary.
@@ -1909,10 +1963,15 @@ impl SessionRuntimeService {
             .resolve_base()
             .map_err(|error| SessionRuntimeError::ProviderConfiguration(error.to_string()))?;
         let _ = Self::initial_messages(&profile, &prompt)?;
-        // Issue #22: a 202 must mean "will run". Queue only against a turn
-        // that can still reach the queue drain — an active run or a parked
-        // wait. A finished session takes follow-ups instead; a terminal one
-        // takes nothing.
+        let digest = queue_payload_digest(&prompt, expected_permission_mode);
+        if let Some(ref qid) = explicit_id
+            && let Some(replayed) = self.lookup_existing_queue_receipt(session_id, qid, &digest)?
+        {
+            return Ok(replayed);
+        }
+        // Issue #22: a 202 must mean "will run" (or idempotently replay an item
+        // that already dispatched). Queue only against a turn that can still
+        // reach the queue drain — an active run or a parked wait.
         let tail = self
             .engine
             .session_snapshot_tail_v2(session_id, 1)
@@ -1927,15 +1986,45 @@ impl SessionRuntimeService {
             return Err(SessionRuntimeError::InvalidState);
         }
         let mut mailboxes = self.mailboxes.lock().expect("mailbox mutex poisoned");
+        if let Some(ref qid) = explicit_id {
+            if let Some((idx, existing_digest)) = mailboxes.get(&session_id).and_then(|mb| {
+                mb.iter()
+                    .enumerate()
+                    .find(|(_, item)| item.queue_id == *qid)
+                    .map(|(idx, item)| (idx, item.digest.clone()))
+            }) {
+                if existing_digest != digest {
+                    return Err(SessionRuntimeError::Storage(
+                        latte_engine::StorageError::SessionCommandReplayMismatch,
+                    ));
+                }
+                return Ok(QueuedFollowUpReceipt {
+                    queue_id: qid.clone(),
+                    position: idx + 1,
+                });
+            }
+            if let Some(replayed) = self.lookup_settled_queue_receipt(session_id, qid, &digest)? {
+                return Ok(replayed);
+            }
+        }
         let mailbox = mailboxes
             .get_mut(&session_id)
             .ok_or(SessionRuntimeError::InvalidState)?;
         if mailbox.len() >= SESSION_MAILBOX_CAPACITY {
             return Err(SessionRuntimeError::MailboxFull);
         }
-        let queue_id = Uuid::now_v7().to_string();
+        let queue_id = explicit_id.unwrap_or_else(|| Uuid::now_v7().to_string());
+        if let Some(outcomes) = self
+            .queue_outcomes
+            .lock()
+            .expect("queue outcomes mutex poisoned")
+            .get_mut(&session_id)
+        {
+            outcomes.settled.retain(|(id, _, _)| id != &queue_id);
+        }
         mailbox.push_back(QueuedFollowUp {
             queue_id: queue_id.clone(),
+            digest,
             prompt,
             expected_permission_mode,
         });
@@ -1943,6 +2032,81 @@ impl SessionRuntimeService {
             queue_id,
             position: mailbox.len(),
         })
+    }
+
+    fn lookup_existing_queue_receipt(
+        &self,
+        session_id: SessionId,
+        qid: &str,
+        digest: &str,
+    ) -> Result<Option<QueuedFollowUpReceipt>, SessionRuntimeError> {
+        if let Some((idx, existing_digest)) = self
+            .mailboxes
+            .lock()
+            .expect("mailbox mutex poisoned")
+            .get(&session_id)
+            .and_then(|mb| {
+                mb.iter()
+                    .enumerate()
+                    .find(|(_, item)| item.queue_id == qid)
+                    .map(|(idx, item)| (idx, item.digest.clone()))
+            })
+        {
+            if existing_digest != digest {
+                return Err(SessionRuntimeError::Storage(
+                    latte_engine::StorageError::SessionCommandReplayMismatch,
+                ));
+            }
+            return Ok(Some(QueuedFollowUpReceipt {
+                queue_id: qid.to_owned(),
+                position: idx + 1,
+            }));
+        }
+        self.lookup_settled_queue_receipt(session_id, qid, digest)
+    }
+
+    fn lookup_settled_queue_receipt(
+        &self,
+        session_id: SessionId,
+        qid: &str,
+        digest: &str,
+    ) -> Result<Option<QueuedFollowUpReceipt>, SessionRuntimeError> {
+        let guard = self
+            .queue_outcomes
+            .lock()
+            .expect("queue outcomes mutex poisoned");
+        let Some(outcomes) = guard.get(&session_id) else {
+            return Ok(None);
+        };
+        if let Some((ref id, ref stored_digest)) = outcomes.draining
+            && id == qid
+        {
+            if stored_digest != digest {
+                return Err(SessionRuntimeError::Storage(
+                    latte_engine::StorageError::SessionCommandReplayMismatch,
+                ));
+            }
+            return Ok(Some(QueuedFollowUpReceipt {
+                queue_id: qid.to_owned(),
+                position: 1,
+            }));
+        }
+        if let Some((_, stored_digest, status)) =
+            outcomes.settled.iter().rev().find(|(id, _, _)| id == qid)
+        {
+            if stored_digest != digest {
+                return Err(SessionRuntimeError::Storage(
+                    latte_engine::StorageError::SessionCommandReplayMismatch,
+                ));
+            }
+            if matches!(status, QueuedFollowUpStatus::Dispatched { .. }) {
+                return Ok(Some(QueuedFollowUpReceipt {
+                    queue_id: qid.to_owned(),
+                    position: 0,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     fn begin_runner(
@@ -2073,7 +2237,7 @@ impl SessionRuntimeService {
                         .expect("queue outcomes mutex poisoned")
                         .entry(snapshot.session_id)
                         .or_default()
-                        .draining = Some(prompt.queue_id.clone());
+                        .draining = Some((prompt.queue_id.clone(), prompt.digest.clone()));
                     DrainOutcome::Prompt(prompt)
                 } else if snapshot.lifecycle.accepts_follow_up() {
                     mailboxes.remove(&snapshot.session_id);
@@ -16785,5 +16949,67 @@ mod tests {
             QueuedFollowUpStatus::Discarded,
         )));
         assert_eq!(confirmed.turns.len(), 3);
+
+        // Client-supplied `queue_id` validation, idempotent deduplication while queued
+        // and after dispatch, payload-mismatch rejection, and non-replay of discarded items.
+        for bad_id in ["", "bad/id", "bad id", &"x".repeat(129)] {
+            assert!(matches!(
+                service.queue_follow_up_with_id(
+                    session_id,
+                    Some(bad_id.into()),
+                    "bad".into(),
+                    None,
+                ),
+                Err(SessionRuntimeError::Storage(
+                    latte_engine::StorageError::InvalidData(_)
+                ))
+            ));
+        }
+        // Discarded `cancel_receipt.queue_id` must NOT replay as 202 while session is Failed,
+        // while a payload mismatch on that settled id still surfaces `SessionCommandReplayMismatch`.
+        assert!(matches!(
+            service.queue_follow_up_with_id(
+                session_id,
+                Some(cancel_receipt.queue_id.clone()),
+                "different prompt".into(),
+                Some(latte_core::PermissionMode::FullAuto),
+            ),
+            Err(SessionRuntimeError::Storage(
+                latte_engine::StorageError::SessionCommandReplayMismatch
+            ))
+        ));
+        assert!(matches!(
+            service.queue_follow_up_with_id(
+                session_id,
+                Some(cancel_receipt.queue_id.clone()),
+                "queued behind turn 4 before peer cancel".into(),
+                Some(latte_core::PermissionMode::FullAuto),
+            ),
+            Err(SessionRuntimeError::InvalidState)
+        ));
+
+        // Dispatched `second_receipt.queue_id` replays idempotently at `position == 0`
+        // and rejects mismatched payloads even after the session is no longer running.
+        let disp_replay = service
+            .queue_follow_up_with_id(
+                session_id,
+                Some(second_receipt.queue_id.clone()),
+                "item B queued under FullAuto".into(),
+                Some(latte_core::PermissionMode::FullAuto),
+            )
+            .unwrap();
+        assert_eq!(disp_replay.queue_id, second_receipt.queue_id);
+        assert_eq!(disp_replay.position, 0);
+        assert!(matches!(
+            service.queue_follow_up_with_id(
+                session_id,
+                Some(second_receipt.queue_id.clone()),
+                "tampered prompt".into(),
+                Some(latte_core::PermissionMode::FullAuto),
+            ),
+            Err(SessionRuntimeError::Storage(
+                latte_engine::StorageError::SessionCommandReplayMismatch
+            ))
+        ));
     }
 }

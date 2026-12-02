@@ -395,6 +395,8 @@ pub struct CancelRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct QueueFollowUpRequest {
+    #[serde(default)]
+    pub queue_id: Option<String>,
     pub prompt: String,
     #[serde(default)]
     pub expected_permission_mode: Option<latte_core::PermissionMode>,
@@ -1135,10 +1137,20 @@ async fn queue_follow_up(
     ValidatedJson(req): ValidatedJson<QueueFollowUpRequest>,
 ) -> Result<(StatusCode, Json<QueueResponse>), HandlerError> {
     let session_id = parse_session_id(&id)?;
+    if let Some(ref raw) = req.queue_id
+        && (raw.is_empty()
+            || raw.len() > 128
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    {
+        return Err(bad_request("invalid queue id"));
+    }
     let workspace = lookup_workspace(&state, session_id).await?;
 
-    match workspace.runtime.queue_follow_up_with_expected_mode(
+    match workspace.runtime.queue_follow_up_with_id(
         session_id,
+        req.queue_id,
         req.prompt,
         req.expected_permission_mode,
     ) {
@@ -1153,6 +1165,14 @@ async fn queue_follow_up(
                 }),
             ))
         }
+        Err(SessionRuntimeError::Storage(
+            latte_engine::StorageError::SessionCommandReplayMismatch,
+        )) => Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "idempotency_mismatch",
+            "queue_id reused with different payload",
+            None,
+        )),
         Err(SessionRuntimeError::MailboxFull) => Err((
             StatusCode::CONFLICT,
             Json(ErrorResponse {

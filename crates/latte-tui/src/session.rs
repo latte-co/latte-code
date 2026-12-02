@@ -14,10 +14,10 @@ use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
 use latte_core::{
-    ContextUsage, EffectId, FailureCode, QueuedFollowUpStatus, SessionId, SessionLifecycle,
-    SessionPendingRequest, SessionSnapshot, SessionSummary, SessionTransientProgress,
-    SessionTurnStatus, SessionTurnSummary, TranscriptEntry, TranscriptKind, TurnId,
-    redact_session_text,
+    ContextUsage, EffectId, FailureCode, IdSource, QueuedFollowUpStatus, SessionId,
+    SessionLifecycle, SessionPendingRequest, SessionSnapshot, SessionSummary,
+    SessionTransientProgress, SessionTurnStatus, SessionTurnSummary, SystemIdSource,
+    TranscriptEntry, TranscriptKind, TurnId, redact_session_text,
 };
 #[cfg(test)]
 use latte_core::{SessionEvent, SessionEventEnvelope};
@@ -108,6 +108,9 @@ pub enum SessionUiInput {
     SubmissionError {
         submission_id: u64,
     },
+    QueueSubmissionUncertain {
+        submission_id: u64,
+    },
     SubmissionCompleted {
         submission_id: u64,
     },
@@ -171,6 +174,10 @@ pub enum SessionUiFeedback {
         submission_id: u64,
         queue_id: Option<String>,
     },
+    QueueUncertain {
+        submission_id: u64,
+        error: String,
+    },
     QueueStatus {
         session_id: SessionId,
         queue_id: String,
@@ -223,6 +230,14 @@ impl SessionUiFeedback {
         Self::QueueAccepted {
             submission_id,
             queue_id,
+        }
+    }
+
+    #[must_use]
+    pub fn queue_uncertain(submission_id: u64, error: String) -> Self {
+        Self::QueueUncertain {
+            submission_id,
+            error,
         }
     }
 
@@ -306,6 +321,7 @@ pub enum SessionUiAction {
     },
     QueueFollowUp {
         submission_id: u64,
+        queue_id: String,
         session_id: SessionId,
         expected_permission_mode: Option<latte_core::PermissionMode>,
         prompt: String,
@@ -383,12 +399,21 @@ struct PendingPermissionMode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum QueuedSubmissionTracker {
-    AwaitingReceipt,
+    AwaitingReceipt {
+        queue_id: String,
+    },
     Tracked {
         queue_id: String,
         dispatched_turn_id: Option<TurnId>,
     },
     LegacyUntracked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UncertainQueueRetry {
+    session_id: SessionId,
+    prompt: String,
+    queue_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -473,6 +498,7 @@ enum SlashPopupState {
 #[derive(Clone, Debug, Default)]
 struct SubmissionRefreshState {
     composer: bool,
+    queue_uncertain: bool,
     input: bool,
 }
 
@@ -544,6 +570,9 @@ pub struct SessionUiModel {
     gated_permission_submission: Option<(SessionId, String)>,
     /// Identity bound to an in-flight `QueueFollowUp`.
     queued_submission: Option<(u64, QueuedSubmissionTracker)>,
+    /// Preserves the client-minted `queue_id` after an ambiguous queue transport
+    /// failure so a user retry deduplicates idempotently on the server.
+    uncertain_queue_retry: Option<UncertainQueueRetry>,
     /// A next-message text displaced while an earlier submission is restored
     /// after a persistence failure. It returns to the composer after the
     /// restored submission is durably accepted, so eager typing is never lost.
@@ -638,6 +667,7 @@ impl Default for SessionUiModel {
             pending_submission: None,
             gated_permission_submission: None,
             queued_submission: None,
+            uncertain_queue_retry: None,
             deferred_composer_text: None,
             pending_input_submission: None,
             pending_model_switch: None,
@@ -903,6 +933,7 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                 model.command_notice = None;
                 model.command_palette = false;
                 model.help = false;
+                model.uncertain_queue_retry = None;
             }
             model.sessions = vec![snapshot];
             model.selected = 0;
@@ -1218,6 +1249,17 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                 return vec![SessionUiAction::RefreshSnapshots];
             }
         }
+        SessionUiInput::QueueSubmissionUncertain { submission_id } => {
+            if model
+                .pending_submission
+                .as_ref()
+                .is_some_and(|pending| pending.submission_id == submission_id)
+            {
+                model.submission_refresh.queue_uncertain = true;
+                model.status = "Queue delivery uncertain; checking session state".into();
+                return vec![SessionUiAction::RefreshSnapshots];
+            }
+        }
         SessionUiInput::SubmissionCompleted { submission_id } => {
             if model
                 .pending_submission
@@ -1231,17 +1273,44 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             submission_id,
             queue_id,
         } => {
-            if let Some((queued_id, tracker)) = model.queued_submission.as_mut()
-                && *queued_id == submission_id
-            {
+            let matches_pending = model
+                .queued_submission
+                .as_ref()
+                .is_some_and(|(id, _)| *id == submission_id)
+                || (model.queued_submission.is_none()
+                    && queue_id.is_some()
+                    && model
+                        .pending_submission
+                        .as_ref()
+                        .is_some_and(|p| p.submission_id == submission_id));
+            if matches_pending {
+                model.submission_refresh.queue_uncertain = false;
                 if let Some(queue_id) = queue_id {
-                    *tracker = QueuedSubmissionTracker::Tracked {
-                        queue_id,
-                        dispatched_turn_id: None,
+                    let existing_turn_id = match model.queued_submission.as_ref() {
+                        Some((
+                            _,
+                            QueuedSubmissionTracker::Tracked {
+                                queue_id: existing_id,
+                                dispatched_turn_id,
+                            },
+                        )) if *existing_id == queue_id => *dispatched_turn_id,
+                        _ => None,
                     };
+                    model.queued_submission = Some((
+                        submission_id,
+                        QueuedSubmissionTracker::Tracked {
+                            queue_id,
+                            dispatched_turn_id: existing_turn_id,
+                        },
+                    ));
+                    if existing_turn_id.is_some() {
+                        reconcile_pending_submission(model);
+                        return Vec::new();
+                    }
                     return pending_queued_follow_up_check_actions(model);
                 }
-                *tracker = QueuedSubmissionTracker::LegacyUntracked;
+                model.queued_submission =
+                    Some((submission_id, QueuedSubmissionTracker::LegacyUntracked));
                 reconcile_pending_submission(model);
                 restore_stranded_legacy_queued_submission(model);
             }
@@ -1255,25 +1324,33 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                 && pending.session_id == Some(session_id)
                 && let Some((
                     tracked_id,
-                    QueuedSubmissionTracker::Tracked {
+                    QueuedSubmissionTracker::AwaitingReceipt { queue_id: stored }
+                    | QueuedSubmissionTracker::Tracked {
                         queue_id: stored, ..
                     },
                 )) = model.queued_submission.as_ref()
                 && *tracked_id == pending.submission_id
                 && stored == &queue_id
             {
+                model.submission_refresh.queue_uncertain = false;
                 match status {
-                    QueuedFollowUpStatus::Queued => {}
-                    QueuedFollowUpStatus::Dispatched { turn_id } => {
-                        if let Some((
-                            _,
+                    QueuedFollowUpStatus::Queued => {
+                        model.queued_submission = Some((
+                            pending.submission_id,
                             QueuedSubmissionTracker::Tracked {
-                                dispatched_turn_id, ..
+                                queue_id,
+                                dispatched_turn_id: None,
                             },
-                        )) = model.queued_submission.as_mut()
-                        {
-                            *dispatched_turn_id = Some(turn_id);
-                        }
+                        ));
+                    }
+                    QueuedFollowUpStatus::Dispatched { turn_id } => {
+                        model.queued_submission = Some((
+                            pending.submission_id,
+                            QueuedSubmissionTracker::Tracked {
+                                queue_id,
+                                dispatched_turn_id: Some(turn_id),
+                            },
+                        ));
                         reconcile_pending_submission(model);
                         if model.pending_submission.is_some() {
                             return vec![SessionUiAction::RefreshSnapshots];
@@ -1298,6 +1375,12 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                         "Queued follow-up status expired; prompt restored for confirmation",
                     ),
                 }
+            } else if model.pending_submission.is_none()
+                && model.uncertain_queue_retry.as_ref().is_some_and(|retry| {
+                    retry.session_id == session_id && retry.queue_id == queue_id
+                })
+            {
+                return reconcile_uncertain_queue_retry_status(model, status);
             }
         }
         SessionUiInput::InputSubmissionError { submission_id } => {
@@ -1881,6 +1964,7 @@ fn dispatch_builtin(
             model.selected = 0;
             model.active_session = Some(ActiveSession::SessionDraft);
             model.pending_permission_mode = None;
+            model.uncertain_queue_retry = None;
             sync_selected_permission_mode(model);
             model.session_picker = false;
             model.model_picker = None;
@@ -2761,6 +2845,7 @@ fn dispatch_prompt_submission_now(
     });
     model.queued_submission = None;
     model.submission_error = None;
+    let prior_uncertain = model.uncertain_queue_retry.take();
     match model.selected_session() {
         None => match selected_provider_model(model) {
             Some((provider_name, selected_model))
@@ -2806,13 +2891,19 @@ fn dispatch_prompt_submission_now(
                 } =>
         {
             let session_id = session.session_id;
-            let current_mode = session.permission_mode;
-            let expected_permission_mode = Some(current_mode);
-            model.queued_submission =
-                Some((submission_id, QueuedSubmissionTracker::AwaitingReceipt));
+            let expected_permission_mode = Some(session.permission_mode);
+            let queue_id =
+                next_or_reused_queue_id(prior_uncertain, session_id, &prompt, submission_id);
+            model.queued_submission = Some((
+                submission_id,
+                QueuedSubmissionTracker::AwaitingReceipt {
+                    queue_id: queue_id.clone(),
+                },
+            ));
             model.status = "Follow-up queued behind the active turn".into();
             vec![SessionUiAction::QueueFollowUp {
                 submission_id,
+                queue_id,
                 session_id,
                 expected_permission_mode,
                 prompt,
@@ -2822,9 +2913,25 @@ fn dispatch_prompt_submission_now(
             model.status = "A follow-up is already queued".into();
             model.pending_submission = None;
             model.queued_submission = None;
+            model.uncertain_queue_retry = prior_uncertain;
             model.composer = prompt;
             Vec::new()
         }
+    }
+}
+
+fn next_or_reused_queue_id(
+    prior_uncertain: Option<UncertainQueueRetry>,
+    session_id: SessionId,
+    prompt: &str,
+    submission_id: u64,
+) -> String {
+    match prior_uncertain {
+        Some(retry) if retry.session_id == session_id && retry.prompt == prompt => retry.queue_id,
+        _ => format!(
+            "tui-q-{}-{submission_id}",
+            SystemIdSource::default().next_uuid_v7()
+        ),
     }
 }
 
@@ -2843,7 +2950,7 @@ fn reconcile_pending_submission(model: &mut SessionUiModel) {
         });
     let durable = match tracked_queue {
         Some(
-            QueuedSubmissionTracker::AwaitingReceipt
+            QueuedSubmissionTracker::AwaitingReceipt { .. }
             | QueuedSubmissionTracker::Tracked {
                 dispatched_turn_id: None,
                 ..
@@ -2854,12 +2961,12 @@ fn reconcile_pending_submission(model: &mut SessionUiModel) {
             ..
         }) => model.sessions.iter().any(|session| {
             session.session_id == session_id
-                && (session.transcript.entries.iter().any(|entry| {
-                    entry.turn_id == Some(*turn_id)
-                        && entry.kind == TranscriptKind::User
-                        && is_submission_user_card(entry)
-                }) || (session.transcript.has_more
-                    && session.turns.iter().any(|turn| turn.turn_id == *turn_id)))
+                && (session.turns.iter().any(|turn| turn.turn_id == *turn_id)
+                    || session.transcript.entries.iter().any(|entry| {
+                        entry.turn_id == Some(*turn_id)
+                            && entry.kind == TranscriptKind::User
+                            && is_submission_user_card(entry)
+                    }))
         }),
         None | Some(QueuedSubmissionTracker::LegacyUntracked) => {
             model.sessions.iter().any(|session| {
@@ -2882,6 +2989,7 @@ fn reconcile_pending_submission(model: &mut SessionUiModel) {
         }
         model.submission_error = None;
         model.submission_refresh.composer = false;
+        model.submission_refresh.queue_uncertain = false;
         if model.composer.is_empty()
             && let Some(draft) = model.deferred_composer_text.take()
         {
@@ -2896,34 +3004,103 @@ fn is_submission_user_card(entry: &TranscriptEntry) -> bool {
 }
 
 fn restore_pending_submission(model: &mut SessionUiModel) {
-    const MESSAGE: &str = "Unable to persist submission. Prompt restored for retry.";
+    restore_composer_submission(model, false);
+}
+
+fn restore_composer_submission(model: &mut SessionUiModel, uncertain_queue: bool) {
     let Some(pending) = model.pending_submission.take() else {
         return;
     };
-    model.queued_submission = None;
+    let tracked_qid = model
+        .queued_submission
+        .take()
+        .and_then(|(_, tracker)| match tracker {
+            QueuedSubmissionTracker::AwaitingReceipt { queue_id }
+            | QueuedSubmissionTracker::Tracked { queue_id, .. } => Some(queue_id),
+            QueuedSubmissionTracker::LegacyUntracked => None,
+        });
     #[cfg(test)]
     {
         model.queued_follow_up = None;
     }
-    if !model.composer.is_empty() {
-        model.deferred_composer_text = Some(std::mem::take(&mut model.composer));
+    if uncertain_queue {
+        model.uncertain_queue_retry =
+            pending
+                .session_id
+                .zip(tracked_qid)
+                .map(|(session_id, queue_id)| UncertainQueueRetry {
+                    session_id,
+                    prompt: pending.prompt.clone(),
+                    queue_id,
+                });
     }
-    model.composer = pending.prompt;
-    model.composer_tail_offset = 0;
+    restore_prompt_to_composer(model, pending.prompt);
     let detail = model
         .last_submission_error
         .take()
         .map(|err| presentation_text(err.trim(), 200))
         .filter(|err| !err.is_empty());
-    let message = match detail {
-        Some(detail) => {
-            format!("Unable to persist submission ({detail}). Prompt restored for retry.")
+    let message = match (uncertain_queue, detail) {
+        (true, Some(d)) => {
+            format!("Queue delivery uncertain ({d}); verify transcript before resending.")
         }
-        None => MESSAGE.to_owned(),
+        (true, None) => "Queue delivery uncertain; verify transcript before resending.".into(),
+        (false, Some(d)) => {
+            format!("Unable to persist submission ({d}). Prompt restored for retry.")
+        }
+        (false, None) => "Unable to persist submission. Prompt restored for retry.".into(),
     };
     model.status.clone_from(&message);
     model.submission_error = Some(message);
     model.submission_refresh.composer = false;
+    model.submission_refresh.queue_uncertain = false;
+}
+
+fn reconcile_uncertain_queue_retry_status(
+    model: &mut SessionUiModel,
+    status: QueuedFollowUpStatus,
+) -> Vec<SessionUiAction> {
+    match status {
+        QueuedFollowUpStatus::Queued | QueuedFollowUpStatus::Dispatched { .. } => {
+            if let Some(retry) = model.uncertain_queue_retry.take()
+                && model.composer == retry.prompt
+            {
+                model.composer.clear();
+                model.composer_tail_offset = 0;
+                if let Some(draft) = model.deferred_composer_text.take() {
+                    model.composer = draft;
+                }
+            }
+            model.submission_error = None;
+            model.status = "Queued follow-up accepted; synchronizing transcript".into();
+            vec![SessionUiAction::RefreshSnapshots]
+        }
+        QueuedFollowUpStatus::Rejected {
+            actual_permission_mode,
+            ..
+        } => {
+            model.uncertain_queue_retry = None;
+            model.submission_error = None;
+            set_notice(
+                model,
+                format!(
+                    "Permission mode changed to {}; queued prompt restored for confirmation",
+                    actual_permission_mode.card_label()
+                ),
+            );
+            Vec::new()
+        }
+        QueuedFollowUpStatus::Discarded => {
+            model.uncertain_queue_retry = None;
+            model.submission_error = None;
+            set_notice(
+                model,
+                "Active turn ended before queued follow-up could run; prompt restored",
+            );
+            Vec::new()
+        }
+        QueuedFollowUpStatus::Expired => Vec::new(),
+    }
 }
 
 fn reconcile_pending_input_submission(model: &mut SessionUiModel) {
@@ -2965,8 +3142,10 @@ fn reconcile_pending_model_switch(model: &mut SessionUiModel) {
 }
 
 fn finalize_failed_submissions_after_snapshot(model: &mut SessionUiModel) {
-    if model.submission_refresh.composer && model.pending_submission.is_some() {
-        restore_pending_submission(model);
+    if model.submission_refresh.queue_uncertain && model.pending_submission.is_some() {
+        restore_composer_submission(model, true);
+    } else if model.submission_refresh.composer && model.pending_submission.is_some() {
+        restore_composer_submission(model, false);
     }
     if model.submission_refresh.input
         && let Some(pending) = model.pending_input_submission.take()
@@ -2990,29 +3169,39 @@ fn finalize_failed_submissions_after_snapshot(model: &mut SessionUiModel) {
 }
 
 fn pending_queued_follow_up_check_actions(model: &SessionUiModel) -> Vec<SessionUiAction> {
-    let Some(pending) = model.pending_submission.as_ref() else {
-        return Vec::new();
-    };
-    let Some(session_id) = pending.session_id else {
-        return Vec::new();
-    };
-    let Some((
-        tracked_submission_id,
-        QueuedSubmissionTracker::Tracked {
-            queue_id,
-            dispatched_turn_id: None,
-        },
-    )) = model.queued_submission.as_ref()
-    else {
-        return Vec::new();
-    };
-    if *tracked_submission_id != pending.submission_id {
-        return Vec::new();
+    if let Some(pending) = model.pending_submission.as_ref() {
+        let Some(session_id) = pending.session_id else {
+            return Vec::new();
+        };
+        let Some((
+            tracked_submission_id,
+            QueuedSubmissionTracker::Tracked {
+                queue_id,
+                dispatched_turn_id: None,
+            },
+        )) = model.queued_submission.as_ref()
+        else {
+            return Vec::new();
+        };
+        if *tracked_submission_id != pending.submission_id {
+            return Vec::new();
+        }
+        return vec![SessionUiAction::CheckQueuedFollowUp {
+            session_id,
+            queue_id: queue_id.clone(),
+        }];
     }
-    vec![SessionUiAction::CheckQueuedFollowUp {
-        session_id,
-        queue_id: queue_id.clone(),
-    }]
+    if let Some(retry) = model.uncertain_queue_retry.as_ref()
+        && model
+            .selected_session()
+            .is_some_and(|session| session.session_id == retry.session_id)
+    {
+        return vec![SessionUiAction::CheckQueuedFollowUp {
+            session_id: retry.session_id,
+            queue_id: retry.queue_id.clone(),
+        }];
+    }
+    Vec::new()
 }
 
 fn apply_session_permission_mode(
@@ -6319,6 +6508,16 @@ fn drain_runtime_updates(
                     queue_id,
                 },
             ),
+            SessionUiFeedback::QueueUncertain {
+                submission_id,
+                error,
+            } => {
+                model.last_submission_error = Some(redact_session_text(&error));
+                reduce(
+                    model,
+                    SessionUiInput::QueueSubmissionUncertain { submission_id },
+                )
+            }
             SessionUiFeedback::QueueStatus {
                 session_id,
                 queue_id,
@@ -13389,15 +13588,21 @@ mod tests {
         );
         q_model.composer = "queued under ask".into();
         let q_actions = reduce(&mut q_model, key(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(
-            q_actions,
-            vec![SessionUiAction::QueueFollowUp {
+        let [
+            SessionUiAction::QueueFollowUp {
                 submission_id: 1,
-                session_id: run_sess.session_id,
+                ref queue_id,
+                session_id: got_sid,
                 expected_permission_mode: Some(latte_core::PermissionMode::Ask),
-                prompt: "queued under ask".into(),
-            }]
-        );
+                ref prompt,
+            },
+        ] = q_actions[..]
+        else {
+            panic!("expected QueueFollowUp action: {q_actions:?}");
+        };
+        assert_eq!(got_sid, run_sess.session_id);
+        assert_eq!(prompt, "queued under ask");
+        assert!(queue_id.starts_with("tui-q-"));
         reduce(
             &mut q_model,
             SessionUiInput::QueueAccepted {
@@ -13831,5 +14036,238 @@ mod tests {
         );
         assert!(v1_model.pending_submission.is_none());
         assert_eq!(v1_model.composer, "v1 queued prompt");
+
+        // 11: Ambiguous queue transport failure (`QueueUncertain`) restores the prompt with an
+        //     explicit uncertainty notice (never claiming persistence failed), reuses the exact
+        //     client-minted `queue_id` on retry, and reconciles cleanly if `CheckQueuedFollowUp`
+        //     later confirms `Queued`, `Dispatched`, `Rejected`, or `Discarded`.
+        let mut unc_model = SessionUiModel::default();
+        reduce(
+            &mut unc_model,
+            SessionUiInput::Snapshot(vec![multi_run.clone()]),
+        );
+        unc_model.composer = "lost 202 follow-up".into();
+        let first_acts = reduce(&mut unc_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        let first_qid = match &first_acts[..] {
+            [SessionUiAction::QueueFollowUp { queue_id, .. }] => queue_id.clone(),
+            other => panic!("expected QueueFollowUp: {other:?}"),
+        };
+        tx.send(SessionUiFeedback::queue_uncertain(
+            1,
+            "connection reset before 202".into(),
+        ))
+        .unwrap();
+        let (_, unc_refresh_acts) = drain_runtime_updates(&mut unc_model, &rx, &prx);
+        assert_eq!(unc_refresh_acts, vec![SessionUiAction::RefreshSnapshots]);
+        let unc_check_acts = reduce(
+            &mut unc_model,
+            SessionUiInput::Snapshot(vec![multi_run.clone()]),
+        );
+        assert_eq!(
+            unc_check_acts,
+            vec![SessionUiAction::CheckQueuedFollowUp {
+                session_id: multi_run.session_id,
+                queue_id: first_qid.clone(),
+            }]
+        );
+        assert!(unc_model.pending_submission.is_none());
+        assert_eq!(unc_model.composer, "lost 202 follow-up");
+        let err_banner = unc_model.submission_error.as_deref().unwrap();
+        assert!(
+            err_banner.contains("Queue delivery uncertain")
+                && err_banner.contains("verify transcript before resending"),
+            "unexpected banner: {err_banner}"
+        );
+        assert!(
+            !err_banner.contains("Unable to persist submission"),
+            "must not falsely claim persistence failed: {err_banner}"
+        );
+        // `Expired` keeps the uncertain retry `queue_id` intact so a user retry still deduplicates.
+        assert!(
+            reduce(
+                &mut unc_model,
+                SessionUiInput::QueueStatus {
+                    session_id: multi_run.session_id,
+                    queue_id: first_qid.clone(),
+                    status: QueuedFollowUpStatus::Expired,
+                },
+            )
+            .is_empty()
+        );
+        // Pressing Enter while still Running reuses `first_qid` verbatim!
+        let retry_acts = reduce(&mut unc_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            retry_acts,
+            vec![SessionUiAction::QueueFollowUp {
+                submission_id: 2,
+                queue_id: first_qid.clone(),
+                session_id: multi_run.session_id,
+                expected_permission_mode: Some(latte_core::PermissionMode::Ask),
+                prompt: "lost 202 follow-up".into(),
+            }]
+        );
+        // Also cover background `QueueStatus` arriving while the uncertain draft is in composer:
+        // (a) `Queued` promotes back to tracked pending submission; (b) `Dispatched` clears draft.
+        tx.send(SessionUiFeedback::queue_uncertain(2, "timeout".into()))
+            .unwrap();
+        let _ = drain_runtime_updates(&mut unc_model, &rx, &prx);
+        let _ = reduce(
+            &mut unc_model,
+            SessionUiInput::Snapshot(vec![multi_run.clone()]),
+        );
+        assert!(unc_model.pending_submission.is_none());
+        let mut unc_queued = unc_model.clone();
+        assert_eq!(
+            reduce(
+                &mut unc_queued,
+                SessionUiInput::QueueStatus {
+                    session_id: multi_run.session_id,
+                    queue_id: first_qid.clone(),
+                    status: QueuedFollowUpStatus::Queued,
+                },
+            ),
+            vec![SessionUiAction::RefreshSnapshots]
+        );
+        assert!(unc_queued.composer.is_empty());
+        assert!(unc_queued.submission_error.is_none());
+
+        let disp_turn_id = TurnId::from_uuid(ids_dup.next_uuid_v7());
+        let disp_acts = reduce(
+            &mut unc_model,
+            SessionUiInput::QueueStatus {
+                session_id: multi_run.session_id,
+                queue_id: first_qid.clone(),
+                status: QueuedFollowUpStatus::Dispatched {
+                    turn_id: disp_turn_id,
+                },
+            },
+        );
+        assert_eq!(disp_acts, vec![SessionUiAction::RefreshSnapshots]);
+        assert!(unc_model.composer.is_empty());
+        assert!(unc_model.submission_error.is_none());
+
+        // Also cover `FollowUp` on a `Ready` session recovering an already-dispatched uncertain queue_id
+        // via `QueueAccepted` + `QueueStatus(Dispatched)` when `queued_submission` started as `None`.
+        let mut ready_recover = snapshot(SessionLifecycle::Ready);
+        ready_recover.turns.push(SessionTurnSummary {
+            turn_id: disp_turn_id,
+            parent_turn_id: None,
+            turn_ordinal: 2,
+            status: SessionTurnStatus::Completed,
+            turn_revision: 2,
+            completed_at_ms: Some(200),
+            failure_code: None,
+        });
+        let mut ready_unc_model = SessionUiModel::default();
+        reduce(
+            &mut ready_unc_model,
+            SessionUiInput::Snapshot(vec![ready_recover.clone()]),
+        );
+        ready_unc_model.composer = "lost 202 follow-up".into();
+        let fu_acts = reduce(
+            &mut ready_unc_model,
+            key(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(matches!(fu_acts[..], [SessionUiAction::FollowUp { .. }]));
+        reduce(
+            &mut ready_unc_model,
+            SessionUiInput::QueueAccepted {
+                submission_id: 1,
+                queue_id: Some(first_qid.clone()),
+            },
+        );
+        assert!(
+            reduce(
+                &mut ready_unc_model,
+                SessionUiInput::QueueStatus {
+                    session_id: ready_recover.session_id,
+                    queue_id: first_qid,
+                    status: QueuedFollowUpStatus::Dispatched {
+                        turn_id: disp_turn_id,
+                    },
+                },
+            )
+            .is_empty()
+        );
+        assert!(ready_unc_model.pending_submission.is_none());
+
+        // 12: Semantic compaction (`has_more == false`, original raw `User` entry replaced by
+        //     `CompactSummary`, while `session.turns` retains `dispatched_turn_id`) confirms the
+        //     dispatched queued submission and unlocks the composer for the next prompt!
+        let mut compact_model = SessionUiModel::default();
+        reduce(
+            &mut compact_model,
+            SessionUiInput::Snapshot(vec![multi_run.clone()]),
+        );
+        compact_model.composer = "summarized queued prompt".into();
+        let compact_q_acts = reduce(&mut compact_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        let compact_qid = match &compact_q_acts[..] {
+            [SessionUiAction::QueueFollowUp { queue_id, .. }] => queue_id.clone(),
+            other => panic!("expected QueueFollowUp: {other:?}"),
+        };
+        reduce(
+            &mut compact_model,
+            SessionUiInput::QueueAccepted {
+                submission_id: 1,
+                queue_id: Some(compact_qid.clone()),
+            },
+        );
+        let compacted_turn_id = TurnId::from_uuid(ids_dup.next_uuid_v7());
+        let mut compacted_snap = multi_run.clone();
+        compacted_snap.lifecycle = SessionLifecycle::Ready;
+        compacted_snap.active_turn_id = None;
+        compacted_snap.latest_turn_id = Some(compacted_turn_id);
+        compacted_snap.session_revision = compacted_snap.session_revision.saturating_add(5);
+        compacted_snap.transcript.has_more = false;
+        compacted_snap.transcript.entries = vec![TranscriptEntry {
+            entry_id: latte_core::TranscriptEntryId::from_uuid(ids_dup.next_uuid_v7()),
+            sequence: 120,
+            turn_id: Some(compacted_turn_id),
+            kind: TranscriptKind::CompactSummary,
+            text: "Compacted earlier turns including summarized queued prompt.".into(),
+            payload: Some(serde_json::json!({ "summarized_through_sequence": 119 })),
+            source_key: format!("{compacted_turn_id}:compact-summary:1"),
+            created_at_ms: 120,
+        }];
+        compacted_snap.turns.push(SessionTurnSummary {
+            turn_id: compacted_turn_id,
+            parent_turn_id: multi_run.latest_turn_id,
+            turn_ordinal: 2,
+            status: SessionTurnStatus::Completed,
+            turn_revision: 3,
+            completed_at_ms: Some(125),
+            failure_code: None,
+        });
+        let _ = reduce(
+            &mut compact_model,
+            SessionUiInput::QueueStatus {
+                session_id: multi_run.session_id,
+                queue_id: compact_qid,
+                status: QueuedFollowUpStatus::Dispatched {
+                    turn_id: compacted_turn_id,
+                },
+            },
+        );
+        let _ = reduce(
+            &mut compact_model,
+            SessionUiInput::Snapshot(vec![compacted_snap.clone()]),
+        );
+        assert!(
+            compact_model.pending_submission.is_none(),
+            "compacted snapshot retaining turn_id in session.turns must confirm dispatched turn even when has_more is false"
+        );
+        compact_model.composer = "next submission after compaction".into();
+        let next_after_compact =
+            reduce(&mut compact_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            next_after_compact,
+            vec![SessionUiAction::FollowUp {
+                submission_id: 2,
+                session_id: compacted_snap.session_id,
+                expected_session_revision: compacted_snap.session_revision,
+                expected_permission_mode: Some(compacted_snap.permission_mode),
+                prompt: "next submission after compaction".into(),
+            }]
+        );
     }
 }

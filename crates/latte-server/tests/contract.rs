@@ -766,3 +766,231 @@ async fn invalid_binding_is_rejected_with_typed_error_envelope() {
     assert_eq!(body["error"]["type"].as_str(), Some("rejected"));
     assert_keys(&body["error"], &["type", "message"]);
 }
+
+#[tokio::test]
+async fn queue_follow_up_client_queue_id_deduplicates_and_rejects_mismatch() {
+    let factory: latte_headless::session::SessionProviderFactory =
+        Arc::new(|binding: &SessionProviderBinding| {
+            let provider = FakeProvider::scripted([
+                ProviderResponse {
+                    message: None,
+                    tool_calls: Vec::new(),
+                    input_request: Some(latte_headless::provider::InputRequest {
+                        id: "req-q-1".into(),
+                        prompt: "need input".into(),
+                        secret: false,
+                    }),
+                    usage: ProviderUsage::default(),
+                    finish_reason: Some(latte_headless::provider::FinishReason::Stop),
+                    provider_state: None,
+                },
+                ProviderResponse {
+                    message: Some("turn 1 resumed".into()),
+                    tool_calls: Vec::new(),
+                    input_request: None,
+                    usage: ProviderUsage::default(),
+                    finish_reason: Some(latte_headless::provider::FinishReason::Stop),
+                    provider_state: None,
+                },
+                ProviderResponse {
+                    message: Some("queued turn 2 done".into()),
+                    tool_calls: Vec::new(),
+                    input_request: None,
+                    usage: ProviderUsage::default(),
+                    finish_reason: Some(latte_headless::provider::FinishReason::Stop),
+                    provider_state: None,
+                },
+            ]);
+            Ok(ResolvedProvider {
+                provider: Arc::new(provider),
+                binding: ProviderModelBinding {
+                    binding_version: binding.binding_version,
+                    provider_name: binding.provider_name.clone(),
+                    provider_type: binding.provider_type.clone(),
+                    protocol: binding.protocol.clone(),
+                    model: binding.model.clone(),
+                    config_fingerprint: binding.config_fingerprint.clone(),
+                    tools_fingerprint: binding.tools_fingerprint.clone(),
+                    aliases: binding.aliases.clone(),
+                },
+            })
+        });
+    let shared_provider = factory(&valid_binding()).unwrap().provider;
+    let stateful_factory: latte_headless::session::SessionProviderFactory =
+        Arc::new(move |binding: &SessionProviderBinding| {
+            Ok(ResolvedProvider {
+                provider: Arc::clone(&shared_provider),
+                binding: ProviderModelBinding {
+                    binding_version: binding.binding_version,
+                    provider_name: binding.provider_name.clone(),
+                    provider_type: binding.provider_type.clone(),
+                    protocol: binding.protocol.clone(),
+                    model: binding.model.clone(),
+                    config_fingerprint: binding.config_fingerprint.clone(),
+                    tools_fingerprint: binding.tools_fingerprint.clone(),
+                    aliases: binding.aliases.clone(),
+                },
+            })
+        });
+    let builder: WorkspaceRuntimeBuilder = Arc::new(move |root: &std::path::Path| {
+        let db = root.join(".latte/state.db");
+        std::fs::create_dir_all(db.parent().unwrap()).map_err(|e| e.to_string())?;
+        let engine = latte_engine::EngineBuilder::new()
+            .workspace_root(root)
+            .database_path(&db)
+            .conversation_root(root.join(".latte/sessions"))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let runtime = latte_headless::session::SessionRuntimeService::new(
+            engine.clone(),
+            root,
+            Default::default(),
+            stateful_factory.clone(),
+        );
+        let registry = Arc::new(
+            latte_headless::registry::ProviderRegistry::parse_jsonc(
+                r#"{version:1,default_model:'p/m',providers:{p:{type:'openai-chat',models:['m'],base_url:'https://api.example/v1',api_key:{source:'env',name:'KEY'}}}}"#,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        Ok(latte_server::BuiltWorkspace {
+            engine,
+            runtime,
+            registry,
+        })
+    });
+    let state = new_state(TOKEN.to_string(), builder, Arc::new(|_| None));
+    let workspace = tempfile::tempdir().unwrap();
+    let workspace_id = create_workspace(&state, &workspace.path().to_string_lossy()).await;
+    let command_id = uuid::Uuid::now_v7().to_string();
+    let session_id = uuid::Uuid::now_v7().to_string();
+    let (status, _) = call_with_headers(
+        &state,
+        Method::POST,
+        &format!("/v1/workspaces/{workspace_id}/sessions"),
+        Some(serde_json::json!({
+            "session_id": session_id,
+            "command_id": command_id,
+            "prompt": "start parked turn",
+            "binding": valid_binding(),
+        })),
+        &[("idempotency-key", &command_id)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let mut srev = 0_u64;
+    let mut trev = 0_u64;
+    for _ in 0..200 {
+        let (st, b) = call(
+            &state,
+            Method::GET,
+            &format!("/v1/sessions/{session_id}"),
+            None,
+        )
+        .await;
+        if st == StatusCode::OK && b["snapshot"]["lifecycle"].as_str() == Some("waiting_input") {
+            srev = b["snapshot"]["revision"].as_u64().unwrap();
+            trev = b["snapshot"]["pending"]["expected_turn_revision"]
+                .as_u64()
+                .unwrap();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(srev > 0);
+
+    // Invalid queue_id -> 400.
+    let (bad_st, bad_body) = call(
+        &state,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/queue"),
+        Some(serde_json::json!({
+            "queue_id": "bad/queue/id",
+            "prompt": "queued once",
+        })),
+    )
+    .await;
+    assert_eq!(bad_st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_body["error"]["type"].as_str(), Some("rejected"));
+
+    // First enqueue + duplicate retry -> both 202 with identical queue_id & position 1.
+    for _ in 0..2 {
+        let (q_st, q_body) = call(
+            &state,
+            Method::POST,
+            &format!("/v1/sessions/{session_id}/queue"),
+            Some(serde_json::json!({
+                "queue_id": "client-q-idempotent",
+                "prompt": "queued once",
+                "expected_permission_mode": "ask",
+            })),
+        )
+        .await;
+        assert_eq!(q_st, StatusCode::ACCEPTED);
+        assert_keys(&q_body, &["queue_id", "position"]);
+        assert_eq!(q_body["queue_id"].as_str(), Some("client-q-idempotent"));
+        assert_eq!(q_body["position"].as_u64(), Some(1));
+    }
+
+    // Reusing the same queue_id with a different prompt -> 422 idempotency_mismatch.
+    let (mis_st, mis_body) = call(
+        &state,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/queue"),
+        Some(serde_json::json!({
+            "queue_id": "client-q-idempotent",
+            "prompt": "different prompt",
+            "expected_permission_mode": "ask",
+        })),
+    )
+    .await;
+    assert_eq!(mis_st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        mis_body["error"]["type"].as_str(),
+        Some("idempotency_mismatch")
+    );
+
+    // Provide input so turn 1 finishes and the single deduplicated queue item dispatches.
+    let (in_st, _) = call(
+        &state,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/input"),
+        Some(serde_json::json!({
+            "expected_session_revision": srev,
+            "expected_turn_revision": trev,
+            "request_id": "req-q-1",
+            "value": "ok",
+        })),
+    )
+    .await;
+    assert_eq!(in_st, StatusCode::OK);
+    for _ in 0..200 {
+        let (st, b) = call(
+            &state,
+            Method::GET,
+            &format!("/v1/sessions/{session_id}"),
+            None,
+        )
+        .await;
+        if st == StatusCode::OK && b["snapshot"]["lifecycle"].as_str() == Some("ready") {
+            assert_eq!(b["snapshot"]["turns"].as_array().unwrap().len(), 2);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Late retry of the already-dispatched queue_id replays 202 with position 0.
+    let (late_st, late_body) = call(
+        &state,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/queue"),
+        Some(serde_json::json!({
+            "queue_id": "client-q-idempotent",
+            "prompt": "queued once",
+            "expected_permission_mode": "ask",
+        })),
+    )
+    .await;
+    assert_eq!(late_st, StatusCode::ACCEPTED);
+    assert_eq!(late_body["position"].as_u64(), Some(0));
+}

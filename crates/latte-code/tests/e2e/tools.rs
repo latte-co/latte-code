@@ -2451,6 +2451,26 @@ fn final_binary_git_diff_uses_isolated_git_dir_immune_to_concurrent_filter_confi
             .unwrap()
             .contains("git index must be a regular bounded file")
     );
+    std::fs::remove_file(&idx_path).unwrap();
+    std::fs::write(scenario.root().join(".git/HEAD"), vec![b'a'; 5000]).unwrap();
+    let over_head_provider = ScriptedProvider::start([
+        ProviderReply::tool_call("gd-overhead", "git_diff", &serde_json::json!({})),
+        ProviderReply::completion("oversized HEAD rejected"),
+    ]);
+    let over_head_out = scenario.output(&["--json", "run", "reject oversized HEAD"], |cmd| {
+        scenario.configure_provider(
+            cmd,
+            over_head_provider.endpoint(),
+            r#"["/usr/bin/true"]"#,
+            "iso-secret",
+        );
+    });
+    assert!(over_head_out.status.success());
+    assert!(
+        serde_json::to_string(&over_head_provider.requests()[1].body)
+            .unwrap()
+            .contains("git HEAD must be a regular bounded file")
+    );
 
     // Conversation store filesystem guards: non-regular directory, symlinked `.jsonl`,
     // orphan symlink `.jsonl`, and symlinked workspace conversation directory fail closed.
