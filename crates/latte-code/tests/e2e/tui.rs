@@ -5166,6 +5166,8 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
     let peer_gate = ReplyGate::new();
     let turn9_gate = ReplyGate::new();
     let queued_cancel_gate = ReplyGate::new();
+    let bg_disp_gate = ReplyGate::new();
+    let bg_rej_gate = ReplyGate::new();
     let cancel_gate = ReplyGate::new();
     let provider = ScriptedProvider::start([
         ProviderReply::completion(&format!("turn 1 answer {}", "y".repeat(700))).gated(&turn1_gate),
@@ -5182,6 +5184,10 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
         ProviderReply::completion("turn 10 background status answer"),
         ProviderReply::completion("turn 11a answer before queued cancel")
             .gated(&queued_cancel_gate),
+        ProviderReply::completion("turn 11c setup answer").gated(&bg_disp_gate),
+        ProviderReply::completion("turn 11c bg dispatched answer"),
+        ProviderReply::completion("turn 11d setup answer").gated(&bg_rej_gate),
+        ProviderReply::completion("turn 11e confirmed after rejection"),
         ProviderReply::completion("turn 11 answer before cancel").gated(&cancel_gate),
     ]);
     let endpoint = provider.endpoint();
@@ -5761,7 +5767,7 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
         "turn 11b restored after queued cancel",
         Duration::from_secs(10)
     ));
-    // Clear restored draft and open `/new` session after terminal cancel before scenario (c).
+    // Clear restored draft and open `/new` session after terminal cancel before scenarios (c-e).
     pty.write(b"\x15/new\r");
     assert!(wait_for_screen_text(
         &pty,
@@ -5771,8 +5777,115 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
         Duration::from_secs(5)
     ));
 
-    pty.write(b"start turn 11\r");
+    // (c) Background SSE resync observing `Dispatched` and `Rejected` while `uncertain_queue_retry` is active:
+    pty.write(b"start turn 11c\r");
     assert!(provider.wait_for_calls(14, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Running",
+        Duration::from_secs(5)
+    ));
+    fail_queue_probes.store(true, Ordering::SeqCst);
+    drop_next_queue_202.store(true, Ordering::SeqCst);
+    pty.write(b"turn 11c bg dispatched\r");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Queue delivery uncertain",
+        Duration::from_secs(10)
+    ));
+    bg_disp_gate.release();
+    assert!(provider.wait_for_calls(15, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "turn 11c bg dispatched answer",
+        Duration::from_secs(10)
+    ));
+    fail_queue_probes.store(false, Ordering::SeqCst);
+    drop_sse_stream.store(true, Ordering::SeqCst);
+    assert!(wait_until(Duration::from_secs(10), || {
+        !pty_screen_text(&pty.output(), 28, 120).contains("Queue delivery uncertain")
+    }));
+
+    pty.write(b"start turn 11d\r");
+    assert!(provider.wait_for_calls(16, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Running",
+        Duration::from_secs(5)
+    ));
+    fail_queue_probes.store(true, Ordering::SeqCst);
+    drop_next_queue_202.store(true, Ordering::SeqCst);
+    pty.write(b"turn 11e bg rejected\r");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Queue delivery uncertain",
+        Duration::from_secs(10)
+    ));
+    {
+        let (srv_port2, srv_auth2, srv_sid2) = captured_session.lock().unwrap().clone().unwrap();
+        let pm_body = serde_json::json!({
+            "permission_mode": "full_auto",
+            "expected_permission_mode_version": 0,
+        })
+        .to_string();
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", srv_port2)).unwrap();
+        write!(
+            s,
+            "POST /v1/sessions/{srv_sid2}/permission-mode HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {srv_auth2}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{pm_body}",
+            pm_body.len()
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "pm switch failed: {resp}");
+    }
+    bg_rej_gate.release();
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Complete",
+        Duration::from_secs(10)
+    ));
+    fail_queue_probes.store(false, Ordering::SeqCst);
+    drop_sse_stream.store(true, Ordering::SeqCst);
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Permission mode changed to Full-auto mode; queued prompt restored for confirmation",
+        Duration::from_secs(10)
+    ));
+    pty.write(b"\r");
+    assert!(provider.wait_for_calls(17, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "turn 11e confirmed after rejection",
+        Duration::from_secs(10)
+    ));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Ready for follow-up",
+        Duration::from_secs(10)
+    ));
+
+    // (d) `/cancel` clears composer while uncertain, then `Discarded` restores the prompt text!
+    pty.write(b"start turn 11\r");
+    assert!(provider.wait_for_calls(18, Duration::from_secs(10)));
     assert!(wait_for_screen_text(
         &pty,
         28,
@@ -5790,7 +5903,7 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
         "Queue delivery uncertain",
         Duration::from_secs(10)
     ));
-    pty.write(CTRL_C);
+    pty.write(b"\x15/cancel\r");
     assert!(wait_for_screen_text(
         &pty,
         28,
@@ -5806,6 +5919,13 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
         28,
         120,
         "Active turn ended before queued follow-up could run; prompt restored",
+        Duration::from_secs(10)
+    ));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "turn 12 discarded draft",
         Duration::from_secs(10)
     ));
     provider.assert_consumed();

@@ -1953,52 +1953,14 @@ fn spawn_tui_queue_follow_up_action(
                     ));
                 }
             }
-            Err(error) if error.is_certified_rejection() => {
-                if matches!(
-                    error,
-                    server_client::ClientError::Conflict(_)
-                        | server_client::ClientError::IdempotencyMismatch(_)
-                ) {
-                    match handle.queued_follow_up_status(&session_id, &queue_id).await {
-                        Ok(status)
-                            if !matches!(status, latte_core::QueuedFollowUpStatus::Expired) =>
-                        {
-                            let _ = feedback.send(
-                                latte_tui::session::SessionUiFeedback::queue_accepted(
-                                    submission_id,
-                                    Some(queue_id.clone()),
-                                ),
-                            );
-                            let _ =
-                                feedback.send(latte_tui::session::SessionUiFeedback::queue_status(
-                                    session_id, queue_id, status,
-                                ));
-                            return;
-                        }
-                        Err(probe_err)
-                            if matches!(
-                                error,
-                                server_client::ClientError::IdempotencyMismatch(_)
-                            ) && !probe_err.is_certified_rejection() =>
-                        {
-                            let _ = feedback.send(
-                                latte_tui::session::SessionUiFeedback::queue_uncertain(
-                                    submission_id,
-                                    probe_err.to_string(),
-                                ),
-                            );
-                            return;
-                        }
-                        _ => {}
-                    }
-                }
-                let _ = feedback.send(latte_tui::session::SessionUiFeedback::submission(
-                    submission_id,
-                    Err(error.to_string()),
-                ));
-            }
             Err(error) => {
-                if let Ok(status) = handle.queued_follow_up_status(&session_id, &queue_id).await
+                if !matches!(
+                    error,
+                    server_client::ClientError::Usage(_)
+                        | server_client::ClientError::NotFound(_)
+                        | server_client::ClientError::Unauthorized(_)
+                ) && let Ok(status) =
+                    handle.queued_follow_up_status(&session_id, &queue_id).await
                     && !matches!(status, latte_core::QueuedFollowUpStatus::Expired)
                 {
                     let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_accepted(
@@ -2010,10 +1972,19 @@ fn spawn_tui_queue_follow_up_action(
                     ));
                     return;
                 }
-                let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_uncertain(
-                    submission_id,
-                    error.to_string(),
-                ));
+                if !error.is_certified_rejection()
+                    || matches!(error, server_client::ClientError::IdempotencyMismatch(_))
+                {
+                    let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_uncertain(
+                        submission_id,
+                        error.to_string(),
+                    ));
+                } else {
+                    let _ = feedback.send(latte_tui::session::SessionUiFeedback::submission(
+                        submission_id,
+                        Err(error.to_string()),
+                    ));
+                }
             }
         }
     });
