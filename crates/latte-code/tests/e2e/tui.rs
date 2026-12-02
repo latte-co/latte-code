@@ -5351,30 +5351,67 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
                     let _ = client.set_read_timeout(None);
                     let _ = upstream.set_read_timeout(Some(Duration::from_millis(80)));
                     let mut reader = BufReader::new(upstream);
-                    let mut line = String::new();
-                    let mut skip_frame = false;
+                    let mut hdr_line = String::new();
+                    loop {
+                        hdr_line.clear();
+                        match reader.read_line(&mut hdr_line) {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                if client.write_all(hdr_line.as_bytes()).is_err() {
+                                    return;
+                                }
+                                if hdr_line == "\r\n" || hdr_line == "\n" {
+                                    let _ = client.flush();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let mut size_line = String::new();
                     loop {
                         if drop_sse_flag.swap(false, Ordering::SeqCst) {
+                            let _ = client.write_all(b"0\r\n\r\n");
+                            let _ = client.flush();
                             break;
                         }
-                        match reader.read_line(&mut line) {
+                        size_line.clear();
+                        match reader.read_line(&mut size_line) {
                             Ok(0) => break,
                             Ok(_) => {
-                                if fail_probes_flag.load(Ordering::SeqCst)
-                                    && line.starts_with("event: queue_status")
-                                {
-                                    skip_frame = true;
+                                let hex = size_line.trim().split(';').next().unwrap_or_default();
+                                let Ok(chunk_len) = usize::from_str_radix(hex, 16) else {
+                                    break;
+                                };
+                                if chunk_len == 0 {
+                                    let _ = client.write_all(b"0\r\n\r\n");
+                                    let _ = client.flush();
+                                    break;
                                 }
-                                if !skip_frame {
-                                    if client.write_all(line.as_bytes()).is_err()
+                                let _ = reader
+                                    .get_mut()
+                                    .set_read_timeout(Some(Duration::from_secs(5)));
+                                let mut payload = vec![0_u8; chunk_len];
+                                let mut crlf = [0_u8; 2];
+                                if reader.read_exact(&mut payload).is_err()
+                                    || reader.read_exact(&mut crlf).is_err()
+                                {
+                                    break;
+                                }
+                                let _ = reader
+                                    .get_mut()
+                                    .set_read_timeout(Some(Duration::from_millis(80)));
+                                let suppress = fail_probes_flag.load(Ordering::SeqCst)
+                                    && String::from_utf8_lossy(&payload)
+                                        .contains("event: queue_status");
+                                if !suppress {
+                                    if client.write_all(size_line.as_bytes()).is_err()
+                                        || client.write_all(&payload).is_err()
+                                        || client.write_all(&crlf).is_err()
                                         || client.flush().is_err()
                                     {
                                         break;
                                     }
-                                } else if line == "\n" || line == "\r\n" {
-                                    skip_frame = false;
                                 }
-                                line.clear();
                             }
                             Err(err)
                                 if matches!(
@@ -5806,10 +5843,25 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
         "turn 11c bg dispatched answer",
         Duration::from_secs(10)
     ));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Complete",
+        Duration::from_secs(10)
+    ));
     fail_queue_probes.store(false, Ordering::SeqCst);
     drop_sse_stream.store(true, Ordering::SeqCst);
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Ready for follow-up",
+        Duration::from_secs(10)
+    ));
     assert!(wait_until(Duration::from_secs(10), || {
-        !pty_screen_text(&pty.output(), 28, 120).contains("Queue delivery uncertain")
+        let screen = pty_screen_text(&pty.output(), 28, 120);
+        !screen.contains("Queue delivery uncertain") && screen.contains("Enter send")
     }));
 
     pty.write(b"start turn 11d\r");
