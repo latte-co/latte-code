@@ -5403,14 +5403,13 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
                                 let suppress = fail_probes_flag.load(Ordering::SeqCst)
                                     && String::from_utf8_lossy(&payload)
                                         .contains("event: queue_status");
-                                if !suppress {
-                                    if client.write_all(size_line.as_bytes()).is_err()
+                                if !suppress
+                                    && (client.write_all(size_line.as_bytes()).is_err()
                                         || client.write_all(&payload).is_err()
                                         || client.write_all(&crlf).is_err()
-                                        || client.flush().is_err()
-                                    {
-                                        break;
-                                    }
+                                        || client.flush().is_err())
+                                {
+                                    break;
                                 }
                             }
                             Err(err)
