@@ -1342,6 +1342,7 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                                 dispatched_turn_id: None,
                             },
                         ));
+                        model.status = "Submission accepted; synchronizing transcript".into();
                     }
                     QueuedFollowUpStatus::Dispatched { turn_id } => {
                         model.queued_submission = Some((
@@ -3051,6 +3052,9 @@ fn restore_composer_submission(model: &mut SessionUiModel, uncertain_queue: bool
         (false, None) => "Unable to persist submission. Prompt restored for retry.".into(),
     };
     model.status.clone_from(&message);
+    if uncertain_queue {
+        model.command_notice = Some(message.clone());
+    }
     model.submission_error = Some(message);
     model.submission_refresh.composer = false;
     model.submission_refresh.queue_uncertain = false;
@@ -3071,6 +3075,7 @@ fn reconcile_uncertain_queue_retry_status(
                     model.composer = draft;
                 }
             }
+            model.command_notice = None;
             model.submission_error = None;
             model.status = "Queued follow-up accepted; synchronizing transcript".into();
             vec![SessionUiAction::RefreshSnapshots]

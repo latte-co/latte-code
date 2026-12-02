@@ -2452,6 +2452,26 @@ fn final_binary_git_diff_uses_isolated_git_dir_immune_to_concurrent_filter_confi
             .contains("git index must be a regular bounded file")
     );
     std::fs::remove_file(&idx_path).unwrap();
+    std::fs::create_dir(&idx_path).unwrap();
+    let dir_idx_provider = ScriptedProvider::start([
+        ProviderReply::tool_call("gd-diridx", "git_diff", &serde_json::json!({})),
+        ProviderReply::completion("dir index rejected"),
+    ]);
+    let dir_idx_out = scenario.output(&["--json", "run", "reject dir index"], |cmd| {
+        scenario.configure_provider(
+            cmd,
+            dir_idx_provider.endpoint(),
+            r#"["/usr/bin/true"]"#,
+            "iso-secret",
+        );
+    });
+    assert!(dir_idx_out.status.success());
+    assert!(
+        serde_json::to_string(&dir_idx_provider.requests()[1].body)
+            .unwrap()
+            .contains("git index must be a regular bounded file")
+    );
+    std::fs::remove_dir(&idx_path).unwrap();
     std::fs::write(scenario.root().join(".git/HEAD"), vec![b'a'; 5000]).unwrap();
     let over_head_provider = ScriptedProvider::start([
         ProviderReply::tool_call("gd-overhead", "git_diff", &serde_json::json!({})),

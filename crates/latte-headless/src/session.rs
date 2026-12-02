@@ -1964,10 +1964,13 @@ impl SessionRuntimeService {
             .map_err(|error| SessionRuntimeError::ProviderConfiguration(error.to_string()))?;
         let _ = Self::initial_messages(&profile, &prompt)?;
         let digest = queue_payload_digest(&prompt, expected_permission_mode);
-        if let Some(ref qid) = explicit_id
-            && let Some(replayed) = self.lookup_existing_queue_receipt(session_id, qid, &digest)?
-        {
-            return Ok(replayed);
+        if let Some(ref qid) = explicit_id {
+            let mailboxes = self.mailboxes.lock().expect("mailbox mutex poisoned");
+            if let Some(replayed) =
+                self.lookup_existing_queue_receipt(&mailboxes, session_id, qid, &digest)?
+            {
+                return Ok(replayed);
+            }
         }
         // Issue #22: a 202 must mean "will run" (or idempotently replay an item
         // that already dispatched). Queue only against a turn that can still
@@ -1986,26 +1989,11 @@ impl SessionRuntimeService {
             return Err(SessionRuntimeError::InvalidState);
         }
         let mut mailboxes = self.mailboxes.lock().expect("mailbox mutex poisoned");
-        if let Some(ref qid) = explicit_id {
-            if let Some((idx, existing_digest)) = mailboxes.get(&session_id).and_then(|mb| {
-                mb.iter()
-                    .enumerate()
-                    .find(|(_, item)| item.queue_id == *qid)
-                    .map(|(idx, item)| (idx, item.digest.clone()))
-            }) {
-                if existing_digest != digest {
-                    return Err(SessionRuntimeError::Storage(
-                        latte_engine::StorageError::SessionCommandReplayMismatch,
-                    ));
-                }
-                return Ok(QueuedFollowUpReceipt {
-                    queue_id: qid.clone(),
-                    position: idx + 1,
-                });
-            }
-            if let Some(replayed) = self.lookup_settled_queue_receipt(session_id, qid, &digest)? {
-                return Ok(replayed);
-            }
+        if let Some(ref qid) = explicit_id
+            && let Some(replayed) =
+                self.lookup_existing_queue_receipt(&mailboxes, session_id, qid, &digest)?
+        {
+            return Ok(replayed);
         }
         let mailbox = mailboxes
             .get_mut(&session_id)
@@ -2036,22 +2024,17 @@ impl SessionRuntimeService {
 
     fn lookup_existing_queue_receipt(
         &self,
+        mailboxes: &HashMap<SessionId, VecDeque<QueuedFollowUp>>,
         session_id: SessionId,
         qid: &str,
         digest: &str,
     ) -> Result<Option<QueuedFollowUpReceipt>, SessionRuntimeError> {
-        if let Some((idx, existing_digest)) = self
-            .mailboxes
-            .lock()
-            .expect("mailbox mutex poisoned")
-            .get(&session_id)
-            .and_then(|mb| {
-                mb.iter()
-                    .enumerate()
-                    .find(|(_, item)| item.queue_id == qid)
-                    .map(|(idx, item)| (idx, item.digest.clone()))
-            })
-        {
+        if let Some((idx, existing_digest)) = mailboxes.get(&session_id).and_then(|mb| {
+            mb.iter()
+                .enumerate()
+                .find(|(_, item)| item.queue_id == qid)
+                .map(|(idx, item)| (idx, item.digest.clone()))
+        }) {
             if existing_digest != digest {
                 return Err(SessionRuntimeError::Storage(
                     latte_engine::StorageError::SessionCommandReplayMismatch,
@@ -2062,15 +2045,6 @@ impl SessionRuntimeService {
                 position: idx + 1,
             }));
         }
-        self.lookup_settled_queue_receipt(session_id, qid, digest)
-    }
-
-    fn lookup_settled_queue_receipt(
-        &self,
-        session_id: SessionId,
-        qid: &str,
-        digest: &str,
-    ) -> Result<Option<QueuedFollowUpReceipt>, SessionRuntimeError> {
         let guard = self
             .queue_outcomes
             .lock()

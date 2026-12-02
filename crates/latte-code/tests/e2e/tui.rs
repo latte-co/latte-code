@@ -5153,13 +5153,31 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
 #[test]
 #[allow(clippy::too_many_lines)]
 fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
     let scen = Scenario::new();
     let turn1_gate = ReplyGate::new();
+    let turn4_gate = ReplyGate::new();
+    let turn6_gate = ReplyGate::new();
+    let turn9_gate = ReplyGate::new();
+    let cancel_gate = ReplyGate::new();
     let provider = ScriptedProvider::start([
         ProviderReply::completion(&format!("turn 1 answer {}", "y".repeat(700))).gated(&turn1_gate),
         ProviderReply::completion(&format!("turn 2 dispatched from queue {}", "z".repeat(700))),
         ProviderReply::completion("Summary covering turn 1 and queued turn 2."),
         ProviderReply::completion("turn 3 submitted cleanly after compaction"),
+        ProviderReply::completion("turn 4 answer").gated(&turn4_gate),
+        ProviderReply::completion("turn 5 immediate recovery answer"),
+        ProviderReply::completion("turn 6 answer").gated(&turn6_gate),
+        ProviderReply::completion("turn 7 ran once on server"),
+        ProviderReply::completion("turn 8 final answer"),
+        ProviderReply::completion("turn 9 answer").gated(&turn9_gate),
+        ProviderReply::completion("turn 10 background status answer"),
+        ProviderReply::completion("turn 11 answer before cancel").gated(&cancel_gate),
     ]);
     let endpoint = provider.endpoint();
     std::fs::create_dir_all(scen.home().join(".latte")).unwrap();
@@ -5171,8 +5189,186 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
     )
     .unwrap();
 
+    // Forward HTTP proxy sitting in front of `latte-code tui`'s embedded server so we can
+    // deterministically drop HTTP 202 responses after the server has accepted `POST /queue`.
+    let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_stop = Arc::new(AtomicBool::new(false));
+    let drop_next_queue_202 = Arc::new(AtomicBool::new(false));
+    let fail_queue_probes = Arc::new(AtomicBool::new(false));
+    let drop_sse_stream = Arc::new(AtomicBool::new(false));
+    let proxy_stop_bg = Arc::clone(&proxy_stop);
+    let drop_bg = Arc::clone(&drop_next_queue_202);
+    let fail_probes_bg = Arc::clone(&fail_queue_probes);
+    let drop_sse_bg = Arc::clone(&drop_sse_stream);
+    let proxy_thread = std::thread::spawn(move || {
+        while !proxy_stop_bg.load(Ordering::Acquire) {
+            let Ok((mut client, _)) = proxy_listener.accept() else {
+                break;
+            };
+            if proxy_stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let drop_flag = Arc::clone(&drop_bg);
+            let fail_probes_flag = Arc::clone(&fail_probes_bg);
+            let drop_sse_flag = Arc::clone(&drop_sse_bg);
+            let _ = std::thread::spawn(move || {
+                let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut raw = Vec::with_capacity(4096);
+                let mut chunk = [0_u8; 4096];
+                let hdr_end = loop {
+                    let Ok(n) = client.read(&mut chunk) else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                };
+                let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]).into_owned();
+                let mut lines = hdr_str.lines();
+                let Some(req_line) = lines.next() else {
+                    return;
+                };
+                let mut parts = req_line.split_whitespace();
+                let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+                    return;
+                };
+                let content_len = hdr_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < hdr_end + 4 + content_len {
+                    let Ok(n) = client.read(&mut chunk) else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let body = &raw[hdr_end + 4..raw.len().min(hdr_end + 4 + content_len)];
+                let (target_port, path) =
+                    if let Some(rest) = target.strip_prefix("http://127.0.0.1:") {
+                        let slash = rest.find('/').unwrap_or(rest.len());
+                        let Ok(p) = rest[..slash].parse::<u16>() else {
+                            return;
+                        };
+                        let path = if slash < rest.len() {
+                            &rest[slash..]
+                        } else {
+                            "/"
+                        };
+                        (p, path.to_owned())
+                    } else {
+                        let Some(p) = hdr_str.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("host")
+                                .then(|| v.trim().rsplit_once(':')?.1.parse::<u16>().ok())
+                                .flatten()
+                        }) else {
+                            return;
+                        };
+                        (p, target.to_owned())
+                    };
+                if method == "GET"
+                    && path.contains("/queue/")
+                    && fail_probes_flag.load(Ordering::SeqCst)
+                {
+                    let err_body = r#"{"error":{"type":"failed","message":"503"}}"#;
+                    let _ = write!(
+                        client,
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                        err_body.len()
+                    );
+                    return;
+                }
+                let mut out_req = format!("{method} {path} HTTP/1.1\r\n");
+                for h in lines {
+                    if !h.to_ascii_lowercase().starts_with("connection:")
+                        && !h.to_ascii_lowercase().starts_with("proxy-connection:")
+                    {
+                        out_req.push_str(h);
+                        out_req.push_str("\r\n");
+                    }
+                }
+                out_req.push_str("Connection: close\r\n\r\n");
+                let Ok(mut upstream) = std::net::TcpStream::connect(("127.0.0.1", target_port))
+                else {
+                    return;
+                };
+                if upstream.write_all(out_req.as_bytes()).is_err()
+                    || upstream.write_all(body).is_err()
+                    || upstream.flush().is_err()
+                {
+                    return;
+                }
+                if method == "POST"
+                    && path.ends_with("/queue")
+                    && drop_flag.swap(false, Ordering::SeqCst)
+                {
+                    let mut sink = Vec::new();
+                    let _ = upstream.read_to_end(&mut sink);
+                    // Drop `client` without returning the 202 acknowledgement!
+                    return;
+                }
+                if method == "GET" && path.ends_with("/events") {
+                    let _ = client.set_read_timeout(None);
+                    let _ = upstream.set_read_timeout(Some(Duration::from_millis(80)));
+                    let mut reader = BufReader::new(upstream);
+                    let mut line = String::new();
+                    let mut skip_frame = false;
+                    loop {
+                        if drop_sse_flag.swap(false, Ordering::SeqCst) {
+                            break;
+                        }
+                        match reader.read_line(&mut line) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                if fail_probes_flag.load(Ordering::SeqCst)
+                                    && line.starts_with("event: queue_status")
+                                {
+                                    skip_frame = true;
+                                }
+                                if !skip_frame {
+                                    if client.write_all(line.as_bytes()).is_err()
+                                        || client.flush().is_err()
+                                    {
+                                        break;
+                                    }
+                                } else if line == "\n" || line == "\r\n" {
+                                    skip_frame = false;
+                                }
+                                line.clear();
+                            }
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    return;
+                }
+                let _ = std::io::copy(&mut upstream, &mut client);
+            });
+        }
+    });
+
     let mut cmd = scen.command(&["tui"]);
-    cmd.env("TEST_OPENAI_KEY", "compact-queue-e2e-key");
+    cmd.env("TEST_OPENAI_KEY", "compact-queue-e2e-key")
+        .env("HTTP_PROXY", format!("http://127.0.0.1:{proxy_port}"))
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy");
     let mut pty = PtySession::spawn_with_size(cmd, 28, 120);
     assert!(pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
     assert!(wait_for_screen_text(
@@ -5193,7 +5389,26 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
         Duration::from_secs(5)
     ));
 
+    // 1. Server enqueues `queue_id`, HTTP 202 is lost, and status probes fail:
+    //    TUI displays `"Queue delivery uncertain ... verify transcript before resending"`,
+    //    then user retries with Enter reusing `queue_id` so the prompt runs ONLY ONCE!
+    fail_queue_probes.store(true, Ordering::SeqCst);
+    drop_next_queue_202.store(true, Ordering::SeqCst);
     pty.write(b"second queued turn before compact\r");
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "Queue delivery uncertain",
+            Duration::from_secs(10)
+        ),
+        "expected uncertain queue delivery banner:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    assert!(!pty_screen_text(&pty.output(), 28, 120).contains("Unable to persist submission"));
+    fail_queue_probes.store(false, Ordering::SeqCst);
+    pty.write(b"\r");
     assert!(wait_for_screen_text(
         &pty,
         28,
@@ -5202,8 +5417,8 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
         Duration::from_secs(5)
     ));
 
-    // Release turn 1 so queued turn 2 dispatches and completes, then compact history
-    // and submit turn 3 through the live TUI composer.
+    // 2. Release turn 1 so deduplicated turn 2 dispatches once, compact history (`/compact`),
+    //    and submit turn 3 through the live TUI composer.
     turn1_gate.release();
     assert!(provider.wait_for_calls(2, Duration::from_secs(10)));
     assert!(wait_for_screen_text(
@@ -5239,6 +5454,210 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
         "turn 3 submitted cleanly after compaction",
         Duration::from_secs(10)
     ));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Ready for follow-up",
+        Duration::from_secs(10)
+    ));
+
+    // 3. Lost 202 when immediate `GET /queue/{id}` probe succeeds recovers transparently.
+    pty.write(b"start turn 4\r");
+    assert!(provider.wait_for_calls(5, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Running",
+        Duration::from_secs(5)
+    ));
+    drop_next_queue_202.store(true, Ordering::SeqCst);
+    pty.write(b"turn 5 immediate recovery\r");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Follow-up queued",
+        Duration::from_secs(5)
+    ));
+    turn4_gate.release();
+    assert!(provider.wait_for_calls(6, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "turn 5 immediate recovery answer",
+        Duration::from_secs(10)
+    ));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Ready for follow-up",
+        Duration::from_secs(10)
+    ));
+
+    // 4. Lost 202 + failed probe where queued turn 7 finishes on server BEFORE user retries:
+    //    pressing Enter when `Ready` reconciles `Dispatched` via `queue_id` without a duplicate turn!
+    pty.write(b"start turn 6\r");
+    assert!(provider.wait_for_calls(7, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Running",
+        Duration::from_secs(5)
+    ));
+    fail_queue_probes.store(true, Ordering::SeqCst);
+    drop_next_queue_202.store(true, Ordering::SeqCst);
+    pty.write(b"turn 7 already dispatched\r");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Queue delivery uncertain",
+        Duration::from_secs(10)
+    ));
+    turn6_gate.release();
+    assert!(provider.wait_for_calls(8, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "turn 7 ran once on server",
+        Duration::from_secs(10)
+    ));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Complete",
+        Duration::from_secs(10)
+    ));
+    // Pressing Enter while probes are STILL failing keeps `uncertain_queue_ids` fail-closed
+    // without calling `follow_up` (`spawn_tui_follow_up_action` -> `Err` -> `queue_uncertain`).
+    let before_flaky_enter = pty.output().len();
+    pty.write(b"\r");
+    assert!(pty.wait_for_growth(before_flaky_enter, Duration::from_secs(5)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Queue delivery uncertain",
+        Duration::from_secs(10)
+    ));
+    assert_eq!(provider.requests().len(), 8);
+    fail_queue_probes.store(false, Ordering::SeqCst);
+    // Pressing Enter once probes recover reconciles against turn 7 without a 9th call!
+    pty.write(b"\r");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Ready for follow-up",
+        Duration::from_secs(10)
+    ));
+    assert_eq!(provider.requests().len(), 8);
+    // Subsequent fresh prompt runs cleanly as call #9!
+    pty.write(b"turn 8 final confirmation\r");
+    assert!(provider.wait_for_calls(9, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "turn 8 final answer",
+        Duration::from_secs(10)
+    ));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Ready for follow-up",
+        Duration::from_secs(10)
+    ));
+
+    // 5. Background SSE resync while `uncertain_queue_retry` is waiting in composer:
+    //    (a) `Queued` clears the uncertain draft via `reconcile_uncertain_queue_retry_status`;
+    //    (b) `Discarded` after `/cancel` updates the notice and keeps the draft for editing!
+    pty.write(b"start turn 9\r");
+    assert!(provider.wait_for_calls(10, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Running",
+        Duration::from_secs(5)
+    ));
+    fail_queue_probes.store(true, Ordering::SeqCst);
+    drop_next_queue_202.store(true, Ordering::SeqCst);
+    pty.write(b"turn 10 background reconcile\r");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Queue delivery uncertain",
+        Duration::from_secs(10)
+    ));
+    fail_queue_probes.store(false, Ordering::SeqCst);
+    drop_sse_stream.store(true, Ordering::SeqCst);
+    assert!(wait_until(Duration::from_secs(10), || {
+        !pty_screen_text(&pty.output(), 28, 120).contains("Queue delivery uncertain")
+    }));
+    turn9_gate.release();
+    assert!(provider.wait_for_calls(11, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "turn 10 background status answer",
+        Duration::from_secs(10)
+    ));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Ready for follow-up",
+        Duration::from_secs(10)
+    ));
+
+    pty.write(b"start turn 11\r");
+    assert!(provider.wait_for_calls(12, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Running",
+        Duration::from_secs(5)
+    ));
+    fail_queue_probes.store(true, Ordering::SeqCst);
+    drop_next_queue_202.store(true, Ordering::SeqCst);
+    pty.write(b"turn 12 discarded draft\r");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Queue delivery uncertain",
+        Duration::from_secs(10)
+    ));
+    pty.write(CTRL_C);
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "1 queued follow-up prompt(s) were discarded",
+        Duration::from_secs(10)
+    ));
+    cancel_gate.release();
+    fail_queue_probes.store(false, Ordering::SeqCst);
+    drop_sse_stream.store(true, Ordering::SeqCst);
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Active turn ended before queued follow-up could run; prompt restored",
+        Duration::from_secs(10)
+    ));
     provider.assert_consumed();
 
     pty.write(F10);
@@ -5247,4 +5666,7 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
         assert!(pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(10)));
     }
     assert!(pty.finish(Duration::from_secs(10)).0.success());
+    proxy_stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", proxy_port));
+    let _ = proxy_thread.join();
 }
