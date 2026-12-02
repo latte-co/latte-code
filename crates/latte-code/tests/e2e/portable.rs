@@ -18527,9 +18527,11 @@ data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"inpu
     // post-dispatch replay -> 202 (`position: 0`).
     let qid_scen = Scenario::new();
     let qid_gate = super::support::ReplyGate::new();
+    let qid_gate3 = super::support::ReplyGate::new();
     let qid_prov = ScriptedProvider::start([
         ProviderReply::completion("turn 1 done").gated(&qid_gate),
         ProviderReply::completion("turn 2 queued once"),
+        ProviderReply::completion("turn 3 gated for settled replay check").gated(&qid_gate3),
     ]);
     let qid_ep = qid_prov.endpoint();
     std::fs::create_dir_all(qid_scen.home().join(".latte")).unwrap();
@@ -18582,15 +18584,39 @@ data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"inpu
         &[],
     );
     assert_eq!(bad_qid_st, 400);
+    // Also enqueue `portable-rej-1` under `ask`, then switch to `full_auto` so it settles as `rejected`.
+    let (rej_enq_st, _) = qid_srv.request(
+        "POST",
+        &format!("/v1/sessions/{qid_sid}/queue"),
+        Some(&qid_srv.token),
+        Some(&serde_json::json!({
+            "queue_id": "portable-rej-1",
+            "prompt": "rejected item must not resurrect",
+            "expected_permission_mode": "ask"
+        })),
+        &[],
+    );
+    assert_eq!(rej_enq_st, 202);
+    let (pm1_st, _) = qid_srv.request(
+        "POST",
+        &format!("/v1/sessions/{qid_sid}/permission-mode"),
+        Some(&qid_srv.token),
+        Some(&serde_json::json!({
+            "permission_mode": "full_auto",
+            "expected_permission_mode_version": 0
+        })),
+        &[],
+    );
+    assert_eq!(pm1_st, 200);
     // Simulate a lost HTTP 202 acknowledgement: send `POST /queue` with explicit `queue_id`,
     // close the client socket without reading the response once the server has enqueued it,
-    // then retry with the same `queue_id` and prove it deduplicates (`position: 1`) and runs once!
+    // then retry with the same `queue_id` and prove it deduplicates (`position: 2`) and runs once!
     {
         use std::io::{Read as _, Write as _};
         let lost_payload = serde_json::json!({
             "queue_id": "portable-qid-1",
             "prompt": "queued once",
-            "expected_permission_mode": "ask"
+            "expected_permission_mode": "full_auto"
         })
         .to_string();
         let mut raw_sock = std::net::TcpStream::connect(("127.0.0.1", qid_srv.port)).unwrap();
@@ -18626,13 +18652,13 @@ data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"inpu
         Some(&serde_json::json!({
             "queue_id": "portable-qid-1",
             "prompt": "queued once",
-            "expected_permission_mode": "ask"
+            "expected_permission_mode": "full_auto"
         })),
         &[],
     );
     assert_eq!(q_st, 202);
     assert_eq!(q_body["queue_id"], "portable-qid-1");
-    assert_eq!(q_body["position"], 1);
+    assert_eq!(q_body["position"], 2);
     let (mis_qid_st, mis_qid_body) = qid_srv.request(
         "POST",
         &format!("/v1/sessions/{qid_sid}/queue"),
@@ -18640,13 +18666,101 @@ data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"inpu
         Some(&serde_json::json!({
             "queue_id": "portable-qid-1",
             "prompt": "different prompt",
-            "expected_permission_mode": "ask"
+            "expected_permission_mode": "full_auto"
         })),
         &[],
     );
     assert_eq!(mis_qid_st, 422);
     assert_eq!(mis_qid_body["error"]["type"], "idempotency_mismatch");
     qid_gate.release();
+    let mut ready_rev = 0_u64;
+    assert!(super::support::wait_until(
+        std::time::Duration::from_secs(5),
+        || {
+            let (st, b) = qid_srv.request(
+                "GET",
+                &format!("/v1/sessions/{qid_sid}"),
+                Some(&qid_srv.token),
+                None,
+                &[],
+            );
+            if st == 200
+                && b["snapshot"]["lifecycle"] == "ready"
+                && b["snapshot"]["turns"]
+                    .as_array()
+                    .is_some_and(|t| t.len() == 2)
+            {
+                ready_rev = b["snapshot"]["revision"].as_u64().unwrap();
+                true
+            } else {
+                false
+            }
+        }
+    ));
+    let (replay_qid_st, replay_qid_body) = qid_srv.request(
+        "POST",
+        &format!("/v1/sessions/{qid_sid}/queue"),
+        Some(&qid_srv.token),
+        Some(&serde_json::json!({
+            "queue_id": "portable-qid-1",
+            "prompt": "queued once",
+            "expected_permission_mode": "full_auto"
+        })),
+        &[],
+    );
+    assert_eq!(replay_qid_st, 202);
+    assert_eq!(replay_qid_body["position"], 0);
+    // Switch back to `ask`, start gated turn 3, and verify retransmitting settled `portable-rej-1`
+    // returns 409 conflict without overwriting `rejected` or enqueuing an extra turn!
+    let (pm2_st, _) = qid_srv.request(
+        "POST",
+        &format!("/v1/sessions/{qid_sid}/permission-mode"),
+        Some(&qid_srv.token),
+        Some(&serde_json::json!({
+            "permission_mode": "ask",
+            "expected_permission_mode_version": 1
+        })),
+        &[],
+    );
+    assert_eq!(pm2_st, 200);
+    let qid_fu_cid = "01900000-0000-7000-8000-000000007773";
+    let (fu3_st, _) = qid_srv.request(
+        "POST",
+        &format!("/v1/sessions/{qid_sid}/follow-up"),
+        Some(&qid_srv.token),
+        Some(&serde_json::json!({
+            "command_id": qid_fu_cid,
+            "prompt": "turn 3 under ask",
+            "expected_session_revision": ready_rev,
+            "expected_permission_mode": "ask"
+        })),
+        &[("Idempotency-Key", qid_fu_cid)],
+    );
+    assert_eq!(fu3_st, 202);
+    assert!(qid_prov.wait_for_calls(3, std::time::Duration::from_secs(5)));
+    let (settled_rej_st, settled_rej_body) = qid_srv.request(
+        "POST",
+        &format!("/v1/sessions/{qid_sid}/queue"),
+        Some(&qid_srv.token),
+        Some(&serde_json::json!({
+            "queue_id": "portable-rej-1",
+            "prompt": "rejected item must not resurrect",
+            "expected_permission_mode": "ask"
+        })),
+        &[],
+    );
+    assert_eq!(settled_rej_st, 409);
+    assert_eq!(settled_rej_body["error"]["type"], "conflict");
+    let (rej_stat_st, rej_stat_body) = qid_srv.request(
+        "GET",
+        &format!("/v1/sessions/{qid_sid}/queue/portable-rej-1"),
+        Some(&qid_srv.token),
+        None,
+        &[],
+    );
+    assert_eq!(rej_stat_st, 200);
+    assert_eq!(rej_stat_body["status"], "rejected");
+    qid_gate3.release();
     assert!(super::support::wait_until(
         std::time::Duration::from_secs(5),
         || {
@@ -18661,22 +18775,9 @@ data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"inpu
                 && b["snapshot"]["lifecycle"] == "ready"
                 && b["snapshot"]["turns"]
                     .as_array()
-                    .is_some_and(|t| t.len() == 2)
+                    .is_some_and(|t| t.len() == 3)
         }
     ));
-    let (replay_qid_st, replay_qid_body) = qid_srv.request(
-        "POST",
-        &format!("/v1/sessions/{qid_sid}/queue"),
-        Some(&qid_srv.token),
-        Some(&serde_json::json!({
-            "queue_id": "portable-qid-1",
-            "prompt": "queued once",
-            "expected_permission_mode": "ask"
-        })),
-        &[],
-    );
-    assert_eq!(replay_qid_st, 202);
-    assert_eq!(replay_qid_body["position"], 0);
     qid_prov.assert_consumed();
     drop(qid_srv);
 

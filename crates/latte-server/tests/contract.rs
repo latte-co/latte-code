@@ -800,6 +800,26 @@ async fn queue_follow_up_client_queue_id_deduplicates_and_rejects_mismatch() {
                     finish_reason: Some(latte_headless::provider::FinishReason::Stop),
                     provider_state: None,
                 },
+                ProviderResponse {
+                    message: None,
+                    tool_calls: Vec::new(),
+                    input_request: Some(latte_headless::provider::InputRequest {
+                        id: "req-q-3".into(),
+                        prompt: "park turn 3".into(),
+                        secret: false,
+                    }),
+                    usage: ProviderUsage::default(),
+                    finish_reason: Some(latte_headless::provider::FinishReason::Stop),
+                    provider_state: None,
+                },
+                ProviderResponse {
+                    message: Some("turn 3 resumed without resurrected item".into()),
+                    tool_calls: Vec::new(),
+                    input_request: None,
+                    usage: ProviderUsage::default(),
+                    finish_reason: Some(latte_headless::provider::FinishReason::Stop),
+                    provider_state: None,
+                },
             ]);
             Ok(ResolvedProvider {
                 provider: Arc::new(provider),
@@ -913,7 +933,32 @@ async fn queue_follow_up_client_queue_id_deduplicates_and_rejects_mismatch() {
     assert_eq!(bad_st, StatusCode::BAD_REQUEST);
     assert_eq!(bad_body["error"]["type"].as_str(), Some("rejected"));
 
-    // First enqueue + duplicate retry -> both 202 with identical queue_id & position 1.
+    // Enqueue an item under `ask`, then switch to `full_auto` before drain so it settles as `rejected`.
+    let (rej_enq_st, _) = call(
+        &state,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/queue"),
+        Some(serde_json::json!({
+            "queue_id": "client-q-rejected",
+            "prompt": "must stay rejected",
+            "expected_permission_mode": "ask",
+        })),
+    )
+    .await;
+    assert_eq!(rej_enq_st, StatusCode::ACCEPTED);
+    let (pm_st, _) = call(
+        &state,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/permission-mode"),
+        Some(serde_json::json!({
+            "permission_mode": "full_auto",
+            "expected_permission_mode_version": 0,
+        })),
+    )
+    .await;
+    assert_eq!(pm_st, StatusCode::OK);
+
+    // First enqueue + duplicate retry under `full_auto` -> both 202 with identical queue_id & position 2.
     for _ in 0..2 {
         let (q_st, q_body) = call(
             &state,
@@ -922,14 +967,14 @@ async fn queue_follow_up_client_queue_id_deduplicates_and_rejects_mismatch() {
             Some(serde_json::json!({
                 "queue_id": "client-q-idempotent",
                 "prompt": "queued once",
-                "expected_permission_mode": "ask",
+                "expected_permission_mode": "full_auto",
             })),
         )
         .await;
         assert_eq!(q_st, StatusCode::ACCEPTED);
         assert_keys(&q_body, &["queue_id", "position"]);
         assert_eq!(q_body["queue_id"].as_str(), Some("client-q-idempotent"));
-        assert_eq!(q_body["position"].as_u64(), Some(1));
+        assert_eq!(q_body["position"].as_u64(), Some(2));
     }
 
     // Reusing the same queue_id with a different prompt -> 422 idempotency_mismatch.
@@ -940,7 +985,7 @@ async fn queue_follow_up_client_queue_id_deduplicates_and_rejects_mismatch() {
         Some(serde_json::json!({
             "queue_id": "client-q-idempotent",
             "prompt": "different prompt",
-            "expected_permission_mode": "ask",
+            "expected_permission_mode": "full_auto",
         })),
     )
     .await;
@@ -950,7 +995,8 @@ async fn queue_follow_up_client_queue_id_deduplicates_and_rejects_mismatch() {
         Some("idempotency_mismatch")
     );
 
-    // Provide input so turn 1 finishes and the single deduplicated queue item dispatches.
+    // Provide input so turn 1 finishes: `client-q-rejected` settles as `rejected`,
+    // and the single deduplicated `client-q-idempotent` dispatches as turn 2.
     let (in_st, _) = call(
         &state,
         Method::POST,
@@ -964,6 +1010,7 @@ async fn queue_follow_up_client_queue_id_deduplicates_and_rejects_mismatch() {
     )
     .await;
     assert_eq!(in_st, StatusCode::OK);
+    let mut ready_rev = 0_u64;
     for _ in 0..200 {
         let (st, b) = call(
             &state,
@@ -974,10 +1021,12 @@ async fn queue_follow_up_client_queue_id_deduplicates_and_rejects_mismatch() {
         .await;
         if st == StatusCode::OK && b["snapshot"]["lifecycle"].as_str() == Some("ready") {
             assert_eq!(b["snapshot"]["turns"].as_array().unwrap().len(), 2);
+            ready_rev = b["snapshot"]["revision"].as_u64().unwrap();
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    assert!(ready_rev > 0);
 
     // Late retry of the already-dispatched queue_id replays 202 with position 0.
     let (late_st, late_body) = call(
@@ -987,10 +1036,116 @@ async fn queue_follow_up_client_queue_id_deduplicates_and_rejects_mismatch() {
         Some(serde_json::json!({
             "queue_id": "client-q-idempotent",
             "prompt": "queued once",
-            "expected_permission_mode": "ask",
+            "expected_permission_mode": "full_auto",
         })),
     )
     .await;
     assert_eq!(late_st, StatusCode::ACCEPTED);
     assert_eq!(late_body["position"].as_u64(), Some(0));
+
+    // Switch permission mode back to `ask` and start parked turn 3 so the session is queueable again.
+    let (pm_back_st, _) = call(
+        &state,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/permission-mode"),
+        Some(serde_json::json!({
+            "permission_mode": "ask",
+            "expected_permission_mode_version": 1,
+        })),
+    )
+    .await;
+    assert_eq!(pm_back_st, StatusCode::OK);
+    let follow_cid = uuid::Uuid::now_v7().to_string();
+    let (fu_st, _) = call_with_headers(
+        &state,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/follow-up"),
+        Some(serde_json::json!({
+            "command_id": follow_cid,
+            "prompt": "turn 3 parked under ask",
+            "expected_session_revision": ready_rev,
+            "expected_permission_mode": "ask",
+        })),
+        &[("idempotency-key", &follow_cid)],
+    )
+    .await;
+    assert_eq!(fu_st, StatusCode::ACCEPTED);
+    let mut srev3 = 0_u64;
+    let mut trev3 = 0_u64;
+    for _ in 0..200 {
+        let (st, b) = call(
+            &state,
+            Method::GET,
+            &format!("/v1/sessions/{session_id}"),
+            None,
+        )
+        .await;
+        if st == StatusCode::OK && b["snapshot"]["lifecycle"].as_str() == Some("waiting_input") {
+            srev3 = b["snapshot"]["revision"].as_u64().unwrap();
+            trev3 = b["snapshot"]["pending"]["expected_turn_revision"]
+                .as_u64()
+                .unwrap();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(srev3 > 0);
+
+    // Retransmitting the already-rejected `client-q-rejected` with its original payload while
+    // the session is queueable under `ask` again MUST return 409 conflict, preserve `rejected`,
+    // and NOT enqueue an extra turn!
+    let (rej_replay_st, rej_replay_body) = call(
+        &state,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/queue"),
+        Some(serde_json::json!({
+            "queue_id": "client-q-rejected",
+            "prompt": "must stay rejected",
+            "expected_permission_mode": "ask",
+        })),
+    )
+    .await;
+    assert_eq!(rej_replay_st, StatusCode::CONFLICT);
+    assert_eq!(rej_replay_body["error"]["type"].as_str(), Some("conflict"));
+    let (rej_get_st, rej_get_body) = call(
+        &state,
+        Method::GET,
+        &format!("/v1/sessions/{session_id}/queue/client-q-rejected"),
+        None,
+    )
+    .await;
+    assert_eq!(rej_get_st, StatusCode::OK);
+    assert_eq!(rej_get_body["status"].as_str(), Some("rejected"));
+
+    let (in3_st, _) = call(
+        &state,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/input"),
+        Some(serde_json::json!({
+            "expected_session_revision": srev3,
+            "expected_turn_revision": trev3,
+            "request_id": "req-q-3",
+            "value": "done",
+        })),
+    )
+    .await;
+    assert_eq!(in3_st, StatusCode::OK);
+    for _ in 0..200 {
+        let (st, b) = call(
+            &state,
+            Method::GET,
+            &format!("/v1/sessions/{session_id}"),
+            None,
+        )
+        .await;
+        if st == StatusCode::OK && b["snapshot"]["lifecycle"].as_str() == Some("ready") {
+            assert_eq!(
+                b["snapshot"]["turns"].as_array().unwrap().len(),
+                3,
+                "retransmitted rejected queue_id must not create a 4th turn"
+            );
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }

@@ -264,6 +264,8 @@ pub enum SessionRuntimeError {
     InvalidState,
     #[error("session input mailbox is full")]
     MailboxFull,
+    #[error("queued follow-up already settled as {0:?}")]
+    QueueItemSettled(QueuedFollowUpStatus),
     #[error("session effect: {0}")]
     Effect(String),
 }
@@ -314,10 +316,12 @@ pub use latte_core::QueuedFollowUpStatus;
 
 const SETTLED_QUEUE_HISTORY_CAPACITY: usize = 64;
 
+type QueuePayloadDigest = [u8; 32];
+
 #[derive(Default)]
 struct SessionQueueOutcomes {
-    draining: Option<(String, String)>,
-    settled: VecDeque<(String, String, QueuedFollowUpStatus)>,
+    draining: Option<(String, QueuePayloadDigest)>,
+    settled: VecDeque<(String, QueuePayloadDigest, QueuedFollowUpStatus)>,
 }
 
 /// Observer invoked whenever a queued follow-up item leaves the pending queue
@@ -338,14 +342,26 @@ where
 fn queue_payload_digest(
     prompt: &str,
     expected_permission_mode: Option<latte_core::PermissionMode>,
-) -> String {
-    serde_json::to_string(&(prompt, expected_permission_mode)).unwrap_or_default()
+) -> QueuePayloadDigest {
+    use sha2::{Digest as _, Sha256};
+
+    let mode_tag: u8 = match expected_permission_mode {
+        None => 0,
+        Some(latte_core::PermissionMode::Ask) => 1,
+        Some(latte_core::PermissionMode::AutoEdit) => 2,
+        Some(latte_core::PermissionMode::FullAuto) => 3,
+    };
+    let mut hasher = Sha256::new();
+    hasher.update([mode_tag]);
+    hasher.update((prompt.len() as u64).to_le_bytes());
+    hasher.update(prompt.as_bytes());
+    hasher.finalize().into()
 }
 
 fn push_settled_queue_outcome(
     outcomes: &mut SessionQueueOutcomes,
     queue_id: String,
-    digest: String,
+    digest: QueuePayloadDigest,
     status: QueuedFollowUpStatus,
 ) {
     if outcomes.settled.len() >= SETTLED_QUEUE_HISTORY_CAPACITY {
@@ -396,7 +412,7 @@ fn record_discarded_items(
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct QueuedFollowUp {
     queue_id: String,
-    digest: String,
+    digest: QueuePayloadDigest,
     prompt: String,
     expected_permission_mode: Option<latte_core::PermissionMode>,
 }
@@ -1211,12 +1227,9 @@ impl SessionRuntimeService {
                 .as_ref()
                 .is_some_and(|(id, _)| id == queue_id)
             {
-                outcomes
-                    .draining
-                    .take()
-                    .map_or_else(String::new, |(_, d)| d)
+                outcomes.draining.take().map_or([0_u8; 32], |(_, d)| d)
             } else {
-                String::new()
+                [0_u8; 32]
             };
             push_settled_queue_outcome(outcomes, queue_id.to_owned(), digest, status);
         }
@@ -2002,14 +2015,6 @@ impl SessionRuntimeService {
             return Err(SessionRuntimeError::MailboxFull);
         }
         let queue_id = explicit_id.unwrap_or_else(|| Uuid::now_v7().to_string());
-        if let Some(outcomes) = self
-            .queue_outcomes
-            .lock()
-            .expect("queue outcomes mutex poisoned")
-            .get_mut(&session_id)
-        {
-            outcomes.settled.retain(|(id, _, _)| id != &queue_id);
-        }
         mailbox.push_back(QueuedFollowUp {
             queue_id: queue_id.clone(),
             digest,
@@ -2027,15 +2032,15 @@ impl SessionRuntimeService {
         mailboxes: &HashMap<SessionId, VecDeque<QueuedFollowUp>>,
         session_id: SessionId,
         qid: &str,
-        digest: &str,
+        digest: &QueuePayloadDigest,
     ) -> Result<Option<QueuedFollowUpReceipt>, SessionRuntimeError> {
         if let Some((idx, existing_digest)) = mailboxes.get(&session_id).and_then(|mb| {
             mb.iter()
                 .enumerate()
                 .find(|(_, item)| item.queue_id == qid)
-                .map(|(idx, item)| (idx, item.digest.clone()))
+                .map(|(idx, item)| (idx, item.digest))
         }) {
-            if existing_digest != digest {
+            if existing_digest != *digest {
                 return Err(SessionRuntimeError::Storage(
                     latte_engine::StorageError::SessionCommandReplayMismatch,
                 ));
@@ -2073,12 +2078,16 @@ impl SessionRuntimeService {
                     latte_engine::StorageError::SessionCommandReplayMismatch,
                 ));
             }
-            if matches!(status, QueuedFollowUpStatus::Dispatched { .. }) {
-                return Ok(Some(QueuedFollowUpReceipt {
+            return match status {
+                QueuedFollowUpStatus::Dispatched { .. } => Ok(Some(QueuedFollowUpReceipt {
                     queue_id: qid.to_owned(),
                     position: 0,
-                }));
-            }
+                })),
+                QueuedFollowUpStatus::Rejected { .. } | QueuedFollowUpStatus::Discarded => {
+                    Err(SessionRuntimeError::QueueItemSettled(*status))
+                }
+                QueuedFollowUpStatus::Queued | QueuedFollowUpStatus::Expired => Ok(None),
+            };
         }
         Ok(None)
     }
@@ -2211,7 +2220,7 @@ impl SessionRuntimeService {
                         .expect("queue outcomes mutex poisoned")
                         .entry(snapshot.session_id)
                         .or_default()
-                        .draining = Some((prompt.queue_id.clone(), prompt.digest.clone()));
+                        .draining = Some((prompt.queue_id.clone(), prompt.digest));
                     DrainOutcome::Prompt(prompt)
                 } else if snapshot.lifecycle.accepts_follow_up() {
                     mailboxes.remove(&snapshot.session_id);
@@ -16892,6 +16901,61 @@ mod tests {
             | latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
         };
         assert_eq!(parked4.lifecycle, SessionLifecycle::WaitingInput);
+        // Even if permission mode returns to Ask while a new turn is active, retransmitting
+        // the already-rejected `first_receipt.queue_id` with its original payload must NOT
+        // overwrite its `Rejected` outcome or re-enqueue it!
+        let restored_ask = service
+            .set_permission_mode_versioned(
+                session_id,
+                latte_core::PermissionMode::Ask,
+                Some(parked4.permission_mode_version),
+            )
+            .unwrap();
+        assert_eq!(
+            restored_ask.permission_mode,
+            latte_core::PermissionMode::Ask
+        );
+        assert!(matches!(
+            service.queue_follow_up_with_id(
+                session_id,
+                Some(first_receipt.queue_id.clone()),
+                "item A must not start under FullAuto".into(),
+                Some(latte_core::PermissionMode::Ask),
+            ),
+            Err(SessionRuntimeError::QueueItemSettled(
+                QueuedFollowUpStatus::Rejected {
+                    expected_permission_mode: latte_core::PermissionMode::Ask,
+                    actual_permission_mode: latte_core::PermissionMode::FullAuto,
+                }
+            ))
+        ));
+        assert_eq!(
+            service.queued_follow_up_status(session_id, &first_receipt.queue_id),
+            QueuedFollowUpStatus::Rejected {
+                expected_permission_mode: latte_core::PermissionMode::Ask,
+                actual_permission_mode: latte_core::PermissionMode::FullAuto,
+            }
+        );
+        assert!(
+            service
+                .mailboxes
+                .lock()
+                .unwrap()
+                .get(&session_id)
+                .unwrap()
+                .is_empty()
+        );
+        let back_to_auto = service
+            .set_permission_mode_versioned(
+                session_id,
+                latte_core::PermissionMode::FullAuto,
+                Some(restored_ask.permission_mode_version),
+            )
+            .unwrap();
+        assert_eq!(
+            back_to_auto.permission_mode,
+            latte_core::PermissionMode::FullAuto
+        );
         let cancel_receipt = service
             .queue_follow_up_with_expected_mode(
                 session_id,
@@ -16959,8 +17023,14 @@ mod tests {
                 "queued behind turn 4 before peer cancel".into(),
                 Some(latte_core::PermissionMode::FullAuto),
             ),
-            Err(SessionRuntimeError::InvalidState)
+            Err(SessionRuntimeError::QueueItemSettled(
+                QueuedFollowUpStatus::Discarded
+            ))
         ));
+        assert_eq!(
+            service.queued_follow_up_status(session_id, &cancel_receipt.queue_id),
+            QueuedFollowUpStatus::Discarded
+        );
 
         // Dispatched `second_receipt.queue_id` replays idempotently at `position == 0`
         // and rejects mismatched payloads even after the session is no longer running.

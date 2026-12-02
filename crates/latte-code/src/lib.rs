@@ -1392,8 +1392,6 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
             SessionId,
             u64,
         >::new()));
-    let uncertain_queue_ids: UncertainQueueMap =
-        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let (perm_settled_tx, perm_settled_rx) =
         tokio::sync::watch::channel(std::collections::HashMap::<SessionId, u64>::new());
     let (perm_mode_tx, mut perm_mode_rx) = tokio::sync::mpsc::unbounded_channel::<(
@@ -1571,16 +1569,17 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                     session_id,
                     expected_session_revision,
                     expected_permission_mode,
+                    uncertain_queue_id,
                     prompt,
                 } => {
                     spawn_tui_follow_up_action(
                         server_handle.clone(),
                         feedback_tx.clone(),
-                        std::sync::Arc::clone(&uncertain_queue_ids),
                         submission_id,
                         session_id,
                         expected_session_revision,
                         expected_permission_mode,
+                        uncertain_queue_id,
                         prompt,
                     );
                 }
@@ -1594,7 +1593,6 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                     spawn_tui_queue_follow_up_action(
                         server_handle.clone(),
                         feedback_tx.clone(),
-                        std::sync::Arc::clone(&uncertain_queue_ids),
                         submission_id,
                         queue_id,
                         session_id,
@@ -1605,13 +1603,14 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                 SessionUiAction::CheckQueuedFollowUp {
                     session_id,
                     queue_id,
+                    include_queued,
                 } => {
                     spawn_tui_check_queued_follow_up_action(
                         server_handle.clone(),
                         feedback_tx.clone(),
-                        std::sync::Arc::clone(&uncertain_queue_ids),
                         session_id,
                         queue_id,
+                        include_queued,
                     );
                 }
                 SessionUiAction::Cancel { session_id } => {
@@ -1857,46 +1856,24 @@ fn spawn_tui_compact_action(
     });
 }
 
-type UncertainQueueMap =
-    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<SessionId, (String, String)>>>;
-
-fn clear_uncertain_queue_id(map: &UncertainQueueMap, session_id: SessionId) {
-    map.lock()
-        .expect("uncertain queue map lock")
-        .remove(&session_id);
-}
-
 #[allow(clippy::too_many_arguments)]
 fn spawn_tui_follow_up_action(
     handle: server_client::ServerHandle,
     feedback: std::sync::mpsc::Sender<latte_tui::session::SessionUiFeedback>,
-    uncertain_queue_ids: UncertainQueueMap,
     submission_id: u64,
     session_id: SessionId,
     expected_session_revision: u64,
     expected_permission_mode: Option<latte_core::PermissionMode>,
+    uncertain_queue_id: Option<String>,
     prompt: String,
 ) {
     tokio::spawn(async move {
-        let matching_qid = {
-            let mut guard = uncertain_queue_ids
-                .lock()
-                .expect("uncertain queue map lock");
-            match guard.get(&session_id) {
-                Some((saved_prompt, qid)) if *saved_prompt == prompt => Some(qid.clone()),
-                _ => {
-                    guard.remove(&session_id);
-                    None
-                }
-            }
-        };
-        if let Some(qid) = matching_qid {
+        if let Some(qid) = uncertain_queue_id {
             match handle.queued_follow_up_status(&session_id, &qid).await {
                 Ok(
                     status @ (latte_core::QueuedFollowUpStatus::Queued
                     | latte_core::QueuedFollowUpStatus::Dispatched { .. }),
                 ) => {
-                    clear_uncertain_queue_id(&uncertain_queue_ids, session_id);
                     let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_accepted(
                         submission_id,
                         Some(qid.clone()),
@@ -1906,10 +1883,8 @@ fn spawn_tui_follow_up_action(
                     ));
                     return;
                 }
-                Ok(_) => clear_uncertain_queue_id(&uncertain_queue_ids, session_id),
-                Err(error) if error.is_certified_rejection() => {
-                    clear_uncertain_queue_id(&uncertain_queue_ids, session_id);
-                }
+                Ok(_) => {}
+                Err(error) if error.is_certified_rejection() => {}
                 Err(error) => {
                     let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_uncertain(
                         submission_id,
@@ -1940,11 +1915,9 @@ fn spawn_tui_follow_up_action(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn spawn_tui_queue_follow_up_action(
     handle: server_client::ServerHandle,
     feedback: std::sync::mpsc::Sender<latte_tui::session::SessionUiFeedback>,
-    uncertain_queue_ids: UncertainQueueMap,
     submission_id: u64,
     queue_id: String,
     session_id: SessionId,
@@ -1962,7 +1935,6 @@ fn spawn_tui_queue_follow_up_action(
             .await
         {
             Ok((accepted_id, position)) => {
-                clear_uncertain_queue_id(&uncertain_queue_ids, session_id);
                 let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_accepted(
                     submission_id,
                     accepted_id.clone(),
@@ -1982,7 +1954,44 @@ fn spawn_tui_queue_follow_up_action(
                 }
             }
             Err(error) if error.is_certified_rejection() => {
-                clear_uncertain_queue_id(&uncertain_queue_ids, session_id);
+                if matches!(
+                    error,
+                    server_client::ClientError::Conflict(_)
+                        | server_client::ClientError::IdempotencyMismatch(_)
+                ) {
+                    match handle.queued_follow_up_status(&session_id, &queue_id).await {
+                        Ok(status)
+                            if !matches!(status, latte_core::QueuedFollowUpStatus::Expired) =>
+                        {
+                            let _ = feedback.send(
+                                latte_tui::session::SessionUiFeedback::queue_accepted(
+                                    submission_id,
+                                    Some(queue_id.clone()),
+                                ),
+                            );
+                            let _ =
+                                feedback.send(latte_tui::session::SessionUiFeedback::queue_status(
+                                    session_id, queue_id, status,
+                                ));
+                            return;
+                        }
+                        Err(probe_err)
+                            if matches!(
+                                error,
+                                server_client::ClientError::IdempotencyMismatch(_)
+                            ) && !probe_err.is_certified_rejection() =>
+                        {
+                            let _ = feedback.send(
+                                latte_tui::session::SessionUiFeedback::queue_uncertain(
+                                    submission_id,
+                                    probe_err.to_string(),
+                                ),
+                            );
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 let _ = feedback.send(latte_tui::session::SessionUiFeedback::submission(
                     submission_id,
                     Err(error.to_string()),
@@ -1992,7 +2001,6 @@ fn spawn_tui_queue_follow_up_action(
                 if let Ok(status) = handle.queued_follow_up_status(&session_id, &queue_id).await
                     && !matches!(status, latte_core::QueuedFollowUpStatus::Expired)
                 {
-                    clear_uncertain_queue_id(&uncertain_queue_ids, session_id);
                     let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_accepted(
                         submission_id,
                         Some(queue_id.clone()),
@@ -2002,10 +2010,6 @@ fn spawn_tui_queue_follow_up_action(
                     ));
                     return;
                 }
-                uncertain_queue_ids
-                    .lock()
-                    .expect("uncertain queue map lock")
-                    .insert(session_id, (prompt, queue_id));
                 let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_uncertain(
                     submission_id,
                     error.to_string(),
@@ -2018,25 +2022,13 @@ fn spawn_tui_queue_follow_up_action(
 fn spawn_tui_check_queued_follow_up_action(
     handle: server_client::ServerHandle,
     feedback: std::sync::mpsc::Sender<latte_tui::session::SessionUiFeedback>,
-    uncertain_queue_ids: UncertainQueueMap,
     session_id: SessionId,
     queue_id: String,
+    include_queued: bool,
 ) {
     tokio::spawn(async move {
         if let Ok(status) = handle.queued_follow_up_status(&session_id, &queue_id).await {
-            let was_uncertain = {
-                let mut guard = uncertain_queue_ids
-                    .lock()
-                    .expect("uncertain queue map lock");
-                let matched = guard
-                    .get(&session_id)
-                    .is_some_and(|(_, saved_qid)| saved_qid == &queue_id);
-                if matched && !matches!(status, latte_core::QueuedFollowUpStatus::Expired) {
-                    guard.remove(&session_id);
-                }
-                matched
-            };
-            let forward = if was_uncertain {
+            let forward = if include_queued {
                 !matches!(status, latte_core::QueuedFollowUpStatus::Expired)
             } else {
                 !matches!(status, latte_core::QueuedFollowUpStatus::Queued)
@@ -5970,13 +5962,10 @@ mod tests {
             &mut v1_model,
             SessionUiInput::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         );
-        let uncertain_map: super::UncertainQueueMap =
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let (v1_tx, v1_rx) = std::sync::mpsc::channel();
         super::spawn_tui_queue_follow_up_action(
             v1_client.handle(),
             v1_tx,
-            std::sync::Arc::clone(&uncertain_map),
             1,
             "tui-q-v1-1".into(),
             session_id,
@@ -6054,7 +6043,6 @@ mod tests {
         super::spawn_tui_queue_follow_up_action(
             v2_client.handle(),
             v2_tx.clone(),
-            std::sync::Arc::clone(&uncertain_map),
             2,
             "q-v2".into(),
             session_id,
@@ -6076,16 +6064,31 @@ mod tests {
         super::spawn_tui_check_queued_follow_up_action(
             v2_client.handle(),
             v2_tx.clone(),
-            std::sync::Arc::clone(&uncertain_map),
             session_id,
             "q-queued".into(),
+            false,
         );
         super::spawn_tui_check_queued_follow_up_action(
             v2_client.handle(),
             v2_tx.clone(),
-            std::sync::Arc::clone(&uncertain_map),
+            session_id,
+            "q-queued".into(),
+            true,
+        );
+        assert_eq!(
+            v2_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_status(
+                session_id,
+                "q-queued".into(),
+                latte_core::QueuedFollowUpStatus::Queued,
+            )
+        );
+        super::spawn_tui_check_queued_follow_up_action(
+            v2_client.handle(),
+            v2_tx.clone(),
             session_id,
             "q-disp".into(),
+            false,
         );
         assert_eq!(
             v2_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -6100,9 +6103,9 @@ mod tests {
         super::spawn_tui_check_queued_follow_up_action(
             v2_client.handle(),
             v2_tx,
-            std::sync::Arc::clone(&uncertain_map),
             session_id,
             "q-disc".into(),
+            false,
         );
         assert_eq!(
             v2_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -6113,19 +6116,32 @@ mod tests {
             )
         );
 
-        let (conflict_url, _conflict_server) = start_session_mock_server(|_method, _path| {
-            (
-                409,
-                "application/json".into(),
-                r#"{"error":{"type":"conflict","message":"mode mismatch"}}"#.into(),
-            )
+        let (conflict_url, _conflict_server) = start_session_mock_server(|method, path| {
+            if method == "GET" && path.ends_with("/queue/q-conflict") {
+                (
+                    200,
+                    "application/json".into(),
+                    r#"{"queue_id":"q-conflict","status":"expired"}"#.into(),
+                )
+            } else if method == "GET" && path.ends_with("/queue/q-settled-disc") {
+                (
+                    200,
+                    "application/json".into(),
+                    r#"{"queue_id":"q-settled-disc","status":"discarded"}"#.into(),
+                )
+            } else {
+                (
+                    409,
+                    "application/json".into(),
+                    r#"{"error":{"type":"conflict","message":"mode mismatch"}}"#.into(),
+                )
+            }
         });
         let conflict_client = crate::server_client::ServerClient::new(conflict_url, "token".into());
         let (c_tx, c_rx) = std::sync::mpsc::channel();
         super::spawn_tui_queue_follow_up_action(
             conflict_client.handle(),
-            c_tx,
-            std::sync::Arc::clone(&uncertain_map),
+            c_tx.clone(),
             3,
             "q-conflict".into(),
             session_id,
@@ -6137,12 +6153,34 @@ mod tests {
             SessionUiFeedback::SubmissionResult { submission_id: 3, result: Err(err) }
                 if err.contains("mode mismatch")
         ));
+        super::spawn_tui_queue_follow_up_action(
+            conflict_client.handle(),
+            c_tx,
+            30,
+            "q-settled-disc".into(),
+            session_id,
+            Some(latte_core::PermissionMode::Ask),
+            "settled discarded".into(),
+        );
+        assert_eq!(
+            c_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_accepted(30, Some("q-settled-disc".into()))
+        );
+        assert_eq!(
+            c_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_status(
+                session_id,
+                "q-settled-disc".into(),
+                latte_core::QueuedFollowUpStatus::Discarded,
+            )
+        );
 
         // 3. Lost HTTP 202 recovery:
         //    (a) POST /queue returns 502 after server accepted, immediate GET /queue/{id} recovers `Dispatched`;
-        //    (b) Both POST /queue and GET /queue/{id} fail -> emits `QueueUncertain` and records `queue_id`;
-        //    (c) Subsequent `spawn_tui_follow_up_action` with the same prompt checks `GET /queue/{id}`,
-        //        discovers `Dispatched`, and avoids calling `POST /turns` (zero duplicate execution)!
+        //    (b) Both POST /queue and GET /queue/{id} fail -> emits `QueueUncertain`;
+        //    (c) Subsequent `spawn_tui_follow_up_action` with `uncertain_queue_id` checks `GET /queue/{id}`:
+        //        - when probe fails again -> emits `QueueUncertain` without calling `POST /follow-up`;
+        //        - when probe recovers `Dispatched` -> reconciles without calling `POST /follow-up`!
         let follow_up_posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let follow_up_posts_srv = std::sync::Arc::clone(&follow_up_posts);
         let probe_available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -6171,12 +6209,12 @@ mod tests {
                         r#"{"error":{"type":"unavailable","message":"probe down"}}"#.into(),
                     )
                 }
-            } else if method == "POST" && path.ends_with("/turns") {
+            } else if method == "POST" && path.ends_with("/follow-up") {
                 follow_up_posts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 (
                     202,
                     "application/json".into(),
-                    r#"{"session_id":"ok"}"#.into(),
+                    r#"{"accepted_revision":3,"workspace_id":"ws"}"#.into(),
                 )
             } else {
                 (404, "application/json".into(), "{}".into())
@@ -6188,7 +6226,6 @@ mod tests {
         super::spawn_tui_queue_follow_up_action(
             lost_client.handle(),
             l_tx.clone(),
-            std::sync::Arc::clone(&uncertain_map),
             4,
             "q-lost-1".into(),
             session_id,
@@ -6214,7 +6251,6 @@ mod tests {
         super::spawn_tui_queue_follow_up_action(
             lost_client.handle(),
             l_tx.clone(),
-            std::sync::Arc::clone(&uncertain_map),
             5,
             "q-lost-2".into(),
             session_id,
@@ -6228,22 +6264,40 @@ mod tests {
                 ..
             }
         ));
-        // (c) Session is now Ready, probe recovers -> `spawn_tui_follow_up_action` reconciles `q-lost-2`
-        //     without posting a duplicate `/turns` request!
-        probe_available.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Ready retry while probe is STILL down -> emits `QueueUncertain` and never calls `/follow-up`.
         super::spawn_tui_follow_up_action(
             lost_client.handle(),
-            l_tx,
-            std::sync::Arc::clone(&uncertain_map),
+            l_tx.clone(),
             6,
             session_id,
             2,
             Some(latte_core::PermissionMode::Ask),
+            Some("q-lost-2".into()),
+            "retry when ready".into(),
+        );
+        assert!(matches!(
+            l_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::QueueUncertain {
+                submission_id: 6,
+                ..
+            }
+        ));
+        // (c) Probe recovers -> `spawn_tui_follow_up_action` reconciles `q-lost-2`
+        //     without posting a duplicate `/follow-up` request!
+        probe_available.store(true, std::sync::atomic::Ordering::SeqCst);
+        super::spawn_tui_follow_up_action(
+            lost_client.handle(),
+            l_tx,
+            7,
+            session_id,
+            2,
+            Some(latte_core::PermissionMode::Ask),
+            Some("q-lost-2".into()),
             "retry when ready".into(),
         );
         assert_eq!(
             l_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            SessionUiFeedback::queue_accepted(6, Some("q-lost-2".into()))
+            SessionUiFeedback::queue_accepted(7, Some("q-lost-2".into()))
         );
         assert_eq!(
             l_rx.recv_timeout(Duration::from_secs(5)).unwrap(),

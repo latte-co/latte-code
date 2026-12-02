@@ -5163,7 +5163,9 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
     let turn1_gate = ReplyGate::new();
     let turn4_gate = ReplyGate::new();
     let turn6_gate = ReplyGate::new();
+    let peer_gate = ReplyGate::new();
     let turn9_gate = ReplyGate::new();
+    let queued_cancel_gate = ReplyGate::new();
     let cancel_gate = ReplyGate::new();
     let provider = ScriptedProvider::start([
         ProviderReply::completion(&format!("turn 1 answer {}", "y".repeat(700))).gated(&turn1_gate),
@@ -5174,9 +5176,12 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
         ProviderReply::completion("turn 5 immediate recovery answer"),
         ProviderReply::completion("turn 6 answer").gated(&turn6_gate),
         ProviderReply::completion("turn 7 ran once on server"),
+        ProviderReply::completion("peer turn while ready answer").gated(&peer_gate),
         ProviderReply::completion("turn 8 final answer"),
         ProviderReply::completion("turn 9 answer").gated(&turn9_gate),
         ProviderReply::completion("turn 10 background status answer"),
+        ProviderReply::completion("turn 11a answer before queued cancel")
+            .gated(&queued_cancel_gate),
         ProviderReply::completion("turn 11 answer before cancel").gated(&cancel_gate),
     ]);
     let endpoint = provider.endpoint();
@@ -5197,10 +5202,13 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
     let drop_next_queue_202 = Arc::new(AtomicBool::new(false));
     let fail_queue_probes = Arc::new(AtomicBool::new(false));
     let drop_sse_stream = Arc::new(AtomicBool::new(false));
+    let captured_session: Arc<std::sync::Mutex<Option<(u16, String, String)>>> =
+        Arc::new(std::sync::Mutex::new(None));
     let proxy_stop_bg = Arc::clone(&proxy_stop);
     let drop_bg = Arc::clone(&drop_next_queue_202);
     let fail_probes_bg = Arc::clone(&fail_queue_probes);
     let drop_sse_bg = Arc::clone(&drop_sse_stream);
+    let captured_bg = Arc::clone(&captured_session);
     let proxy_thread = std::thread::spawn(move || {
         while !proxy_stop_bg.load(Ordering::Acquire) {
             let Ok((mut client, _)) = proxy_listener.accept() else {
@@ -5212,6 +5220,7 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
             let drop_flag = Arc::clone(&drop_bg);
             let fail_probes_flag = Arc::clone(&fail_probes_bg);
             let drop_sse_flag = Arc::clone(&drop_sse_bg);
+            let captured_slot = Arc::clone(&captured_bg);
             let _ = std::thread::spawn(move || {
                 let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut raw = Vec::with_capacity(4096);
@@ -5279,6 +5288,18 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
                         };
                         (p, target.to_owned())
                     };
+                if let Some(rest) = path.strip_prefix("/v1/sessions/") {
+                    let sid = rest.split('/').next().unwrap_or_default();
+                    if !sid.is_empty()
+                        && let Some(auth) = hdr_str.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("authorization")
+                                .then(|| v.trim().to_owned())
+                        })
+                    {
+                        *captured_slot.lock().unwrap() = Some((target_port, auth, sid.to_owned()));
+                    }
+                }
                 if method == "GET"
                     && path.contains("/queue/")
                     && fail_probes_flag.load(Ordering::SeqCst)
@@ -5535,8 +5556,8 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
         "Complete",
         Duration::from_secs(10)
     ));
-    // Pressing Enter while probes are STILL failing keeps `uncertain_queue_ids` fail-closed
-    // without calling `follow_up` (`spawn_tui_follow_up_action` -> `Err` -> `queue_uncertain`).
+    // Pressing Enter while probes are STILL failing keeps `uncertain_queue_retry` intact
+    // (`spawn_tui_follow_up_action` -> `Err` -> `queue_uncertain`).
     let before_flaky_enter = pty.output().len();
     pty.write(b"\r");
     assert!(pty.wait_for_growth(before_flaky_enter, Duration::from_secs(5)));
@@ -5548,9 +5569,72 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
         Duration::from_secs(10)
     ));
     assert_eq!(provider.requests().len(), 8);
+    // Finding #1 regression: BEFORE the user presses Enter again, a peer client starts a new turn
+    // so the session transitions `Ready -> Running`. Pressing Enter while `Running` must STILL
+    // reuse the original `queue_id` and reconcile against turn 7 without executing it twice!
+    let (srv_port, srv_auth, srv_sid) = captured_session
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("captured embedded server session");
+    let peer_rev = {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", srv_port)).unwrap();
+        write!(
+            s,
+            "GET /v1/sessions/{srv_sid} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {srv_auth}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let json_str = resp.split_once("\r\n\r\n").unwrap().1;
+        let v: serde_json::Value = serde_json::from_str(json_str).unwrap();
+        v["snapshot"]["revision"].as_u64().unwrap()
+    };
+    {
+        let peer_cid = "01900000-0000-7000-8000-000000009991";
+        let peer_body = serde_json::json!({
+            "command_id": peer_cid,
+            "prompt": "peer turn while ready",
+            "expected_session_revision": peer_rev,
+        })
+        .to_string();
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", srv_port)).unwrap();
+        write!(
+            s,
+            "POST /v1/sessions/{srv_sid}/follow-up HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {srv_auth}\r\nIdempotency-Key: {peer_cid}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{peer_body}",
+            peer_body.len()
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 202"),
+            "peer follow-up failed: {resp}"
+        );
+    }
+    assert!(provider.wait_for_calls(9, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Running",
+        Duration::from_secs(10)
+    ));
     fail_queue_probes.store(false, Ordering::SeqCst);
-    // Pressing Enter once probes recover reconciles against turn 7 without a 9th call!
+    // Pressing Enter while `Running` reuses the preserved `queue_id`, replays `position == 0`,
+    // and reconciles turn 7 without enqueuing a duplicate item behind the peer turn!
     pty.write(b"\r");
+    assert!(wait_until(Duration::from_secs(10), || {
+        !pty_screen_text(&pty.output(), 28, 120).contains("Queue delivery uncertain")
+    }));
+    peer_gate.release();
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "peer turn while ready answer",
+        Duration::from_secs(10)
+    ));
     assert!(wait_for_screen_text(
         &pty,
         28,
@@ -5558,10 +5642,14 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
         "Ready for follow-up",
         Duration::from_secs(10)
     ));
-    assert_eq!(provider.requests().len(), 8);
-    // Subsequent fresh prompt runs cleanly as call #9!
+    assert_eq!(
+        provider.requests().len(),
+        9,
+        "turn 7 prompt must NOT execute a second time after Ready -> Running retry"
+    );
+    // Subsequent fresh prompt runs cleanly as call #10!
     pty.write(b"turn 8 final confirmation\r");
-    assert!(provider.wait_for_calls(9, Duration::from_secs(10)));
+    assert!(provider.wait_for_calls(10, Duration::from_secs(10)));
     assert!(wait_for_screen_text(
         &pty,
         28,
@@ -5578,10 +5666,11 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
     ));
 
     // 5. Background SSE resync while `uncertain_queue_retry` is waiting in composer:
-    //    (a) `Queued` clears the uncertain draft via `reconcile_uncertain_queue_retry_status`;
-    //    (b) `Discarded` after `/cancel` updates the notice and keeps the draft for editing!
+    //    (a) `Queued` promotes back to tracked pending submission and runs cleanly;
+    //    (b) `Queued` followed by cancellation (`Discarded`) restores the original prompt to composer;
+    //    (c) Direct `Discarded` while still uncertain updates notice and preserves draft!
     pty.write(b"start turn 9\r");
-    assert!(provider.wait_for_calls(10, Duration::from_secs(10)));
+    assert!(provider.wait_for_calls(11, Duration::from_secs(10)));
     assert!(wait_for_screen_text(
         &pty,
         28,
@@ -5605,7 +5694,7 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
         !pty_screen_text(&pty.output(), 28, 120).contains("Queue delivery uncertain")
     }));
     turn9_gate.release();
-    assert!(provider.wait_for_calls(11, Duration::from_secs(10)));
+    assert!(provider.wait_for_calls(12, Duration::from_secs(10)));
     assert!(wait_for_screen_text(
         &pty,
         28,
@@ -5621,8 +5710,69 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
         Duration::from_secs(10)
     ));
 
+    // (b) Finding #2 regression: background probe observes `Queued` (clearing composer), then
+    //     cancellation discards the queued item -> original prompt MUST return to composer!
+    pty.write(b"start turn 11a\r");
+    assert!(provider.wait_for_calls(13, Duration::from_secs(10)));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Running",
+        Duration::from_secs(5)
+    ));
+    fail_queue_probes.store(true, Ordering::SeqCst);
+    drop_next_queue_202.store(true, Ordering::SeqCst);
+    pty.write(b"turn 11b restored after queued cancel\r");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Queue delivery uncertain",
+        Duration::from_secs(10)
+    ));
+    fail_queue_probes.store(false, Ordering::SeqCst);
+    drop_sse_stream.store(true, Ordering::SeqCst);
+    assert!(wait_until(Duration::from_secs(10), || {
+        let screen = pty_screen_text(&pty.output(), 28, 120);
+        !screen.contains("Queue delivery uncertain")
+            && !screen.contains("turn 11b restored after queued cancel")
+    }));
+    pty.write(CTRL_C);
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "1 queued follow-up prompt(s) were discarded",
+        Duration::from_secs(10)
+    ));
+    queued_cancel_gate.release();
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Active turn ended before queued follow-up could run; prompt restored",
+        Duration::from_secs(10)
+    ));
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "turn 11b restored after queued cancel",
+        Duration::from_secs(10)
+    ));
+    // Clear restored draft and open `/new` session after terminal cancel before scenario (c).
+    pty.write(b"\x15/new\r");
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "New session draft",
+        Duration::from_secs(5)
+    ));
+
     pty.write(b"start turn 11\r");
-    assert!(provider.wait_for_calls(12, Duration::from_secs(10)));
+    assert!(provider.wait_for_calls(14, Duration::from_secs(10)));
     assert!(wait_for_screen_text(
         &pty,
         28,

@@ -1183,6 +1183,17 @@ async fn queue_follow_up(
                 },
             }),
         )),
+        Err(SessionRuntimeError::QueueItemSettled(status)) => {
+            let label = match status {
+                latte_core::QueuedFollowUpStatus::Rejected { .. } => "rejected",
+                latte_core::QueuedFollowUpStatus::Discarded => "discarded",
+                _ => "settled",
+            };
+            Err(conflict(
+                &format!("queue_id already settled as {label}"),
+                None,
+            ))
+        }
         Err(_) => Err(conflict("session is not accepting queued input", None)),
     }
 }
