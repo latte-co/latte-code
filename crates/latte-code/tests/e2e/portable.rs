@@ -16007,16 +16007,17 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
     let hang_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let hang_addr = hang_listener.local_addr().unwrap();
     let (hang_hit_tx, hang_hit_rx) = std::sync::mpsc::channel();
+    let (hang_done_tx, hang_done_rx) = std::sync::mpsc::channel();
     let _hang_thread = std::thread::spawn(move || {
         if let Ok((sock, _)) = hang_listener.accept() {
             let _ = hang_hit_tx.send(());
-            std::thread::sleep(std::time::Duration::from_secs(5));
+            let _ = hang_done_rx.recv_timeout(std::time::Duration::from_secs(30));
             drop(sock);
         }
     });
     let sweep_scen = Scenario::new();
     sweep_scen.write_config(&format!("http://{hang_addr}"), r#"["/bin/true"]"#);
-    let crash_srv = ServeChild::start_with_env(
+    let mut crash_srv = ServeChild::start_with_env(
         &sweep_scen,
         &[
             ("TEST_OPENAI_KEY", "k"),
@@ -16059,7 +16060,9 @@ fn final_binary_cross_process_permission_mode_reused_tool_ids_thinking_and_mater
     hang_hit_rx
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("provider socket must receive in-flight turn request");
+    let _ = crash_srv.child.kill();
     drop(crash_srv);
+    let _ = hang_done_tx.send(());
 
     let rec_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
