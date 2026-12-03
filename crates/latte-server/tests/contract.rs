@@ -1,13 +1,13 @@
-//! v1 HTTP+SSE API 契约测试（对应 docs/design/versioned-rpc-contract.md）。
+//! v1 HTTP+SSE API contract tests (corresponding to `docs/design/versioned-rpc-contract.md`).
 //!
-//! 这些测试把设计文档中的正式契约固化为可执行断言：
-//! - 每个端点的响应 JSON 字段集合（schema 快照），防止意外 breaking change；
-//! - 错误类型枚举完整性（六种 type 与状态码的一一对应）；
-//! - SSE 事件类型完整性；
-//! - 分页契约（cursor 不透明、limit=0 空页、next_cursor 终止语义）。
+//! These tests codify the formal contract from the design specification as executable assertions:
+//! - Response JSON field sets per endpoint (schema snapshots) to guard against accidental breaking changes;
+//! - Exhaustiveness of the error type enum (one-to-one mapping between the six `type` values and HTTP status codes);
+//! - Exhaustiveness of SSE event types;
+//! - Pagination contract (opaque cursors, `limit=0` empty page, `next_cursor` termination semantics).
 //!
-//! 与 `http.rs` 内联测试的区别：这里只走公开 API（`latte_server::http::router`
-//! + 公开 DTO），模拟真实客户端视角；内联测试覆盖内部分支与边界。
+//! Unlike the inline unit tests in `http.rs`, this suite exercises only the public API (`latte_server::http::router`
+//! + public DTOs) to mirror real client behavior; inline tests cover internal branches and edge cases.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -51,7 +51,7 @@ impl Provider for FakeProvider {
 
 const TOKEN: &str = "contract-token";
 
-/// 构造一个合法的、可通过 validate() 的 binding。
+/// Construct a valid binding that passes `validate()`.
 fn valid_binding() -> SessionProviderBinding {
     SessionProviderBinding {
         binding_version: 1,
@@ -224,7 +224,7 @@ async fn completed_session(state: &Arc<ServerState>, workspace_id: &str) -> (Str
     panic!("session did not reach a durable idle state");
 }
 
-/// 断言 JSON 对象的字段集合与期望完全一致（schema 快照）。
+/// Assert that a JSON object's key set matches `expected` exactly (schema snapshot).
 fn assert_keys(value: &Value, expected: &[&str]) {
     let object = value.as_object().expect("expected JSON object");
     let mut actual: Vec<&str> = object.keys().map(String::as_str).collect();
@@ -235,7 +235,7 @@ fn assert_keys(value: &Value, expected: &[&str]) {
 }
 
 // ---------------------------------------------------------------------------
-// 响应 schema 快照（设计文档 §3.3）
+// Response schema snapshots (design doc §3.3)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -275,7 +275,7 @@ async fn response_schema_snapshots() {
     assert_keys(&body, &["session_id", "accepted_revision"]);
     let session_id = body["session_id"].as_str().unwrap().to_string();
 
-    // 等待 session durable，避免后续断言竞态。
+    // Wait until the session reaches a durable ready state to avoid assertion races.
     for _ in 0..200 {
         let (status, body) = call(
             &state,
@@ -290,7 +290,7 @@ async fn response_schema_snapshots() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
-    // SessionResponse（GET /v1/sessions/{id}）
+    // SessionResponse (GET /v1/sessions/{id})
     let (status, body) = call(
         &state,
         Method::GET,
@@ -335,7 +335,7 @@ async fn response_schema_snapshots() {
     assert_keys(&body, &["accepted_revision", "workspace_id"]);
     assert_eq!(body["workspace_id"].as_str(), Some(workspace_id.as_str()));
 
-    // SessionListResponse（list / search / exact-title 同一信封）
+    // SessionListResponse (shared envelope across list / search / exact-title)
     for uri in [
         format!("/v1/workspaces/{workspace_id}/sessions"),
         format!("/v1/workspaces/{workspace_id}/sessions/search?q=hello"),
@@ -357,8 +357,8 @@ async fn response_schema_snapshots() {
     assert_eq!(status, StatusCode::OK);
     assert_keys(&body, &["bindings"]);
 
-    // QueueResponse：idle session 上 queue 返回 409（邮箱只在运行中接受排队），
-    // 两种结果的信封字段都在契约内。
+    // QueueResponse: queueing on an idle session returns 409 (the mailbox accepts queued items
+    // only while a turn is active); both envelopes are covered by the contract.
     let (status, body) = call(
         &state,
         Method::POST,
@@ -387,7 +387,7 @@ async fn response_schema_snapshots() {
 }
 
 // ---------------------------------------------------------------------------
-// 错误类型枚举完整性（设计文档 §4.1）
+// Error enum completeness (design doc §4.1)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -397,7 +397,7 @@ async fn error_enum_completeness() {
     let workspace_id = create_workspace(&state, &workspace.path().to_string_lossy()).await;
     let (session_id, revision) = completed_session(&state, &workspace_id).await;
 
-    // unauthorized（401）：无 token → 类型化错误信封。
+    // unauthorized (401): missing token -> typed error envelope.
     let response = router(state.clone())
         .oneshot(
             Request::builder()
@@ -420,7 +420,7 @@ async fn error_enum_completeness() {
         "401 body must carry a typed error envelope: {body}"
     );
 
-    // rejected（400）：JSON 语法错误 → 类型化错误信封。
+    // rejected (400): malformed JSON -> typed error envelope.
     let response = router(state.clone())
         .oneshot(
             Request::builder()
@@ -441,7 +441,7 @@ async fn error_enum_completeness() {
     assert_eq!(body["error"]["type"].as_str(), Some("rejected"));
     assert_keys(&body["error"], &["type", "message"]);
 
-    // not_found（404）：不存在的 session。
+    // not_found (404): nonexistent session.
     let (status, body) = call(
         &state,
         Method::GET,
@@ -452,7 +452,7 @@ async fn error_enum_completeness() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"]["type"].as_str(), Some("not_found"));
 
-    // conflict（409）：过期的 revision fence。
+    // conflict (409): stale revision fence.
     let (status, body) = call(
         &state,
         Method::POST,
@@ -470,7 +470,7 @@ async fn error_enum_completeness() {
         "conflict must carry current_revision: {body:?}"
     );
 
-    // idempotency_mismatch（422）：同一 Idempotency-Key 搭配不同 payload。
+    // idempotency_mismatch (422): same Idempotency-Key reused with a different payload.
     let key = uuid::Uuid::now_v7().to_string();
     let session_a = uuid::Uuid::now_v7().to_string();
     let _ = call_with_headers(
@@ -502,7 +502,7 @@ async fn error_enum_completeness() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "422: {body:?}");
     assert_eq!(body["error"]["type"].as_str(), Some("idempotency_mismatch"));
 
-    // failed（500）：workspace builder 失败。
+    // failed (500): workspace builder failure.
     let failing = failing_builder_state();
     let failing_workspace = tempfile::tempdir().unwrap();
     let (status, body) = call(
@@ -515,7 +515,7 @@ async fn error_enum_completeness() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "500: {body:?}");
     assert_eq!(body["error"]["type"].as_str(), Some("failed"));
 
-    // 错误信封形状恒定：只有 type/message，conflict 额外带 current_revision。
+    // Error envelope shape stays invariant: only type/message, plus current_revision on conflict.
     let (_, body) = call(
         &state,
         Method::GET,
@@ -527,12 +527,12 @@ async fn error_enum_completeness() {
 }
 
 // ---------------------------------------------------------------------------
-// SSE 事件类型完整性（设计文档 §5.2）
+// SSE event type completeness (design doc §5.2)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn sse_event_type_completeness() {
-    // ServerEvent 的 serde tag 必须固定为三个契约事件名。
+    // ServerEvent serde tags must remain pinned to the contract event names.
     let changed = serde_json::to_value(latte_server::http::ServerEvent::SessionChanged {
         session_id: "s".into(),
         session_revision: 1,
@@ -566,7 +566,7 @@ async fn sse_event_type_completeness() {
     let resync = serde_json::to_value(latte_server::http::ServerEvent::ResyncRequired).unwrap();
     assert_eq!(resync["type"].as_str(), Some("resync_required"));
 
-    // 端到端：创建 session 后，事件流必须出现 event: session_changed 帧。
+    // End-to-end: after creating a session, the event stream must emit an event: session_changed frame.
     let state = completing_state();
     let workspace = tempfile::tempdir().unwrap();
     let workspace_id = create_workspace(&state, &workspace.path().to_string_lossy()).await;
@@ -595,7 +595,7 @@ async fn sse_event_type_completeness() {
         "unexpected content-type {content_type}"
     );
 
-    // 在后台消费事件流，同时创建 session 触发 session_changed。
+    // Trigger session creation to emit session_changed, then drain the subscribed stream.
     let state_for_task = state.clone();
     let workspace_for_task = workspace_id.clone();
     let _ = completed_session(&state_for_task, &workspace_for_task).await;
@@ -618,7 +618,7 @@ async fn sse_event_type_completeness() {
 }
 
 // ---------------------------------------------------------------------------
-// 分页契约（设计文档 §6.2）
+// Pagination contract (design doc §6.2)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -627,14 +627,14 @@ async fn pagination_contract() {
     let workspace = tempfile::tempdir().unwrap();
     let workspace_id = create_workspace(&state, &workspace.path().to_string_lossy()).await;
 
-    // 创建 3 个 session。
+    // Create 3 sessions.
     let mut created = Vec::new();
     for _ in 0..3 {
         let (session_id, _) = completed_session(&state, &workspace_id).await;
         created.push(session_id);
     }
 
-    // limit=0 → 空页（不是错误）。
+    // limit=0 -> empty page (not an error).
     let (status, body) = call(
         &state,
         Method::GET,
@@ -646,7 +646,7 @@ async fn pagination_contract() {
     assert!(body["sessions"].as_array().unwrap().is_empty());
     assert!(body["next_cursor"].is_null());
 
-    // limit=2 → 第一页 2 条 + cursor；cursor 不透明（不含 session_id 等可解析字段）。
+    // limit=2 -> first page has 2 items + cursor; cursor is opaque (does not leak session_id).
     let (status, page1) = call(
         &state,
         Method::GET,
@@ -661,7 +661,7 @@ async fn pagination_contract() {
         assert!(!cursor.contains(id), "cursor must be opaque");
     }
 
-    // 第二页 1 条，next_cursor 为 null 表示终止。
+    // Second page has 1 item, with next_cursor == null signaling termination.
     let (status, page2) = call(
         &state,
         Method::GET,
@@ -673,7 +673,7 @@ async fn pagination_contract() {
     assert_eq!(page2["sessions"].as_array().unwrap().len(), 1);
     assert!(page2["next_cursor"].is_null());
 
-    // 非法 cursor → 400 rejected。
+    // Malformed cursor -> 400 rejected.
     let (status, body) = call(
         &state,
         Method::GET,
@@ -684,7 +684,7 @@ async fn pagination_contract() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"]["type"].as_str(), Some("rejected"));
 
-    // limit 超过 200 被截断为 200（不报错）。
+    // limit > 200 is clamped to 200 without failing.
     let (status, _) = call(
         &state,
         Method::GET,
@@ -696,7 +696,7 @@ async fn pagination_contract() {
 }
 
 // ---------------------------------------------------------------------------
-// Binding 类型化与持久化兼容（设计文档 §3.2 / §9）
+// Typed binding persistence compatibility (design doc §3.2 / §9)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -723,7 +723,7 @@ async fn typed_binding_round_trips_through_persistence() {
     assert_eq!(status, StatusCode::ACCEPTED, "create: {body:?}");
     let session_id = body["session_id"].as_str().unwrap().to_string();
 
-    // snapshot 中的 binding 必须与发送的一致（持久化 JSON 反序列化兼容）。
+    // The snapshot binding must round-trip identically through durable JSON persistence.
     for _ in 0..200 {
         let (status, body) = call(
             &state,

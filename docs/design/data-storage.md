@@ -1,55 +1,46 @@
-# 全局 Session 与数据存储设计
+# Global Session and Data Storage Design
 
-状态：**本地 Session 存储、当前 Workspace 管理与 JSONL ↔ SQLite 双向恢复已实现。**
+Status: **Local Session storage, current-Workspace management, and bidirectional JSONL ↔ SQLite recovery are implemented.**
 
-当前实现使用 `$LATTE_CODE_HOME`（默认 `$HOME/.latte/latte-code`）保存全局 SQLite
-控制状态和每 Session JSONL。Schema 11-15 注册稳定的 Project/Workspace Identity 与
-Session/Turn 控制表，Session Lease 继续分区；新建 Session 采用两阶段
-`materializing` 生命周期；JSONL 是 Transcript 读取权威，支持撕裂尾行修复、从孤立
-JSONL 重建 SQLite Catalog，以及基于 SQLite `effects` 已认证观察证据确定性补齐缺失的
-`ToolResult` 记录。旧工作区数据库可幂等导入且源文件字节不变。SQLite 的事务
-`conversation_outbox` 只保留尚未 fsync 到 JSONL 的已接受记录，同步成功后立即删除。
-当前 Workspace 内的发现、搜索、重命名和 Fork 已实现；跨 Workspace 发现仍是目标工作。
+The current implementation stores global SQLite control state and per-Session JSONL files under `$LATTE_CODE_HOME` (default `$HOME/.latte/latte-code`). Schemas 11-15 register stable Project/Workspace identities and Session/Turn control tables while keeping Session leases partitioned; newly created Sessions follow a two-phase `materializing` lifecycle; JSONL is the authoritative Transcript read source, supporting torn-tail line repair, rebuilding the SQLite Catalog from orphaned JSONL files, and deterministically backfilling missing `ToolResult` records from authenticated observation evidence in SQLite `effects`. Legacy workspace databases are imported idempotently while leaving source files byte-for-byte unchanged. SQLite's transactional `conversation_outbox` retains only accepted records not yet `fsync`ed to JSONL and deletes them immediately after synchronization succeeds. Discovery, search, rename, and fork within the current Workspace are implemented; cross-Workspace discovery remains target work.
 
-## 1. 已确定的决策
+## 1. Settled Decisions
 
-| 数据类型 | 权威存储 | 契约 |
+| Data Category | Authoritative Store | Contract |
 | --- | --- | --- |
-| Session 对话内容 | 全局、每 Session 一个 JSONL | 只追加 user、assistant、tool 与上下文记录。 |
-| Project、Workspace、Session 元数据 | 全局 SQLite | 当前 Workspace 发现与搜索、Provider Binding 和血缘。 |
-| Turn 与 Effect 控制状态 | 全局 SQLite | 事务化 Turn 状态、Effect、Permission、Lease、Checkpoint、Evidence 与去重。 |
-| Draft 与 Provider 运行时 | 进程内存 | 尚未接受的 Prompt、HTTP Stream、Retry、Cancellation、Delta 和原始 Provider Diagnostic。 |
-| Credential | 不持久化 | 只允许持久化非密钥的 Credential Reference 与 Generation。 |
+| Session conversation content | Global, one JSONL file per Session | Append-only `user`, `assistant`, `tool`, and context records. |
+| Project, Workspace, and Session metadata | Global SQLite | Current-Workspace discovery and search, Provider Binding, and lineage. |
+| Turn and Effect control state | Global SQLite | Transactional Turn state, Effects, Permissions, Leases, Checkpoints, Evidence, and deduplication. |
+| Draft and Provider runtime state | Process memory | Unaccepted prompts, HTTP streams, retries, cancellation, deltas, and raw Provider diagnostics. |
+| Credentials | Never persisted | Only non-secret Credential References and Generations may be persisted. |
 
-其他已确定决策：
+Additional settled decisions:
 
-- Session 和数据库状态绝不存放在 Workspace 目录下。
-- Session 文件按 Workspace 分桶，不按日期分层。
-- JSONL 是对话内容唯一的回放来源；SQLite 不复制 Transcript。
-- 不引入 Transcript Outbox，也不建立持久化的 Provider Attempt 表。
-- Prompt 一旦被接受，Provider 启动失败就是 Session 事实；只持久化有界、已脱敏的
-  Failure Card，绝不持久化 Credential 或原始 Provider Diagnostic。
-- Provider Streaming Delta 是瞬态数据；只有完整 Provider Outcome 才有资格持久化。
+- Session and database state are never stored inside a Workspace directory.
+- Session files are bucketed by Workspace, never partitioned by date hierarchy.
+- JSONL is the sole replay source for conversation content; SQLite does not duplicate the Transcript.
+- Neither a permanent Transcript Outbox nor a durable Provider Attempt table is introduced.
+- Once a prompt is accepted, a Provider startup failure is a Session fact; only a bounded, redacted Failure card is persisted, never Credentials or raw Provider diagnostics.
+- Provider streaming deltas are transient; only complete Provider outcomes qualify for persistence.
 
-## 2. 术语
+## 2. Terminology
 
-- **Project** 表示逻辑仓库身份，多个 Git Worktree 可以共享一个 Project。
-- **Workspace** 表示一个物理 Checkout 或非 Git 工作目录。
-- **Session** 表示一个用户可见的 Conversation，由 `SessionId` 标识。
-- **Turn** 表示一次用户提交及其 Provider/Tool Continuation Loop。（schema 15 改名前的类型/表名为 Run/`runs`。）
-- **Effect** 表示可能改变或观察外部状态、由 `latte-engine` 掌握权限的操作。
-- **Draft** 表示尚未通过本地校验并到达持久提交点、只存在于内存的新 Session 或
-  Follow-up。
+- **Project** represents logical repository identity; multiple Git worktrees may share one Project.
+- **Workspace** represents a physical checkout or non-Git working directory.
+- **Session** represents a user-visible conversation identified by `SessionId`.
+- **Turn** represents one user submission and its Provider/Tool continuation loop. (Prior to the schema 15 rename, the type and table were named `Run` / `runs`.)
+- **Effect** represents an operation governed by `latte-engine` that may mutate or observe external state.
+- **Draft** represents an in-memory-only new Session or follow-up that has not yet passed local validation and reached the durable commit point.
 
-## 3. 全局存储 Home
+## 3. Global Storage Home
 
-`LATTE_CODE_HOME` 可以覆盖产品数据 Home。默认值为：
+`LATTE_CODE_HOME` overrides the product data home. The default path is:
 
 ```text
 ~/.latte/latte-code/
 ```
 
-目标目录结构：
+Target directory layout:
 
 ```text
 ~/.latte/
@@ -64,37 +55,31 @@ JSONL 重建 SQLite Catalog，以及基于 SQLite `effects` 已认证观察证�
             └── <session-id>.jsonl
 ```
 
-Windows 通过解析出的用户 Home 使用同一套 Home 相对契约。应用不得在
-Workspace 中创建数据库或 Session 目录。
+Windows uses the same home-relative contract resolved against the user home directory. The application must never create databases or Session directories inside a Workspace.
 
-Workspace 配置仍可控制项目行为，但不能控制全局存储位置。Workspace 层的
-`database.path` 只为迁移兼容而继续接受，但会被忽略，绝不能重定向用户历史。
-只有进程环境或可信用户配置可以选择存储 Home。
+Workspace configuration may still govern project behavior, but cannot control the global storage location. Workspace-level `database.path` continues to be accepted strictly for migration compatibility, is ignored for active storage, and must never redirect user history. Only the process environment or trusted user configuration may select the storage home.
 
 ## 4. Workspace Storage Key
 
-Session 分桶名称由 Canonical Workspace Root 生成：
+Session bucket names are derived from the canonical Workspace root:
 
-1. 解析并规范化 Canonical Root 与路径分隔符。
-2. 跨平台一致地规范化 Unicode。
-3. 把不安全字符和路径分隔符替换为 `-`。
-4. 限制可读前缀长度。
-5. 追加 Canonical Root 的短 SHA-256 Digest。
+1. Resolve and normalize the canonical root and path separators.
+2. Normalize Unicode consistently across platforms.
+3. Replace unsafe characters and path separators with `-`.
+4. Cap the human-readable prefix length.
+5. Append a short SHA-256 digest of the canonical root.
 
-Digest 用于避免 `/a/b-c` 和 `/a-b/c` 在文本清洗后发生碰撞。最终的
-`storage_key` 存入 SQLite；Workspace 配置绝不能直接提供目录名。
+The digest prevents collisions such as `/a/b-c` versus `/a-b/c` after text sanitization. The resulting `storage_key` is stored in SQLite; Workspace configuration must never supply a bucket directory name directly.
 
-每个 Git Worktree 是独立的 Workspace 分桶，但可以指向同一个 Project。
-移动或删除 Workspace 不会移动或删除既有 Session 文件。新路径作为另一个
-Workspace Record 关联，旧 Session 后续可显式重新绑定。
+Each Git worktree has its own independent Workspace bucket while pointing to the same Project. Moving or deleting a Workspace neither moves nor deletes existing Session files. A moved path registers as a distinct Workspace record, and legacy Sessions may later be rebound explicitly.
 
-## 5. 全局 SQLite 职责
+## 5. Global SQLite Responsibilities
 
-全局数据库包含两个逻辑区域，两者都不保存可回放的完整对话 Transcript。
+The global database comprises two logical areas, neither of which stores a replayable full conversation Transcript.
 
 ### 5.1 Catalog
 
-Catalog 包含以下等价数据：
+The Catalog holds the following logical schema:
 
 ```text
 projects
@@ -133,332 +118,218 @@ sessions
   updated_at_ms
 ```
 
-`last_content_seq` 和 `last_content_bytes` 是可修复缓存。它们与文件不一致时，
-以 JSONL 为准。
+`last_content_seq` and `last_content_bytes` are repairable caches. Whenever they diverge from the file on disk, JSONL is authoritative.
 
-Provider Binding 保留 Resume 校验所需的完整非密钥语义绑定：Provider
-Name/Type、Protocol、Model、配置与工具指纹、Alias、Credential Reference、
-Data Scope 和 Credential Generation。它绝不包含 Credential Value。
+Provider Binding retains the complete non-secret semantic binding required for resume validation: Provider name/type, protocol, model, configuration and tool fingerprints, alias, credential reference, data scope, and credential generation. It never contains a credential value.
 
 ### 5.2 Engine Control Plane
 
-SQLite 继续作为以下数据的权威来源：
+SQLite remains the authoritative store for:
 
-- Turn 状态与 Revision。
-- Session 当前 Active Turn。
-- Effect 声明、仅 Engine 可读的精确 Descriptor、Attempt 与 Observation。
-- Pending Permission 与非密钥 Input Request。
-- Runtime Checkpoint 与 Verification Evidence。
-- Command 和 Source Key 去重。
-- Lease Ownership 与 Fencing Token。
+- Turn state and revision.
+- The current active Turn of each Session.
+- Effect declarations, engine-private exact descriptors, attempts, and observations.
+- Pending permissions and non-secret input requests.
+- Runtime checkpoints and verification evidence.
+- Command and source-key deduplication.
+- Lease ownership and fencing tokens.
 
-这些记录不是对话内容。把它们迁移到 JSONL 会失去阻止外部 Effect 重复执行
-或错误报告所需的事务和 Compare-And-Swap 能力。
+These records are not conversation content. Moving them into JSONL would forfeit the transactional and compare-and-swap guarantees required to prevent duplicate external Effect execution or misreported outcomes.
 
-## 6. 按 Session 管理 Ownership
+## 6. Per-Session Ownership
 
-当前配置的数据库使用带 Scope 的 Runtime Lease：
+The configured database uses scoped runtime leases:
 
 ```text
 runtime_lease
-  scope（主键：runtime 或 session:<session-id>）
+  scope (primary key: runtime or session:<session-id>)
   owner
   fencing_token
   expires_at_ms
 ```
 
-无 Session 归属的直连 Turn（旧称 Legacy Headless Run）共用 `runtime` Scope；不同 Session 使用不同 Scope，
-因此可以并发运行。一个 Session 最多只有一个有效 Engine Owner 和一个 JSONL
-Writer。Lease 过期后重新获取必须推进全局单调的 Fencing Token。旧 Owner 不能
-开始或观察 Effect，并且失去 Ownership 后必须关闭 Session Writer。
+Direct Turns unlinked from any Session (formerly called legacy headless runs) share the `runtime` scope; distinct Sessions use distinct scopes and can therefore run concurrently. A Session has at most one live engine owner and one JSONL writer at a time. Re-acquiring an expired lease must advance the globally monotonic fencing token. A stale owner cannot start or observe Effects and must close its Session writer upon losing ownership.
 
-一次持久化 `WaitingPermission` 或 `WaitingInput` 操作正常返回时，会先在同一事务
-中把关联 Turn 与 Active Row 的 Lease Token 置为零，再删除 Lease Row。Token 零表示
-安全静止：启动恢复会保留这个等待中的 Child；后续 Coordinator 必须先获取新的全局
-Fencing Epoch 才能写入。没有 Lease 且仍保留非零 Token 则表示 Owner 非正常丢失，
-继续执行保守的 Interrupted/`Unknown` 恢复。用户在新 Epoch 中显式 Allow 已 Prepare
-的 Effect 时，Engine 会重新验证私有 Canonical Descriptor，并在进入 `Started` 前
-原子地把单次 Permission Capability 与 Operation Digest 一起重绑定到新 Epoch。
+When a durable `WaitingPermission` or `WaitingInput` operation returns normally, it zeroes out the lease token on the associated Turn and active row within the same transaction before deleting the lease row. A zero token denotes safe quiescence: startup recovery preserves that parked child, and a subsequent coordinator must acquire a fresh global fencing epoch before writing. Missing a live lease while still holding a non-zero token indicates abnormal owner loss and triggers conservative `Interrupted` / `Unknown` recovery. When the user explicitly allows a `Prepared` Effect in a new epoch, the engine re-validates the private canonical descriptor and atomically rebinds the single-use permission capability together with the operation digest to the new epoch before entering `Started`.
 
-## 7. JSONL 契约
+## 7. JSONL Contract
 
-第一行是最小的自描述 Header，不是 Session Catalog 的副本：
+The first line is a minimal self-describing header, not a duplicate of the Session Catalog:
 
 ```json
 {"record":"session","format_version":1,"session_id":"019...","workspace_id":"019...","created_at_ms":1780000000000}
 ```
 
-后续按顺序只追加 Conversation Record：
+Subsequent lines append conversation records strictly in order:
 
 ```json
-{"record":"message","entry_id":"019...","seq":1,"turn_id":"019...","created_at_ms":1780000000001,"role":"user","content":"修复失败的测试"}
-{"record":"message","entry_id":"019...","seq":2,"turn_id":"019...","created_at_ms":1780000000100,"role":"assistant","content":"我会先检查。","finish_reason":"stop","usage":{"input_tokens":100,"output_tokens":20,"cache_read_tokens":0}}
+{"record":"message","entry_id":"019...","seq":1,"turn_id":"019...","created_at_ms":1780000000001,"role":"user","content":"Fix the failing test"}
+{"record":"message","entry_id":"019...","seq":2,"turn_id":"019...","created_at_ms":1780000000100,"role":"assistant","content":"I will inspect it first.","finish_reason":"stop","usage":{"input_tokens":100,"output_tokens":20,"cache_read_tokens":0}}
 ```
 
-可回放 Record 刻意保持精简：
+Replayable records remain intentionally compact:
 
-- `message`，Role 为 `system`、`user`、`assistant` 或 `tool`。
-- 完整的 Assistant Tool-Call Envelope。
-- 通过 `tool_call_id` 关联的 Tool Result。
-- `context_checkpoint` 和 `compaction_summary`。
+- `message` with role `system`, `user`, `assistant`, or `tool`.
+- Complete assistant tool-call envelopes.
+- Tool results correlated via `tool_call_id`.
+- `context_checkpoint` and `compaction_summary`.
 
-每条 Entry 都有稳定的 `entry_id`、单调递增的 `seq`、可选 `turn_id` 和有界
-Content。schema 15 之前写入的旧文件该键名为 `run_id`，读取时作为只读回退接受。Provider 生成的 ID 在写入前必须满足现有的安全 Opaque ID 语法。
+Every entry carries a stable `entry_id`, monotonically increasing `seq`, optional `turn_id`, and bounded content. Legacy files written prior to schema 15 used the key name `run_id`, which is accepted as a read-only fallback when reading. Provider-generated IDs must satisfy the existing safe opaque-ID grammar before being written.
 
-JSONL 不包含：
+JSONL never contains:
 
-- Provider 配置、Credential、Model 启动、HTTP、Transport、Timeout 或 Retry
-  Exhaustion 错误。
-- Authorization Header、API Key 或原始 Credential Value。
-- Provider Stream Handle、Cancellation Token、Timer 或 Partial Delta。
-- 仅 Engine 可读的可执行 Effect Descriptor。
-- 尚未组装完整的 Assistant Message。
+- Provider configuration, credential, model startup, HTTP, transport, timeout, or retry-exhaustion raw errors.
+- `Authorization` headers, API keys, or raw credential values.
+- Provider stream handles, cancellation tokens, timers, or partial deltas.
+- Engine-private executable Effect descriptors.
+- Partially assembled assistant messages.
 
-正常写入只能追加。Single Writer 在语义边界写入完整行并调用 `sync_data`，
-不会为每个 Streaming Delta 执行 Sync。崩溃修复允许把一条撕裂的末行裁剪到
-最后一个完整换行；除此之外禁止原地改写历史。
+Normal writes are strictly append-only. The single writer writes complete lines at semantic boundaries and calls `sync_data`, rather than syncing on every streaming delta. Crash repair may truncate a single torn trailing line back to the last complete newline; all other in-place history rewrites are forbidden.
 
-## 8. Draft 与物化生命周期
+## 8. Draft and Materialization Lifecycle
 
-### 8.1 新 Session
+### 8.1 New Session
 
-新 Prompt 首先成为内存 Draft：
+A new prompt starts as an in-memory Draft:
 
 ```text
 Prompt
-→ 校验非密钥 Provider Binding
-→ 持久化 Session、Child Turn 与 User Card
-→ 在该 Session Lease 下启动 Child
-→ 在内存中解析 Credential Reference
-→ 构造 Provider
-→ 发起第一次 Provider Request
+→ Validate non-secret Provider Binding
+→ Persist Session, child Turn, and User card
+→ Start child under that Session lease
+→ Resolve Credential Reference in memory
+→ Construct Provider
+→ Issue first Provider request
 ```
 
-持久创建之前的 Validation 或 Storage Failure 不留下 Session/Turn，并精确保留
-Draft。创建之后的 Configuration、Credential、Model、Authentication、
-Transport、Timeout 或其他 Provider 启动失败，会用一个有界、已脱敏的 Failure
-Card 终结该 Child；User Card 不会被删除或复制回 Composer。Provider 构造失败可
-重试：Session 回到 `Ready`，后续提交创建新的不可变 Child。原始 Provider
-Diagnostic 与 Credential Value 继续只存在于进程内。
+Validation or storage failures prior to durable creation leave behind neither a Session nor a Turn and preserve the Draft intact. Post-creation configuration, credential, model, authentication, transport, timeout, or other Provider startup failures terminate that child Turn with a bounded, redacted Failure card; the User card is neither deleted nor copied back into the composer. Provider construction failures are retryable: the Session returns to `Ready`, and a subsequent submission creates a new immutable child Turn. Raw Provider diagnostics and credential values remain strictly in-process.
 
-持久化提交点是已校验 User Submission 被接受的时刻，早于 Provider 构造和网络
-I/O。应用执行：
+The durable commit point is the moment a validated user submission is accepted, prior to Provider construction and network I/O. The application performs:
 
-1. 插入不可被列表发现的 `materializing` Session Metadata Row。
-2. 写入并 Sync JSONL Header 与 User Message。
-3. 创建持久化 Child Turn/Control State。
-4. 以 `Running` 状态把 Session 标记为可发现。
+1. Insert a non-discoverable `materializing` Session metadata row.
+2. Write and sync the JSONL header and user message.
+3. Create durable child Turn and control state.
+4. Mark the Session discoverable in the `Running` state.
 
-完整 Assistant Message、Tool-Call Envelope、Input Request 或已脱敏 Failure 只在
-这个持久提交边界之后追加。
+Complete assistant messages, tool-call envelopes, input requests, or redacted failures are appended only after this durable commit boundary.
 
-启动时删除没有有效文件的 `materializing` Row，或根据有效的自描述文件修复
-Catalog Metadata。不能因为 Provider 启动失败而删除一个已经接受的 Session。
+At startup, `materializing` rows without a valid file are deleted, whereas rows backed by a valid self-describing file have their Catalog metadata repaired. An already accepted Session must never be deleted because Provider startup failed.
 
 ### 8.2 Follow-up
 
-Follow-up 使用相同边界：先校验，再在构造 Provider 之前原子追加 User Card 并创建
-Child。Provider 构造失败会追加可重试 Failure Card；此前已完成的 Child 保持不可
-变，Session 回到 `Ready` 接收下一个 Follow-up。持久化工具工作之后的 Provider
-Request 失败，则保留已有的 `Failed`、`Interrupted` 或
-`ReconciliationRequired` Control State。只有有界、已脱敏的展示文本可以持久化。
+Follow-ups enforce the exact same boundary: validate first, then atomically append the User card and create the child Turn before constructing the Provider. A Provider construction failure appends a retryable Failure card; previously completed child Turns remain immutable, and the Session returns to `Ready` to accept the next follow-up. A Provider request failure occurring after durable tool work preserves the existing `Failed`, `Interrupted`, or `ReconciliationRequired` control state. Only bounded, redacted display text may be persisted.
 
-## 9. Effect 顺序
+## 9. Effect Ordering
 
-完整 Provider Tool-Call Outcome 使用以下顺序：
+A complete Provider tool-call outcome follows this exact sequence:
 
 ```text
-追加并 Sync Assistant Tool-Call Message
+Append and sync Assistant tool-call message
 → SQLite Prepare Effect
-→ 必要时处理 Permission
+→ Handle Permission if required
 → SQLite Started
-→ 执行 Effect
-→ SQLite Observed 或 Unknown
-→ 追加并 Sync Tool Result
+→ Execute Effect
+→ SQLite Observed or Unknown
+→ Append and sync Tool Result
 ```
 
-该顺序的恢复语义如下：
+Recovery semantics for each crash point in this sequence:
 
-| 崩溃位置 | 必须得到的结果 |
+| Crash Point | Required Outcome |
 | --- | --- |
-| Tool-Call Message 之前 | 没有 Session Content，也没有 Effect。 |
-| Tool-Call 已追加、`Prepared` 之前 | 已知 Tool Call，但可以确定未执行。 |
-| `Prepared` 之后、`Started` 之前 | Effect 以未启动状态终结。 |
-| `Started` 之后、Observation 之前 | Effect 变成 `Unknown`，必须 Reconciliation。 |
-| Observation 之后、Tool Result 追加之前 | 从 SQLite Observation 重建并追加 Provider-Safe Result。 |
-| Tool Result 追加之后 | 正常从 JSONL 继续。 |
+| Before tool-call message | Neither Session content nor Effect exists. |
+| After tool-call append, before `Prepared` | Tool call is recorded, and is provably unexecuted. |
+| After `Prepared`, before `Started` | Effect terminates in an unstarted state. |
+| After `Started`, before observation | Effect becomes `Unknown` and requires reconciliation. |
+| After observation, before tool-result append | Reconstruct and append a provider-safe result from the SQLite observation. |
+| After tool-result append | Resume normally from JSONL. |
 
-精确可执行 Descriptor 继续只存在于 Engine 私有 SQLite 中。JSONL 只保存有界、
-已脱敏的 Provider History 表示。`Started` 之前 JSONL 追加失败会中止执行；
-Effect Observation 之后追加失败会停止 Turn，且不得重试 Effect，恢复时根据权威
-Observation 修复缺失的 Tool Result。
+Exact executable descriptors remain exclusively inside engine-private SQLite tables. JSONL stores only bounded, redacted representations suitable for Provider history. A JSONL append failure prior to `Started` aborts execution; an append failure after Effect observation halts the Turn without retrying the Effect, and recovery repairs the missing Tool Result from the authoritative observation.
 
-## 10. 读取与 Projection
+## 10. Reads and Projections
 
-- 当前 Workspace 内的 Session Discovery 与 Search 只查询 SQLite。Project 与
-  Workspace 注册仍是全局存储元数据，不是 TUI Discovery Scope。
-- 打开 Session 时加载有界 JSONL Tail 与当前 SQLite Control Projection。
-- Provider History 只从 JSONL Conversation Record 重建，并从最新可用 Context
-  Checkpoint 开始。
-- TUI Projection 合并 JSONL Message、SQLite Effect/Permission State 和内存中的
-  瞬态 Provider Progress。
-- Event Gap 或重连时重新加载该组合 Projection；新的 JSONL Session 不需要第二
-  份持久化 Transcript Event Table。
+- Session discovery and search within the current Workspace query SQLite only. Project and Workspace registration remain global storage metadata rather than a cross-Workspace TUI discovery scope.
+- Opening a Session loads a bounded JSONL tail alongside the current SQLite control projection.
+- Provider history is reconstructed exclusively from JSONL conversation records, starting at the latest usable context checkpoint.
+- The TUI projection merges JSONL messages, SQLite Effect/Permission state, and transient in-memory Provider progress.
+- Event gaps or reconnects reload this composite projection; JSONL-backed Sessions do not need a second durable transcript event table.
 
-Compaction 只追加 `context_checkpoint` 或 `compaction_summary`，不会删除或改写
-更早的行。
+Compaction only appends `context_checkpoint` or `compaction_summary` records and never deletes or rewrites earlier lines.
 
-## 11. Session 操作
+## 11. Session Operations
 
-- **Fork** 在目标 Workspace 分桶创建独立新文件，复制到所选 Sequence 为止的
-  Content，并在 SQLite 记录 `forked_from_session_id` 和 `forked_from_seq`。
-- **Workspace 丢失或移动** 绝不删除历史。原路径不可用时，需要未来显式的
-  Rebinding Flow；当前 TUI 不发现其他 Workspace 下的 Session。
+- **Fork** creates an independent new file in the target Workspace bucket, copies content up through the selected sequence number, and records `forked_from_session_id` and `forked_from_seq` in SQLite.
+- **Missing or moved Workspace** never deletes history. When the original path is unavailable, a future explicit rebinding flow is required; the current TUI does not surface Sessions belonging to other Workspaces.
 
-## 12. 安全与限制
+## 12. Security and Bounds
 
-- 产品 Home 和 Workspace Bucket 使用仅用户可访问的目录权限，Session 文件使用
-  仅用户可访问的文件权限。
-- 数据跨入 JSONL 或公开 SQLite Projection 前必须完成 Redaction 与 Validation。
-- 精确可执行 Input 始终留在 Engine Private Boundary 后面。
-- 未来若支持大型二进制附件，应按 Content Digest 存放在 JSONL 之外；JSONL 只
-  保存有界 Reference。
-- Line Size、Tool Result、Context Checkpoint、Scan 与 Tail Repair 都必须有界。
-- Workspace 不能重定向全局存储，也不能提供 Storage Bucket Name。
+- The product home and Workspace buckets enforce user-only directory permissions, and Session files enforce user-only file permissions.
+- All data crossing into JSONL or public SQLite projections must undergo redaction and validation first.
+- Exact executable inputs remain strictly behind the engine-private boundary.
+- If large binary attachments are supported in the future, they must be stored outside JSONL by content digest, leaving only bounded references inside JSONL.
+- Line size, tool results, context checkpoints, scans, and tail repair must all be bounded.
+- A Workspace can neither redirect global storage nor supply its own storage bucket name.
 
-## 13. 迁移
+## 13. Migration
 
-> 注：本节按迁移当时的命名叙述（`threads_v2` / `runs` / Run）。schema 13 已把
-> v2 表改名为 `sessions` / `session_turns` 等，schema 15 进一步把物理图
-> `runs` 改名为 `turns`、领域类型 Run 改名为 Turn；旧名仅在迁移 SQL、legacy
-> import 与只读兼容中保留。
+> Note: This section uses the naming in effect when the migration was authored (`threads_v2` / `runs` / `Run`). Schema 13 renamed the v2 tables to `sessions` / `session_turns` and peers, and schema 15 further renamed the physical graph `runs` to `turns` and the domain type `Run` to `Turn`; legacy names survive only inside migration SQL, legacy import, and read-only compatibility paths.
 
-从当前 Workspace 数据库迁移必须是增量且幂等的：
+Migration from legacy per-Workspace databases must be incremental and idempotent:
 
-1. 解析全局 Product Home 并初始化全局 Schema。
-2. 打开 Workspace 时检测旧 `.latte/latte-code.db`。
-3. 把 Project、Workspace、Session、Turn（迁移当时名 Run）与 Effect Metadata 导入全局数据库。
-4. 把 `thread_transcript_v2` Content 导出到 Workspace JSONL Bucket，保留顺序、
-   ID、Redaction 和 Lineage。
-5. 记录 Import Fingerprint，防止重试时重复 Session 或 Effect。
-6. 在用户显式清理前保持 Legacy Database 不变。
+1. Resolve the global product home and initialize the global schema.
+2. Detect legacy `.latte/latte-code.db` when opening a Workspace.
+3. Import Project, Workspace, Session, Turn (named `Run` at migration time), and Effect metadata into the global database.
+4. Export `thread_transcript_v2` content into the Workspace JSONL bucket while preserving ordering, IDs, redaction, and lineage.
+5. Record an import fingerprint to prevent duplicate Sessions or Effects on retry.
+6. Leave the legacy database untouched until the user explicitly cleans it up.
 
-新 Session 使用 `jsonl_v1`。滚动迁移期间既有 SQLite Session 继续可读，或由
-显式流程迁移；绝不静默删除旧表。启用全局存储契约后，Workspace 层的
-`database.path` 仍可为迁移兼容而解析，但会被忽略。
+New Sessions use `jsonl_v1`. During rolling migration, pre-existing SQLite Sessions remain readable or migrate through an explicit flow; legacy tables are never dropped silently. Once the global storage contract is active, Workspace-level `database.path` may still be parsed for migration compatibility, but is otherwise ignored.
 
-## 14. 必须验证的场景
+## 14. Required Verification Scenarios
 
-实现完成前，UT 与 Final-Binary E2E 至少必须证明：
+Before completion, UTs and final-binary E2Es must at minimum prove:
 
-- Provider 启动失败会保留已接受 User Card 并追加一个有界 Failure Card，不重复
-  Prompt，也不把它恢复到 Composer。
-- SQLite、JSONL 和持久化应用日志中都不存在 Credential Value 或原始 Provider
-  Diagnostic。
-- Workspace 中不存在 Latte Code Database 或 Session 文件。
-- 两个 Workspace 共用全局 Database，但使用不同 Session Bucket。
-- 两个不同 Session 可以并发运行；同一 Session 的两个 Writer 会被 Fencing。
-- JSONL Tail Repair 只删除一条撕裂的末行。
-- Follow-up 失败只追加一个不可变失败 Child，并保留所有更早 Child；可重试的配置
-  失败允许继续提交 Follow-up。
-- `Started` Effect 在崩溃或失去 Lease 后变为 `Unknown`。
-- 已 Observed Effect 缺少 JSONL Tool Result 时可以修复，且不会再次执行 Effect。
-- Fork 与幂等 Legacy Import 保留历史与 Lineage。
+- Provider startup failure preserves the accepted User card and appends a bounded Failure card without duplicating the prompt or restoring it to the composer.
+- Neither credential values nor raw Provider diagnostics appear in SQLite, JSONL, or persistent application logs.
+- No Latte Code database or Session file is created inside the Workspace.
+- Two Workspaces share the global database while writing to distinct Session buckets.
+- Two distinct Sessions run concurrently, while two writers targeting the same Session are fenced.
+- JSONL tail repair removes at most a single torn trailing line.
+- Follow-up failure appends one immutable failed child Turn while preserving all earlier child Turns; retryable configuration failures leave the Session open to subsequent follow-ups.
+- A `Started` Effect transitions to `Unknown` after a crash or lease loss.
+- An observed Effect missing its JSONL Tool Result is repaired without re-executing the Effect.
+- Fork and idempotent legacy import preserve both history and lineage.
 
-这些场景继续遵守仓库独立的 UT 95%、Final-Binary E2E 90% 和 All-Target 90%
-覆盖率卡点。
+These scenarios remain subject to the repository's independent coverage gates: UT >= 95%, final-binary E2E >= 90%, and all-target >= 90%.
 
-## 15. 当前实现状态
+## 15. Current Implementation Status
 
-Latte Code 解析绝对路径 `LATTE_CODE_HOME`，默认值为
-`$HOME/.latte/latte-code`；全局控制状态位于 `state.db`，Conversation File 位于
-`sessions/<workspace-storage-key>/`。已解析的 `database.path` 只用于定位和幂等导入
-旧工作区数据库，不能重定向新状态。
+Latte Code resolves an absolute `LATTE_CODE_HOME` path defaulting to `$HOME/.latte/latte-code`; global control state lives in `state.db`, and conversation files live under `sessions/<workspace-storage-key>/`. A resolved `database.path` is used solely to locate and idempotently import a legacy per-workspace database and can never redirect new state.
 
-迁移 9 为 v2 Session Metadata 增加有界、脱敏的 Title 与 Canonical
-`workspace_root`。Catalog 查询不会反序列化 Transcript Row。TUI 按当前
-Canonical Workspace 过滤 Session，启动时恢复最新匹配项，`/new` 创建瞬态
-Draft，`/sessions` 与 `/resume` 提供显式选择。
-升级 v8 数据库时，只有数据库物理位于当前 Canonical Workspace 内，才能认领旧
-Session Row；迁移会在 Schema 事务内补齐 Workspace 与 Title。若外置或共享 v8
-数据库含有无法归属的 Session Row，则返回明确的 Migration Error，不会静默归到
-调用方 Workspace。
+Migration 9 adds bounded, redacted `title` and canonical `workspace_root` columns to v2 Session metadata. Catalog queries never deserialize transcript rows. The TUI filters Sessions by the current canonical Workspace, resumes the most recent match on startup, creates transient drafts on `/new`, and offers explicit selection through `/sessions` and `/resume`.
+When upgrading a v8 database, legacy Session rows may be claimed only if the database physically resides inside the current canonical Workspace; the migration backfills Workspace and title within the schema transaction. If an external or shared v8 database contains unattributable Session rows, migration returns an explicit error rather than silently assigning them to the caller's Workspace.
 
-迁移 10 把 Singleton Runtime Lease 改为带 Scope 的 Lease Row。Legacy Headless
-Run 继续使用 `runtime` Scope；v2 Session 则为各自 使用独立的
-`session:<session-id>` Scope。每次获取都会使用独立的 Coordinator Owner，因此同一
-Session 的第二个 Coordinator 会被拒绝，而不同 Session 仍可并发；Runtime 在一次
-操作返回时释放 Lease，持久化的 Input/Permission 等待会进入无 Writer 的安全静止，
-而不是被误判为 Orphan Run。Fencing Token 仍保持全局单调，因此 Session 并发不会
-削弱重启恢复语义。
-Session Lease 被释放时如果 Child 仍 Active，表示 Coordinator 非正常退出：同一释放
-事务会先中断 Child；如果已有 `Started` Effect，则把它们标记为 `Unknown` 并要求
-Reconciliation，然后才删除 Lease。因此 TUI 不需要等进程重启，就能离开无 Lease
-的虚假 `Running` Projection。
+Migration 10 replaces the singleton runtime lease with scoped lease rows. Legacy headless runs continue using the `runtime` scope, whereas v2 Sessions each use an independent `session:<session-id>` scope. Every acquisition uses a distinct coordinator owner, rejecting a second coordinator on the same Session while permitting distinct Sessions to run concurrently; the runtime releases its lease when an operation returns, allowing durable input/permission waits to enter writerless safe quiescence instead of being misclassified as orphaned runs. Fencing tokens remain globally monotonic, so per-Session concurrency does not weaken restart-recovery guarantees.
+If a Session lease is released while its child Turn is still active, that indicates abnormal coordinator exit: the same release transaction interrupts the child Turn first, marks any `Started` Effects as `Unknown` requiring reconciliation, and only then deletes the lease. Consequently, the TUI exits a stale leaseless `Running` projection immediately without waiting for a process restart.
 
-新对话只在本地 Prompt 与非密钥 Binding 校验阶段保持进程内状态。一旦接受，TUI
-会在解析 Credential 或构造 Provider 之前，通过同一事务持久化 `threads_v2` Row、
-关联 Run、User Transcript Entry、精确 Lease Token 与 Durable `Start` Event；创建
-与 Start 之间不会提交 Token 为零的 Running Session。Credential 缺失或 Provider
-构造失败会追加无密钥、可重试
-的 Failure Card，让 Session 回到 `Ready`；Composer 保持为空且可继续输入。语法
-非法的 Binding 或持久边界之前的 Storage Failure 仍会恢复 Draft。
-一次已经发出的 Provider Request 若发生 HTTP、Authentication、Transport、Timeout
-或 Model Selection Failure，也使用相同的可重试 Child Failure Path：已接受的 User
-Card 与已脱敏 Failure 保持持久化，后续 Follow-up 创建新 Child。非法 Successful
-Response 与不安全的 Provider ID 仍属于 Terminal Protocol Failure。
-TUI 只使用已脱敏且来源为 New-Session/Follow-up Commit Path 的 User Card 对账
-Composer Submission；文本相同的 Input-Request Answer 不能误确认它。Input Answer
-使用独立的 Submission Identity，并绑定 Session、Turn 与 Request ID。该 Request
-拥有 Editor 时，Shift+Enter 始终插入换行；Command 失败后，只有 Authoritative
-Snapshot 证明精确 Input Card 未提交，才恢复输入值。Terminal Session 的普通提交
-不会消费 Composer Draft；如果 Active Child 在 Queued Follow-up 提交前结束，则
-恢复该 Draft。
+A new conversation stays purely in-process only during local prompt and non-secret Binding validation. Once accepted, the TUI persists the `threads_v2` row, linked `Run`, user transcript entry, exact lease token, and durable `Start` event in a single transaction before resolving credentials or constructing the Provider; a `Running` Session with a zero token is never committed between creation and start. Missing credentials or Provider construction failures append a secret-free, retryable Failure card and return the Session to `Ready`, leaving the composer empty and open for further input. Syntactically invalid Bindings or storage failures prior to the durable commit boundary still restore the Draft.
+An outbound Provider request that encounters an HTTP, authentication, transport, timeout, or model-selection failure follows the exact same retryable child-failure path: the accepted User card and redacted Failure remain durable, and a subsequent follow-up creates a new child Turn. Malformed successful responses and unsafe Provider IDs remain terminal protocol failures.
+The TUI reconciles composer submissions exclusively against redacted User cards originating from the new-Session / follow-up commit path; an input-request answer with identical text cannot falsely acknowledge it. Input answers carry a distinct submission identity bound to the Session, Turn, and request ID. While an input request owns the editor, `Shift+Enter` always inserts a newline; after a command failure, the input value is restored only if the authoritative snapshot proves the exact Input card was not committed. Ordinary submissions against a terminal Session do not consume the composer draft; if the active child Turn finishes before a queued follow-up commits, that draft is restored.
 
-Model Selection 是 Session Binding Transition，而不是 Editor Preference。只有
-不存在 Active Child 的 `Ready` Session 可以在精确 `session:<session-id>` Lease
-与 Expected Revision 下切换。该事务替换完整的非密钥 Provider Binding、追加一条
-有界 System Card，并发出 `BindingChanged`。TUI 在刷新的 Snapshot 包含所选
-Provider 与 Model 前阻止竞争的 Follow-up。这个 Transition 不解析 Provider
-Credential；Provider 构造及其已脱敏 Failure 都属于下一个已经持久接受的 Child。
+Model selection is a Session Binding transition, not an editor preference. Only a `Ready` Session with no active child Turn may switch models under an exact `session:<session-id>` lease and expected revision. That transaction replaces the complete non-secret Provider Binding, appends a bounded `System` card, and emits `BindingChanged`. The TUI blocks racing follow-ups until the refreshed snapshot reflects the selected Provider and model. This transition does not resolve Provider credentials; Provider construction and any redacted failure belong to the next durably accepted child Turn.
 
-迁移 11 注册 Project 与 Workspace Row：Linked Worktree 通过稳定的 Git Common
-Directory Project Identity 归组，同时保留不同的 Workspace Storage Key。Session
-JSONL 使用自描述 Header 和有界追加式 Entry，校验单调 Identity、拒绝 Symlink
-Target、同步已接受 Record，并且只修复撕裂的最后一行。公开 Transcript 读取使用
-JSONL；SQLite `conversation_outbox` 只保存尚未同步到 JSONL 的事务记录，同步后
-立即删除。Legacy Import 对源文件取
-Fingerprint，拒绝外部 Workspace Row 与 ID 冲突，保持源文件不变，跳过 Live Lease，
-恢复控制状态并把导入对话生成为 JSONL。引擎启动对账（`reconcile_startup_conversations`）
-已完成双向闭环：
-1. 新建 Session 先写入 `materializing` 行并同步首条 JSONL 记录，再原子激活并发布事件；
-   若进程在激活前崩溃，下次启动会根据是否已落盘首条 User 记录自动提升或清理悬空行。
-2. 当 `state.db` 丢失而 `$LATTE_CODE_HOME/sessions/<storage_key>/` 下仍存留合法
-   `<session-id>.jsonl` 时，按两趟顺序跳过 0 字节文件、拒绝符号链接、截断撕裂尾行，
-   重建 `sessions`、`turns`、`turn_read_model`、`turn_baselines`、`session_turns`
-   （含 `tool_round_count`）、`parent_session_id` 分叉血缘与 `effects`；对仅记录
-   `"tool started"` 而无观察结果的调用标记 `Unknown` 与 `ReconciliationRequired`，
-   绝不猜测执行成功；重建出的 Binding 将凭据标记为未绑定（`credential_generation = 0`），
-   只读查看立即可用，续跑前须通过 `/model` 显式重绑配置中的模型。
-3. 当 SQLite `effects` 已记录 `observed_success` / `observed_failed` 且携带认证
-   `post_evidence_json["result"]`，而对应 `.jsonl` 缺失该 `tool_result` 记录时，
-   确定性补写 `ToolResult` 到 JSONL 并推进 `last_seq`，全程不重复执行任何工具、也不读取
-   私有 `session_effect_canonical`。
-TUI Discovery 与 Search 仅限当前 Workspace；跨 Workspace UI 发现尚未实现。
+Migration 11 registers Project and Workspace rows: linked worktrees group under a stable Git common-directory Project identity while retaining distinct Workspace storage keys. Session JSONL uses a self-describing header and bounded append-only entries, validates monotonic identity, rejects symlink targets, syncs accepted records, and repairs at most a single torn trailing line. Public transcript reads come from JSONL; SQLite `conversation_outbox` holds only transactional records not yet synced to JSONL and deletes them immediately after sync. Legacy import fingerprints source files, rejects foreign Workspace rows and ID collisions, leaves source files untouched, skips live leases, restores control state, and materializes imported conversations as JSONL. Engine startup reconciliation (`reconcile_startup_conversations`) completes the bidirectional loop:
+1. Creating a new Session writes a `materializing` row first and syncs the initial JSONL record before atomically activating the Session and publishing events; if the process crashes prior to activation, the next startup automatically promotes or cleans up the dangling row depending on whether the initial User record reached disk.
+2. When `state.db` is lost while valid `<session-id>.jsonl` files remain under `$LATTE_CODE_HOME/sessions/<storage_key>/`, a two-pass scan skips 0-byte files, rejects symlinks, truncates torn trailing lines, and rebuilds `sessions`, `turns`, `turn_read_model`, `turn_baselines`, `session_turns` (including `tool_round_count`), `parent_session_id` fork lineage, and `effects`; calls that logged `"tool started"` with no corresponding observation outcome are marked `Unknown` with `ReconciliationRequired` rather than guessing execution succeeded; reconstructed Bindings mark credentials unbound (`credential_generation = 0`) so read-only inspection works immediately while resuming requires explicitly rebinding a configured model via `/model`.
+3. When SQLite `effects` has recorded `observed_success` / `observed_failed` carrying authenticated `post_evidence_json["result"]` while the corresponding `.jsonl` file is missing that `tool_result` record, startup deterministically backfills `ToolResult` into JSONL and advances `last_seq` without re-executing any tool or reading the private `session_effect_canonical` table.
+TUI discovery and search remain scoped to the current Workspace; cross-Workspace UI discovery is not yet implemented.
 
-UT 覆盖全局 Home 解析、迁移至当前 Schema（15）、Worktree-Aware Catalog Identity、
-Scoped Authority、两阶段 `materializing` 创建、JSONL 尾行修复、孤立 JSONL Catalog
-重建、缺失已观察 `ToolResult` 幂等修复、幂等 Legacy Import，以及持久、可重试的
-Provider Failure。最终二进制 E2E 覆盖全局 State/JSONL 创建、删库后从孤立 JSONL
-重建并在重绑模型后续跑、不重跑工具修复缺失 `ToolResult`、符号链接 fail-closed 拒绝、
-旧库源文件不变的导入、`/resume`、`/new`、长尾 Follow-up 和 TUI 排队多行 Turn。
+UTs cover global home resolution, migrations through the current schema (15), worktree-aware Catalog identity, scoped lease authority, two-phase `materializing` creation, JSONL tail repair, orphaned-JSONL Catalog reconstruction, idempotent repair of missing observed `ToolResult` entries, idempotent legacy import, and durable retryable Provider failures. Final-binary E2Es cover global state/JSONL creation, rebuilding from orphaned JSONL after deleting `state.db` and resuming after model rebinding, repairing missing `ToolResult` entries without re-running tools, fail-closed symlink rejection, legacy database import with unchanged source files, `/resume`, `/new`, multi-turn follow-ups, and queued multi-line Turns in the TUI.
 
-## 16. 交付阶段
+## 16. Delivery Phases
 
-1. 增加全局 Product Home、Workspace Storage Key、全局 Catalog 和 Per-Session
-   Lease。
-2. 引入 Draft 校验与持久 New Session/Follow-up 接受边界，使 Provider 启动失败
-   成为可见、可重试的 Child Failure。
-3. 增加有界 JSONL Writer、Reader、Tail Repair、Checkpoint 和组合 Projection。
-4. 把现有带 Fencing 的 Effect 生命周期与 JSONL Tool Call/Tool Result 顺序集成。
-5. 增加 Legacy Import、当前 Workspace Session Discovery、Rename 与 Fork。
+1. Add the global product home, Workspace storage key, global Catalog, and per-Session leases.
+2. Introduce Draft validation and the durable new-Session / follow-up acceptance boundary so Provider startup failures become visible, retryable child failures.
+3. Add bounded JSONL writer, reader, tail repair, checkpoints, and composite projections.
+4. Integrate the existing fenced Effect lifecycle with JSONL tool-call / tool-result ordering.
+5. Add legacy import, current-Workspace Session discovery, rename, and fork.

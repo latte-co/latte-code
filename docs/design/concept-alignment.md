@@ -1,170 +1,129 @@
-# Latte Code 概念体系对齐
+# Latte Code Conceptual Alignment
 
-状态：**批次 0-4 已全部落地。** 批次 0（文档与死代码清理）、批次 1
-（`Thread → Session`，schema 13：drop v1 死表、v2 表去前缀改名、幂等 digest 与
-验证 effect 前缀的升级兼容桥、binding 指纹兼容）与批次 2（`Run → Turn`，schema 14
-持久轮次计数 `tool_round_count` + schema 15 物理图改名；线协议硬改名，旧数据经
-serde alias 与 legacy import 只读兼容）已随 PR #17 落地；批次 3（`RoundId`、`EffectId`、
-`EffectAuthority`/`EffectView`、`ProjectKey`、`ProviderModelBinding`、`binding_version`、
-`session_revision`、`turn_ordinal`/`call_ordinal`、`effect_stage_marker`、
-`ActiveSession::SessionDraft`）与批次 4（三维状态文档化、TUI 区分 `Permission denied` /
-`Cancelled` / `Last turn failed · ready`、CLI `unclassified` 与 `idempotency_mismatch`、
-死 v1 命令/信封类型退役且保留 `reject_linked_turn` 守卫）已全部实现并通过契约测试守护。
+Status: **Batches 0-4 are fully implemented.** Batch 0 (documentation and dead-code cleanup), Batch 1 (`Thread → Session`, schema 13: dropping dead v1 tables, unprefixed renaming of v2 tables, upgrade compatibility bridges for idempotency digests and verification effect prefixes, and binding fingerprint compatibility), and Batch 2 (`Run → Turn`, schema 14 durable round counter `tool_round_count` + schema 15 physical graph renaming; hard wire-protocol rename with read-only compatibility for legacy data via serde aliases and legacy import) landed in PR #17; Batch 3 (`RoundId`, `EffectId`, `EffectAuthority`/`EffectView`, `ProjectKey`, `ProviderModelBinding`, `binding_version`, `session_revision`, `turn_ordinal`/`call_ordinal`, `effect_stage_marker`, `ActiveSession::SessionDraft`) and Batch 4 (three-dimensional state documentation, TUI distinction among `Permission denied` / `Cancelled` / `Last turn failed · ready`, CLI `unclassified` and `idempotency_mismatch`, and retirement of dead v1 command/envelope types while preserving the `reject_linked_turn` guard) are all implemented and guarded by contract tests.
 
 ---
 
-## 1. 规范层级
+## 1. Canonical Hierarchy
 
 ```
-Workspace                    工作区：一个文件系统根
-  │                          （多个 Workspace 可归属同一 Project = 共享 git common dir）
+Workspace                    Filesystem root owned by a checkout or directory
+  │                          (multiple Workspaces can belong to one Project = shared git common dir)
   │
-  └─ Session                 会话：一次持久对话，用户可见的顶层单位
-     │                       实现：Session / SessionId / sessions（schema 13 改名）
-     │                       上下文在此层累积、压缩、恢复
+  └─ Session                 Durable conversation; top-level unit visible to the user
+     │                       Impl: Session / SessionId / sessions (renamed in schema 13)
+     │                       Context is accumulated, compacted, and restored at this layer
      │
-     ├─ Transcript           记录：append-only 的卡片流，JSONL 为权威
-     │                       实现：TranscriptPage / conversation_outbox 表
+     ├─ Transcript           Append-only card stream; JSONL is authoritative
+     │                       Impl: TranscriptPage / conversation_outbox table
      │
-     └─ Turn                 轮次：一次用户提交及其完整 Provider/Tool 循环
-        │                    实现：Turn / TurnId / turns（schema 15 改名）
-        │                    完成后不可变，按 turn_ordinal 串成链
+     └─ Turn                 One user submission and its complete Provider/Tool loop
+        │                    Impl: Turn / TurnId / turns (renamed in schema 15)
+        │                    Immutable once finished, chained in order by turn_ordinal
         │
-        └─ Round             回合：Turn 内一次 assistant tool 调用批次
-           │                 实现：RoundId(u64) / ToolRound / ToolRoundPosition；
-           │                 轮次数由持久计数器 tool_round_count 累计（schema 14）
+        └─ Round             One assistant tool-call batch within a Turn
+           │                 Impl: RoundId(u64) / ToolRound / ToolRoundPosition;
+           │                 round count accumulated by durable counter tool_round_count (schema 14)
            │
-           └─ Call → Effect  单次工具调用，及其特权执行凭据
-                             实现：ToolCall（provider 侧）/ EffectId + EffectAuthority（引擎私有）/ EffectView（脱敏投影）
+           └─ Call → Effect  A single tool call and its privileged execution credential
+                             Impl: ToolCall (provider side) / EffectId + EffectAuthority (engine-private) / EffectView (redacted projection)
 ```
 
-层级判据：
+Hierarchy criteria:
 
-- **Session** 是用户在 `/sessions` 列表里看到的一行，有标题、工作区、创建时间。
-  fork 产生新 Session 并记录 `parent_session_id`。
-- **Turn** 是一次「你说、它做完」。follow-up 产生新 Turn，同 Session。
-  `SessionLifecycle` 挂在 Session 上，实际是 active Turn 状态的投影。
-- **Round** 是 Turn 内一次 provider 往返所产生的 tool 调用批次，由强类型
-  `RoundId(u64)`、`ToolRound` 与 `ToolRoundPosition` 表达（Assistant 工具轮卡片显式
-  持久化 `"round_id"`，旧卡片兼容回退到 `entry.sequence`）。一个 Turn 已完成多少个
-  Round 由持久计数器 `session_turns.tool_round_count` 权威记录；预算检查只发生在
-  「还要再开一个工具批次」时，input 回答与权限批准不会重置计数。
+- **Session** is a single row shown to the user in the `/sessions` list, carrying a title, workspace, and creation timestamp. Forking creates a new `Session` and records `parent_session_id`.
+- **Turn** is one "you speak, it finishes" cycle. A follow-up creates a new `Turn` within the same `Session`. `SessionLifecycle` is attached to `Session`, and is in fact a projection of the active `Turn` state.
+- **Round** is a batch of tool calls produced by one provider round-trip within a `Turn`, represented by the strongly typed `RoundId(u64)`, `ToolRound`, and `ToolRoundPosition` (Assistant tool-round cards explicitly persist `"round_id"`, with legacy cards falling back compatibly to `entry.sequence`). How many `Round`s a `Turn` has completed is authoritatively recorded by the durable counter `session_turns.tool_round_count`; budget checks run only when opening yet another tool batch, and answering input requests or approving permissions never resets the counter.
 
-## 2. 术语表
+## 2. Glossary
 
-规范术语及其定义。**斜体**表示当前实现名与规范名不一致。
+Canonical terms and their definitions. *Italics* indicate places where the current implementation name differs from the canonical term.
 
-| 规范术语 | 定义 | 当前实现 |
+| Canonical Term | Definition | Current Implementation |
 | --- | --- | --- |
-| Workspace | 一个文件系统根，会话的归属边界 | `workspace_root: String` ✓ |
-| Project | 共享同一 git common dir 的 Workspace 分组 | `ProjectKey` / `ProjectSummary` / `SessionSummary.project_key` ✓ |
-| Session | 一次持久对话 | `Session` / `SessionId` / `sessions` ✓ |
-| Turn | Session 内一次用户提交及其完整循环 | `Turn` / `TurnId` / `turns` ✓ |
-| Round | Turn 内一次 assistant tool 调用批次 | `RoundId` / `ToolRound` / `ToolRoundPosition` ✓ |
-| Call | Round 内单次工具调用 | `ToolCall`（provider 侧，`call_ordinal`）✓ |
-| Effect | 一次特权操作的持久凭据与生命周期 | `EffectId` / `SessionEffectKind` / `EffectAuthority`（权威）+ `EffectView`（展示）✓ |
-| Transcript | Session 的 append-only 卡片流 | `TranscriptPage` ✓ / *表名 `conversation_outbox`* |
-| Binding | Session 绑定的 provider + model + 指纹 | `ProviderModelBinding`（模型侧）与 `SessionProviderBinding`（含 `binding_version`）✓ |
-| Lease | 执行权威的租约与 fencing token | `Lease` ✓ |
-| Verification | 变更后的验证及其证据 | `Evidence` / `VerificationStatus` ✓ |
-| Reconciliation | `Unknown` effect 的显式对账 | ✓ 全库一致 |
+| Workspace | A filesystem root acting as the ownership boundary of sessions | `workspace_root: String` ✓ |
+| Project | Grouping of Workspaces sharing the same git common dir | `ProjectKey` / `ProjectSummary` / `SessionSummary.project_key` ✓ |
+| Session | A durable conversation | `Session` / `SessionId` / `sessions` ✓ |
+| Turn | One user submission within a Session and its complete execution loop | `Turn` / `TurnId` / `turns` ✓ |
+| Round | One assistant tool-call batch within a Turn | `RoundId` / `ToolRound` / `ToolRoundPosition` ✓ |
+| Call | A single tool call within a Round | `ToolCall` (provider side, `call_ordinal`) ✓ |
+| Effect | Durable credential and lifecycle of a privileged operation | `EffectId` / `SessionEffectKind` / `EffectAuthority` (authoritative) + `EffectView` (display) ✓ |
+| Transcript | Append-only card stream of a Session | `TranscriptPage` ✓ / *table name `conversation_outbox`* |
+| Binding | Provider + model + fingerprints bound to a Session | `ProviderModelBinding` (model side) and `SessionProviderBinding` (with `binding_version`) ✓ |
+| Lease | Execution-authority lease and fencing token | `Lease` ✓ |
+| Verification | Post-mutation verification and its evidence | `Evidence` / `VerificationStatus` ✓ |
+| Reconciliation | Explicit reconciliation of an `Unknown` effect | ✓ Consistent codebase-wide |
 
-### 2.1 已完成消歧的复用词
+### 2.1 Disambiguated Overloaded Terms
 
-以下单词在不同层级重复使用，含义不同。规范做法：**加层级前缀**。批次 2-4 已全部完成消歧：
+The words below were previously reused across layers with distinct meanings. The canonical rule is: **add a layer prefix**. Batches 2-4 completed disambiguation across all of them:
 
-| 词 | 多重含义 | 当前状态 |
+| Term | Overloaded Meanings | Current Status |
 | --- | --- | --- |
-| `revision` | Turn revision（`SessionTurnSummary.turn_revision`）/ Session 快照修订（`session_revision`） | 已统一为 `turn_revision` 与 `session_revision`（含 `SessionSnapshot`、`SessionEventEnvelope`、`ManualCompactionState::Compacted` 与 SSE `session_changed`，带 `#[serde(alias = "revision")]` 读取兼容）✓ |
-| `sequence` | transcript seq / snapshot seq / event seq（三者同源） | 保留 `sequence`；死 v1 命令/信封类型已退役 ✓ |
-| `ordinal` | Session 内 Turn 序号 / Round 内 Call 下标 | 已拆分为 `SessionTurnSummary.turn_ordinal`（带 `alias = "ordinal"`）与 `call_ordinal` ✓ |
-| `checkpoint` | v1 协调者自定义恢复负载 / v2 引擎生成的 effect 阶段标记 | v2 侧已更名为 `effect_stage_marker`（`session_effect_stage_marker` / `effect_stage_marker_json`）✓ |
-| `catalog` | Session catalog / Workspace catalog / Model catalog / Command catalog | 保留并强制加限定词，禁止裸用 ✓ |
-| `draft` | 会话草稿 / 模型预选 / 输入暂存 | 已统一为 `ActiveSession::SessionDraft`、`pending_model_selection` 与 `deferred_composer_text` ✓ |
-| `failed` | HTTP 层 = 500 内部错误 / CLI 层 = 非 5xx 兜底 | CLI 侧已更名为 `ClientError::Unclassified`（`code = "unclassified"`），并补齐 422 `ClientError::IdempotencyMismatch`（`code = "idempotency_mismatch"`）✓ |
+| `revision` | Turn revision (`SessionTurnSummary.turn_revision`) / Session snapshot revision (`session_revision`) | Unified into `turn_revision` and `session_revision` (including `SessionSnapshot`, `SessionEventEnvelope`, `ManualCompactionState::Compacted`, and SSE `session_changed`, with `#[serde(alias = "revision")]` read compatibility) ✓ |
+| `sequence` | Transcript seq / snapshot seq / event seq (all three share the same source) | Kept `sequence`; dead v1 command/envelope types retired ✓ |
+| `ordinal` | Turn index within a Session / Call index within a Round | Split into `SessionTurnSummary.turn_ordinal` (with `alias = "ordinal"`) and `call_ordinal` ✓ |
+| `checkpoint` | v1 coordinator custom recovery payload / v2 engine-generated effect stage marker | Renamed on the v2 side to `effect_stage_marker` (`session_effect_stage_marker` / `effect_stage_marker_json`) ✓ |
+| `catalog` | Session catalog / Workspace catalog / Model catalog / Command catalog | Kept with mandatory qualifiers; bare usage prohibited ✓ |
+| `draft` | Session draft / preselected model / stashed input text | Unified into `ActiveSession::SessionDraft`, `pending_model_selection`, and `deferred_composer_text` ✓ |
+| `failed` | HTTP layer = 500 internal error / CLI layer = non-5xx fallback | Renamed on the CLI side to `ClientError::Unclassified` (`code = "unclassified"`), and added 422 `ClientError::IdempotencyMismatch` (`code = "idempotency_mismatch"`) ✓ |
 
-## 3. 关键决策：改名与守卫退役必须分开
+## 3. Key Decision: Renaming and Guard Retirement Must Stay Separate
 
-**「改名」不证明旧权限守卫可以移除——两件事必须分别论证、分别落地。** 批次 2 只
-统一了词汇，没有删除任何安全边界。
+**"Renaming" does not prove that legacy permission guards can be removed -- the two must be justified independently and landed separately.** Batch 2 only unified terminology without deleting any security boundary.
 
-- v2 turn 曾经就是 v1 的 run（外键、类型复用、状态映射、revision 直读）。区分
-  「脱离 session 的 v1 turn」与「挂在 session 上的 v2 turn」靠运行时判定
-  （`is_session_linked_turn`），不是类型区分。
-- 经全仓调用面审计确认无任何生产调用方后，公开的 v1 直连引擎操作面（`create_turn`、
-  `apply_transition`、`acquire_lease`、`acquire_turn_lease`、`execute_tool`、
-  `execute_process`、`execute_verification`、`subscribe`、`latte_engine::config` 等）
-  已从非测试编译面退役（仅保留 `#[cfg(test)]` 内部单元回归），内部存储层仍保留
-  `reject_linked_turn`（`LinkedTurnRequiresSessionCommit`）作为纵深防御不变量。
-- v1 的实际存活范围：v1 CLI/RPC 命令入口、死信封类型与公开 v1 直连引擎入口均已退役；
-  物理 turn 图（`turns` 表与状态/事件行）及 `RuntimeEvent::StateChanged` 仍活——每次
-  turn 状态迁移都写一行 `RuntimeEvent`，session 工作流直接依赖。
+- A v2 turn was historically a v1 run (sharing foreign keys, reused types, state mappings, and direct revision reads). Distinguishing a "standalone v1 turn detached from any session" from a "v2 turn linked to a session" relies on a runtime check (`is_session_linked_turn`), not on distinct types.
+- After a workspace-wide call-surface audit confirmed zero production callers, the public v1 direct-engine surface (`create_turn`, `apply_transition`, `acquire_lease`, `acquire_turn_lease`, `execute_tool`, `execute_process`, `execute_verification`, `subscribe`, `latte_engine::config`, etc.) was retired from the non-test compilation surface (retained only under `#[cfg(test)]` for internal unit regressions), while the internal storage layer still preserves `reject_linked_turn` (`LinkedTurnRequiresSessionCommit`) as a defense-in-depth invariant.
+- Actual surviving scope of v1: v1 CLI/RPC command entrypoints, dead envelope types, and public v1 direct-engine entrypoints are all retired; the physical turn graph (`turns` table and state/event rows) and `RuntimeEvent::StateChanged` remain active -- every turn state transition still writes a `RuntimeEvent` row, upon which the session workflow directly depends.
 
-## 4. 批次 3 与批次 4 落地记录
+## 4. Implementation Record for Batches 3 and 4
 
-### 批次 3：结构性补强（已落地）
+### Batch 3: Structural Hardening (Implemented)
 
-1. **`RoundId(u64)` 与 `ToolRound`**：Assistant 工具轮卡片显式持久化 `"round_id"`，旧卡片兼容回退到 `entry.sequence`；`ToolRoundPosition` 使用 `call_ordinal` / `start_call_ordinal`。
-2. **`EffectId` 与 `SessionEffectKind`**：1..=512 字节无控制字符校验类型，统一解析 `session-effect:` / `session-verification:`（兼容旧 `thread-*` 前缀）。
-3. **`EffectAuthority` 与 `EffectView`**：`EffectAuthority` 仅存于引擎私有 `session_effect_canonical`，公开列 `effects.descriptor_json` 与 transcript 只写经 `EffectView::from_authority` 脱敏后的视图。
-4. **`ProjectKey` 与 `ProjectSummary`**：进入 `latte-core`，并在 `SessionSummary.project_key` 与 `EngineHandle::project_key()` 暴露跨 worktree 逻辑仓库归属。
-5. **`SessionProviderBinding.binding_version`**：消除与协议版本号的歧义（`#[serde(alias = "version")]`），幂等创建去重同时兼容新旧 digest。
-6. **`session_revision`、`turn_ordinal`、`effect_stage_marker` 与 `ActiveSession`**：完成快照/SSE/压缩状态/TUI 模型字段的全面前缀化与消歧。
+1. **`RoundId(u64)` and `ToolRound`**: Assistant tool-round cards explicitly persist `"round_id"`, with legacy cards falling back compatibly to `entry.sequence`; `ToolRoundPosition` uses `call_ordinal` / `start_call_ordinal`.
+2. **`EffectId` and `SessionEffectKind`**: Validated 1..=512-byte control-character-free type, uniformly parsing `session-effect:` / `session-verification:` (compatible with legacy `thread-*` prefixes).
+3. **`EffectAuthority` and `EffectView`**: `EffectAuthority` lives exclusively in the engine-private `session_effect_canonical` table; the public `effects.descriptor_json` column and the transcript write only the redacted projection produced by `EffectView::from_authority`.
+4. **`ProjectKey` and `ProjectSummary`**: Promoted into `latte-core`, exposing logical repository ownership across worktrees via `SessionSummary.project_key` and `EngineHandle::project_key()`.
+5. **`SessionProviderBinding.binding_version`**: Eliminates ambiguity with the protocol version (`#[serde(alias = "version")]`), while idempotency creation deduplication accepts both old and new digests.
+6. **`session_revision`, `turn_ordinal`, `effect_stage_marker`, and `ActiveSession`**: Completed full prefixing and disambiguation across snapshot, SSE, compaction state, and TUI model fields.
 
-### 批次 4：状态与错误词汇对齐（已落地）
+### Batch 4: State and Error Vocabulary Alignment (Implemented)
 
-系统显式区分三个正交状态维度：
+The system explicitly distinguishes three orthogonal state dimensions:
 
-1. **会话是否还能继续（`SessionLifecycle`，持久投影）**——`ready` 表示「会话可以
-   接收下一个 turn」，不是「上一个 turn 成功」。`lifecycle=ready` 时最新 turn 可能
-   是 completed、retryably failed 或 permission-denied 三种结局。
-2. **最后一个 turn 的结局（`SessionTurnSummary.status` + `failure_code`）**——
-   与维度 1 回答的问题不同：一个问「会话能否继续」，一个问「刚才那次结果如何」。
-3. **本次 CLI 调用的进程结局（`TerminalOutcome`，仅 CLI 侧）**——`classify()` 把
-   前两个维度合成进程退出分类。
+1. **Whether the session can continue (`SessionLifecycle`, durable projection)** -- `ready` means "the session can accept the next turn", not "the previous turn succeeded". When `lifecycle=ready`, the latest turn may have ended in one of three outcomes: completed, retryably failed, or permission-denied.
+2. **Outcome of the latest turn (`SessionTurnSummary.status` + `failure_code`)** -- answers a different question from dimension 1: one asks "can the session continue?", the other asks "how did the last attempt end?".
+3. **Process outcome of the current CLI invocation (`TerminalOutcome`, CLI-side only)** -- `classify()` synthesizes the first two dimensions into a process exit classification.
 
-本批已完成：
-- TUI 顶栏、底部状态栏、Turn 标题与 `Failure` 卡片显式区分 `Permission denied`、`Cancelled` 与 `Last turn failed · ready`。
-- CLI `ClientError` 将非 5xx 未知错误更名为 `Unclassified`（`code = "unclassified"`），并为 HTTP 422 新增 `IdempotencyMismatch`（`code = "idempotency_mismatch"`）。
-- 退役全部死 v1 信封与命令类型，同时原样保留 `reject_linked_turn` / `LinkedTurnRequiresSessionCommit` 权限守卫。
+Completed in this batch:
+- The TUI top bar, bottom status bar, Turn header, and `Failure` card explicitly distinguish `Permission denied`, `Cancelled`, and `Last turn failed · ready`.
+- CLI `ClientError` renames unknown non-5xx errors to `Unclassified` (`code = "unclassified"`) and adds `IdempotencyMismatch` (`code = "idempotency_mismatch"`) for HTTP 422.
+- Retired all dead v1 envelope and command types while keeping the `reject_linked_turn` / `LinkedTurnRequiresSessionCommit` permission guard intact.
 
-## 5. 遗留决策点
+## 5. Remaining Decision Points
 
-### 5.1 `Conversation` 术语边界（已收敛）
+### 5.1 `Conversation` Terminology Boundary (Converged)
 
-TUI 与核心状态已统一使用 Session（`ActiveSession`、`SessionDraft`、`/new` 描述与未绑定分组标题 `"Session"`），仅在 `conversation history` / `ConversationStore`（底层 JSONL 消息流存储）这一技术含义上保留。
+The TUI and core state uniformly use `Session` (`ActiveSession`, `SessionDraft`, `/new` description, and unbound group heading `"Session"`), retaining `Conversation` solely in its technical sense of `conversation history` / `ConversationStore` (the underlying JSONL message-stream store).
 
-### 5.2 `conversation_outbox` 表是否改名
+### 5.2 Whether to Rename the `conversation_outbox` Table
 
-该表同时承担 transcript 持久存储 + JSONL 落盘的事务性出箱两个职责；改名前需先
-决定是否拆表。批次 2 已在该表上把 `run_id` 列更名为 `turn_id`。
+This table currently serves two responsibilities: durable transcript storage and transactional outbox for flushing to JSONL; deciding whether to split the table must precede renaming it. Batch 2 already renamed the `run_id` column on this table to `turn_id`.
 
-### 5.3 transcript payload 的双重信任级别
+### 5.3 Dual Trust Levels of the Transcript Payload
 
-同一个 `payload` 字段：`payload.tool_calls` 是 provider 续跑队列，重启后据此恢复，
-属权威；effect descriptor 绝不可从 transcript 重建。类型上完全区分不出来，这是
-安全边界问题，不只是命名问题。
+Within the same `payload` field: `payload.tool_calls` is the provider continuation queue used to resume after a restart, making it authoritative; an effect descriptor must never be reconstructed from the transcript. Nothing in the type system distinguishes the two -- this is a security-boundary issue, not merely a naming issue.
 
-### 5.4 Round 与 compaction 的交互
+### 5.4 Interaction Between `Round` and Compaction
 
-Round 身份依赖 `transcript_entry.sequence`；任何改变 sequence 或移除 entry 的
-压缩方案会破坏 `tool_round_for_call` 反查。批次 3 的 `RoundId` 应先于这类方案
-落地。schema 14 的持久计数器 `tool_round_count` 不受压缩影响（计数不依赖反查），
-但「某个 call 属于第几 Round」的反查仍受影响。现状压缩只追加卡片、不改写既有
-sequence，该张力目前是受控的。
+`Round` identity depends on `transcript_entry.sequence`; any compaction scheme that alters sequence numbers or removes entries would break the `tool_round_for_call` reverse lookup. Batch 3's `RoundId` had to land before any such scheme. Schema 14's durable counter `tool_round_count` is unaffected by compaction (counting does not depend on reverse lookup), whereas looking up which `Round` a given call belongs to remains sensitive to sequence preservation. Because current compaction only appends cards and never rewrites existing sequence numbers, this tension is currently contained.
 
-### 5.5 两个 `timeout_ms` 的边界
+### 5.5 Boundary Between the Two `timeout_ms` Settings
 
-- `session.provider_timeout_ms`（默认 60s）：每一次 provider HTTP 请求的墙钟预算。
-- `providers.<name>.timeout_ms`（默认 60s）：provider 传输客户端自身的请求超时，
-  与上一项**取 min**。
-- `verification.timeout_ms`（默认 120s）：限制变更后验证命令的执行时长，与前两者
-  无关。
+- `session.provider_timeout_ms` (default 60s): wall-clock budget for each individual provider HTTP request.
+- `providers.<name>.timeout_ms` (default 60s): request timeout of the provider transport client itself; **takes the `min`** with the setting above.
+- `verification.timeout_ms` (default 120s): bounds the execution duration of post-mutation verification commands, independent of the first two.
 
-### 5.6 `session_ref` 的隐私边界
+### 5.6 Privacy Boundary of `session_ref`
 
-Provider 请求头携带的 `session_ref` 是内部 SessionId 的**无盐 SHA-256 截断**。它的
-唯一隐私属性是「不向原本不知道该 UUID 的一方暴露内部标识符」；不能声称跨
-Provider 不可关联——它对每个 Provider 都是同一个稳定值（这正是它能用于分组的
-原因），也不能防住已知 UUID 的猜测。若未来需要跨 Provider 不可关联，必须改用按
-Provider 分域加盐的 HMAC。
+The `session_ref` sent in provider request headers is an **unsalted truncated SHA-256** of the internal `SessionId`. Its sole privacy property is not exposing the raw internal identifier to a party that does not already know the UUID; it must not be claimed to be unlinkable across Providers -- it yields the same stable value for every Provider (which is why it can be used for grouping) -- nor does it resist guessing when the UUID is known. If cross-Provider unlinkability is ever required in the future, it must be replaced with a domain-separated per-Provider HMAC.
