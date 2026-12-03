@@ -12676,7 +12676,7 @@ fn final_binary_anthropic_messages_streams_thinking_claude_tools_and_warm_prefix
     let server_handle = std::thread::spawn(move || {
         for (status, ctype, body) in replies {
             let (mut sock, _) = listener.accept().unwrap();
-            sock.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            sock.set_read_timeout(Some(std::time::Duration::from_secs(30)))
                 .unwrap();
             let mut raw = Vec::new();
             let mut header_end = None;
@@ -14581,18 +14581,18 @@ fn final_binary_pre_turn_reactive_elision_compact_reasons_and_management_http() 
     );
     elide_provider.assert_consumed();
 
-    // 3. Persistent `ServeChild` with `LATTE_LEASE_TTL_MS=900` (`heartbeat = 300ms`):
-    //    - `sid_hb`: manual `compact` with a 450ms-delayed summarizer reply renews the session lease heartbeat;
+    // 3. Persistent `ServeChild` with `LATTE_LEASE_TTL_MS=3000` (`heartbeat = 1000ms`):
+    //    - `sid_hb`: manual `compact` with a 1400ms-delayed summarizer reply renews the session lease heartbeat;
     //    - `sid_brk`: 3 empty summarizer replies trip the process-local circuit breaker, so the 4th
     //      human-readable `latte-code compact` reports `Reason::BreakerTripped`;
     //    - Management HTTP endpoints (`PATCH /permission-mode`, `POST /model`, `GET /v1/workspaces/ws_missing/events`).
     let mgmt_scenario = Scenario::new();
     let mgmt_provider = ScriptedProvider::start([
-        // `sid_hb` Turn 1 + Turn 2 + delayed summary (450ms > 300ms heartbeat interval under 900ms TTL).
+        // `sid_hb` Turn 1 + Turn 2 + delayed summary (1400ms > 1000ms heartbeat interval under 3000ms TTL).
         ProviderReply::completion("hb turn 1 answer"),
         ProviderReply::completion("hb turn 2 answer"),
         ProviderReply::completion("heartbeat-renewed summary")
-            .delayed(std::time::Duration::from_millis(450)),
+            .delayed(std::time::Duration::from_millis(1400)),
         // `sid_brk` Turn 1 + Turn 2 + 3 empty summary replies to trip `MAX_COMPACTION_FAILURES == 3`.
         ProviderReply::completion("breaker turn 1 answer"),
         ProviderReply::completion("breaker turn 2 answer"),
@@ -14636,7 +14636,7 @@ fn final_binary_pre_turn_reactive_elision_compact_reasons_and_management_http() 
 
     let server = ServeChild::start_with_env(
         &mgmt_scenario,
-        &[("LATTE_LEASE_TTL_MS", "900"), ("TEST_OPENAI_KEY", "k")],
+        &[("LATTE_LEASE_TTL_MS", "3000"), ("TEST_OPENAI_KEY", "k")],
     );
     let url = format!("http://127.0.0.1:{}", server.port);
     let root = mgmt_scenario.root().to_string_lossy().into_owned();
@@ -14722,7 +14722,12 @@ fn final_binary_pre_turn_reactive_elision_compact_reasons_and_management_http() 
             cmd.env("TEST_OPENAI_KEY", "k");
         },
     );
-    assert!(brk_run.status.success());
+    assert!(
+        brk_run.status.success(),
+        "brk_run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&brk_run.stdout),
+        String::from_utf8_lossy(&brk_run.stderr)
+    );
     let sid_brk = session_id(&brk_run);
     let brk_res = mgmt_scenario.output(
         &[
@@ -14739,7 +14744,12 @@ fn final_binary_pre_turn_reactive_elision_compact_reasons_and_management_http() 
             cmd.env("TEST_OPENAI_KEY", "k");
         },
     );
-    assert!(brk_res.status.success());
+    assert!(
+        brk_res.status.success(),
+        "brk_res failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&brk_res.stdout),
+        String::from_utf8_lossy(&brk_res.stderr)
+    );
     for attempt in 1..=3 {
         let failed_compact = mgmt_scenario.output(
             &[

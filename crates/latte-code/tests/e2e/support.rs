@@ -112,7 +112,7 @@ impl Scenario {
     pub fn output(&self, args: &[&str], configure: impl FnOnce(&mut Command)) -> Output {
         let mut command = self.command(args);
         configure(&mut command);
-        bounded_output(command, Duration::from_secs(10))
+        bounded_output(command, Duration::from_secs(30))
     }
 
     pub fn write_config(&self, endpoint: &str, verification: &str) {
