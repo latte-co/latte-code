@@ -14581,24 +14581,25 @@ fn final_binary_pre_turn_reactive_elision_compact_reasons_and_management_http() 
     );
     elide_provider.assert_consumed();
 
-    // 3. Persistent `ServeChild` with `LATTE_LEASE_TTL_MS=3000` (`heartbeat = 1000ms`):
-    //    - `sid_hb`: manual `compact` with a 1400ms-delayed summarizer reply renews the session lease heartbeat;
-    //    - `sid_brk`: 3 empty summarizer replies trip the process-local circuit breaker, so the 4th
-    //      human-readable `latte-code compact` reports `Reason::BreakerTripped`;
-    //    - Management HTTP endpoints (`PATCH /permission-mode`, `POST /model`, `GET /v1/workspaces/ws_missing/events`).
+    // 3. Normal-lease server for seeding `sid_hb`, running the `sid_brk` circuit-breaker
+    //    assertions, and exercising management HTTP endpoints; followed by an isolated
+    //    short-lease `ServeChild` (`LATTE_LEASE_TTL_MS=6000`, `heartbeat = 2000ms`) dedicated
+    //    solely to `sid_hb`'s gated manual `compact`, directly asserting `runtime_lease`
+    //    renewal in SQLite and holding the summarizer open past the initial lease expiry.
     let mgmt_scenario = Scenario::new();
+    let hb_gate = crate::support::ReplyGate::new();
     let mgmt_provider = ScriptedProvider::start([
-        // `sid_hb` Turn 1 + Turn 2 + delayed summary (1400ms > 1000ms heartbeat interval under 3000ms TTL).
+        // `sid_hb` Turn 1 + Turn 2 seeded on the normal-lease server.
         ProviderReply::completion("hb turn 1 answer"),
         ProviderReply::completion("hb turn 2 answer"),
-        ProviderReply::completion("heartbeat-renewed summary")
-            .delayed(std::time::Duration::from_millis(1400)),
         // `sid_brk` Turn 1 + Turn 2 + 3 empty summary replies to trip `MAX_COMPACTION_FAILURES == 3`.
         ProviderReply::completion("breaker turn 1 answer"),
         ProviderReply::completion("breaker turn 2 answer"),
         ProviderReply::completion("   "),
         ProviderReply::completion("   "),
         ProviderReply::completion("   "),
+        // `sid_hb` gated summary on the isolated short-lease server.
+        ProviderReply::completion("heartbeat-renewed summary").gated(&hb_gate),
     ]);
     let mgmt_ep = mgmt_provider.endpoint();
     std::fs::create_dir_all(mgmt_scenario.home().join(".latte")).unwrap();
@@ -14634,10 +14635,7 @@ fn final_binary_pre_turn_reactive_elision_compact_reasons_and_management_http() 
     )
     .unwrap();
 
-    let server = ServeChild::start_with_env(
-        &mgmt_scenario,
-        &[("LATTE_LEASE_TTL_MS", "3000"), ("TEST_OPENAI_KEY", "k")],
-    );
+    let server = ServeChild::start_with_env(&mgmt_scenario, &[("TEST_OPENAI_KEY", "k")]);
     let url = format!("http://127.0.0.1:{}", server.port);
     let root = mgmt_scenario.root().to_string_lossy().into_owned();
     let (_, ws_body) = server.request(
@@ -14647,9 +14645,9 @@ fn final_binary_pre_turn_reactive_elision_compact_reasons_and_management_http() 
         Some(&serde_json::json!({ "path": root })),
         &[],
     );
-    let ws_id = ws_body["workspace_id"].as_str().unwrap();
+    let ws_id = ws_body["workspace_id"].as_str().unwrap().to_owned();
 
-    // `sid_hb`: 2 turns + delayed manual compact against the 90ms-TTL server.
+    // Seed `sid_hb` (2 turns) on the normal-lease server.
     let hb_run = mgmt_scenario.output(
         &[
             "--json",
@@ -14664,7 +14662,12 @@ fn final_binary_pre_turn_reactive_elision_compact_reasons_and_management_http() 
             cmd.env("TEST_OPENAI_KEY", "k");
         },
     );
-    assert!(hb_run.status.success());
+    assert!(
+        hb_run.status.success(),
+        "hb_run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&hb_run.stdout),
+        String::from_utf8_lossy(&hb_run.stderr)
+    );
     let sid_hb = session_id(&hb_run);
     let hb_turn2 = mgmt_scenario.output(
         &[
@@ -14681,33 +14684,14 @@ fn final_binary_pre_turn_reactive_elision_compact_reasons_and_management_http() 
             cmd.env("TEST_OPENAI_KEY", "k");
         },
     );
-    assert!(hb_turn2.status.success());
-    let hb_compact = mgmt_scenario.output(
-        &[
-            "compact",
-            &sid_hb,
-            "--server",
-            &url,
-            "--token",
-            &server.token,
-        ],
-        |cmd| {
-            cmd.env("TEST_OPENAI_KEY", "k");
-        },
-    );
     assert!(
-        hb_compact.status.success(),
-        "heartbeat compact failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&hb_compact.stdout),
-        String::from_utf8_lossy(&hb_compact.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&hb_compact.stdout).contains("summarized older history"),
-        "unexpected hb compact output: {}",
-        String::from_utf8_lossy(&hb_compact.stdout)
+        hb_turn2.status.success(),
+        "hb_turn2 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&hb_turn2.stdout),
+        String::from_utf8_lossy(&hb_turn2.stderr)
     );
 
-    // `sid_brk`: 2 turns + 3 failing compacts + 4th `Reason::BreakerTripped`.
+    // `sid_brk`: 2 turns + 3 failing compacts + 4th `Reason::BreakerTripped` on the normal-lease server.
     let brk_run = mgmt_scenario.output(
         &[
             "--json",
@@ -14788,13 +14772,12 @@ fn final_binary_pre_turn_reactive_elision_compact_reasons_and_management_http() 
         tripped_stdout.contains("compaction is temporarily unavailable"),
         "expected Reason::BreakerTripped output, got: {tripped_stdout}"
     );
-    mgmt_provider.assert_consumed();
 
-    // Management HTTP boundaries: `POST /permission-mode`, `POST /model`, `GET /v1/workspaces/ws_missing/events`.
+    // Management HTTP boundaries on the normal-lease server (`POST /permission-mode`, `POST /model`, `GET /v1/workspaces/ws_missing/events`).
     let bogus_sid = latte_core::SessionId::from_uuid(uuid::Uuid::now_v7()).to_string();
     let (pm_ok_st, pm_ok_body) = server.request(
         "POST",
-        &format!("/v1/sessions/{sid_hb}/permission-mode"),
+        &format!("/v1/sessions/{sid_brk}/permission-mode"),
         Some(&server.token),
         Some(&serde_json::json!({ "permission_mode": "auto_edit" })),
         &[],
@@ -14813,31 +14796,31 @@ fn final_binary_pre_turn_reactive_elision_compact_reasons_and_management_http() 
 
     let (pm_bad_st, _) = server.request(
         "POST",
-        &format!("/v1/sessions/{sid_hb}/permission-mode"),
+        &format!("/v1/sessions/{sid_brk}/permission-mode"),
         Some(&server.token),
         Some(&serde_json::json!({ "permission_mode": "not_a_mode" })),
         &[],
     );
     assert!(matches!(pm_bad_st, 400 | 422), "pm_bad_st={pm_bad_st}");
 
-    let (_, hb_snap) = server.request(
+    let (_, brk_snap) = server.request(
         "GET",
-        &format!("/v1/sessions/{sid_hb}"),
+        &format!("/v1/sessions/{sid_brk}"),
         Some(&server.token),
         None,
         &[],
     );
-    let hb_rev = hb_snap["snapshot"]["revision"].as_u64().unwrap();
+    let brk_revision = brk_snap["snapshot"]["revision"].as_u64().unwrap();
     let alt_binding = server_binding_for_model(&mgmt_scenario, Some("alt"));
 
     // Stale revision -> 409 with `current_revision`.
     let (sw_409_st, sw_409_body) = server.request(
         "POST",
-        &format!("/v1/sessions/{sid_hb}/model"),
+        &format!("/v1/sessions/{sid_brk}/model"),
         Some(&server.token),
         Some(&serde_json::json!({
             "binding": alt_binding,
-            "expected_session_revision": hb_rev + 99
+            "expected_session_revision": brk_revision + 99
         })),
         &[],
     );
@@ -14846,11 +14829,11 @@ fn final_binary_pre_turn_reactive_elision_compact_reasons_and_management_http() 
     // Valid switch to `alt` -> 200.
     let (sw_ok_st, sw_ok_body) = server.request(
         "POST",
-        &format!("/v1/sessions/{sid_hb}/model"),
+        &format!("/v1/sessions/{sid_brk}/model"),
         Some(&server.token),
         Some(&serde_json::json!({
             "binding": alt_binding,
-            "expected_session_revision": hb_rev
+            "expected_session_revision": brk_revision
         })),
         &[],
     );
@@ -14860,7 +14843,7 @@ fn final_binary_pre_turn_reactive_elision_compact_reasons_and_management_http() 
     // Same-model switch -> 200 idempotent no-op.
     let (sw_noop_st, _) = server.request(
         "POST",
-        &format!("/v1/sessions/{sid_hb}/model"),
+        &format!("/v1/sessions/{sid_brk}/model"),
         Some(&server.token),
         Some(&serde_json::json!({
             "binding": alt_binding,
@@ -14893,6 +14876,96 @@ fn final_binary_pre_turn_reactive_elision_compact_reasons_and_management_http() 
         &[],
     );
     assert_eq!(sse_missing_st, 200);
+    drop(server);
+
+    // Isolated short-lease server dedicated solely to `sid_hb` compaction heartbeat verification.
+    let hb_server = ServeChild::start_with_env(
+        &mgmt_scenario,
+        &[("LATTE_LEASE_TTL_MS", "6000"), ("TEST_OPENAI_KEY", "k")],
+    );
+    let hb_url = format!("http://127.0.0.1:{}", hb_server.port);
+    let _ = hb_server.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&hb_server.token),
+        Some(&serde_json::json!({ "path": root })),
+        &[],
+    );
+    let hb_scope = format!("session:{sid_hb}");
+    let hb_db_path = mgmt_scenario.database_path();
+    let hb_compact = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            mgmt_scenario.output(
+                &[
+                    "compact",
+                    &sid_hb,
+                    "--server",
+                    &hb_url,
+                    "--token",
+                    &hb_server.token,
+                ],
+                |cmd| {
+                    cmd.env("TEST_OPENAI_KEY", "k");
+                },
+            )
+        });
+        assert!(
+            mgmt_provider.wait_for_calls(8, std::time::Duration::from_secs(15)),
+            "gated summarizer request never arrived"
+        );
+        let read_hb_lease = || -> (i64, i64) {
+            let conn = rusqlite::Connection::open_with_flags(
+                &hb_db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            conn.query_row(
+                "SELECT fencing_token, expires_at_ms FROM runtime_lease WHERE scope = ?1",
+                [&hb_scope],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        let (initial_token, initial_expires_at_ms) = read_hb_lease();
+        assert!(initial_expires_at_ms > 0);
+        let hb_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut renewed_past_initial_expiry = false;
+        while std::time::Instant::now() < hb_deadline {
+            let (current_token, current_expires_at_ms) = read_hb_lease();
+            let now_ms = i64::try_from(latte_core::wall_time_ms()).unwrap();
+            if current_token == initial_token
+                && current_expires_at_ms > initial_expires_at_ms
+                && now_ms > initial_expires_at_ms
+                && current_expires_at_ms > now_ms
+            {
+                renewed_past_initial_expiry = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        hb_gate.release();
+        let output = worker.join().unwrap();
+        assert!(
+            renewed_past_initial_expiry,
+            "heartbeat did not renew runtime_lease past initial expiry {initial_expires_at_ms}"
+        );
+        output
+    });
+    assert!(
+        hb_compact.status.success(),
+        "heartbeat compact failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&hb_compact.stdout),
+        String::from_utf8_lossy(&hb_compact.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&hb_compact.stdout).contains("summarized older history"),
+        "unexpected hb compact output: {}",
+        String::from_utf8_lossy(&hb_compact.stdout)
+    );
+    mgmt_provider.assert_consumed();
 }
 
 #[test]
@@ -15066,33 +15139,29 @@ fn final_binary_anthropic_sse_stream_lease_loss_recovery_and_catalog_queries() {
     )
     .unwrap();
 
-    let server = ServeChild::start_with_env(
-        &ll_scenario,
-        &[("LATTE_LEASE_TTL_MS", "1800"), ("TEST_OPENAI_KEY", "k")],
-    );
-    let url = format!("http://127.0.0.1:{}", server.port);
+    let seed_server = ServeChild::start_with_env(&ll_scenario, &[("TEST_OPENAI_KEY", "k")]);
+    let seed_url = format!("http://127.0.0.1:{}", seed_server.port);
     let root = ll_scenario.root().to_string_lossy().into_owned();
-    let (_, ws_body) = server.request(
+    let _ = seed_server.request(
         "POST",
         "/v1/workspaces",
-        Some(&server.token),
+        Some(&seed_server.token),
         Some(&serde_json::json!({ "path": root })),
         &[],
     );
-    let ws_id = ws_body["workspace_id"].as_str().unwrap().to_owned();
     let db_path = ll_scenario.database_path();
     let binding = server_binding(&ll_scenario);
 
-    // Seed `sid_ll` (2 short turns).
+    // Seed `sid_ll` (2 short turns) on a normal-lease server so NTFS spikes never drop seed turns.
     let ll_r1 = ll_scenario.output(
         &[
             "--json",
             "run",
             "seed exact title match",
             "--server",
-            &url,
+            &seed_url,
             "--token",
-            &server.token,
+            &seed_server.token,
         ],
         |cmd| {
             cmd.env("TEST_OPENAI_KEY", "k");
@@ -15107,19 +15176,34 @@ fn final_binary_anthropic_sse_stream_lease_loss_recovery_and_catalog_queries() {
             &sid_ll,
             "second short",
             "--server",
-            &url,
+            &seed_url,
             "--token",
-            &server.token,
+            &seed_server.token,
         ],
         |cmd| {
             cmd.env("TEST_OPENAI_KEY", "k");
         },
     );
     assert!(ll_r2.status.success());
+    drop(seed_server);
+
+    // Scope `LATTE_LEASE_TTL_MS=1800` strictly to the intentional lease-loss sub-cases (2a..2c).
+    let short_lease_server = ServeChild::start_with_env(
+        &ll_scenario,
+        &[("LATTE_LEASE_TTL_MS", "1800"), ("TEST_OPENAI_KEY", "k")],
+    );
+    let (_, short_ws_body) = short_lease_server.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&short_lease_server.token),
+        Some(&serde_json::json!({ "path": root })),
+        &[],
+    );
+    let short_ws_id = short_ws_body["workspace_id"].as_str().unwrap().to_owned();
 
     // 2a. Steal lease during manual `compact` (`summarize_history` heartbeat failure + `active_turn_id == None`).
-    let port = server.port;
-    let tok = server.token.clone();
+    let port = short_lease_server.port;
+    let tok = short_lease_server.token.clone();
     let sid_ll_bg = sid_ll.clone();
     let compact_handle = std::thread::spawn(move || {
         raw_http_request(
@@ -15131,7 +15215,7 @@ fn final_binary_anthropic_sse_stream_lease_loss_recovery_and_catalog_queries() {
             &[],
         )
     });
-    assert!(ll_provider.wait_for_calls(3, std::time::Duration::from_secs(5)));
+    assert!(ll_provider.wait_for_calls(3, std::time::Duration::from_secs(10)));
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.busy_timeout(std::time::Duration::from_secs(5))
@@ -15146,10 +15230,11 @@ fn final_binary_anthropic_sse_stream_lease_loss_recovery_and_catalog_queries() {
     assert_ne!(compact_lost_st, 200);
 
     // 2b. Delete lease during active Turn 1 on `sid_rec` -> `recover_lease_loss` `Recovered`.
-    let (rec_st, rec_body) = server.create_session(&ws_id, "turn 1 lease deleted", &binding);
+    let (rec_st, rec_body) =
+        short_lease_server.create_session(&short_ws_id, "turn 1 lease deleted", &binding);
     assert_eq!(rec_st, 202);
     let sid_rec = rec_body["session_id"].as_str().unwrap().to_owned();
-    assert!(ll_provider.wait_for_calls(4, std::time::Duration::from_secs(5)));
+    assert!(ll_provider.wait_for_calls(4, std::time::Duration::from_secs(10)));
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.busy_timeout(std::time::Duration::from_secs(5))
@@ -15161,11 +15246,11 @@ fn final_binary_anthropic_sse_stream_lease_loss_recovery_and_catalog_queries() {
         .unwrap();
     }
     let mut rec_stopped = false;
-    for _ in 0..200 {
-        let (st, body) = server.request(
+    for _ in 0..300 {
+        let (st, body) = short_lease_server.request(
             "GET",
             &format!("/v1/sessions/{sid_rec}"),
-            Some(&server.token),
+            Some(&short_lease_server.token),
             None,
             &[],
         );
@@ -15178,10 +15263,11 @@ fn final_binary_anthropic_sse_stream_lease_loss_recovery_and_catalog_queries() {
     assert!(rec_stopped, "sid_rec never exited running after lease loss");
 
     // 2c. Bump `fencing_token` during active Turn 1 on `sid_fenced` -> `recover_lease_loss` `FencedNoop`.
-    let (fn_st, fn_body) = server.create_session(&ws_id, "turn 1 lease fenced", &binding);
+    let (fn_st, fn_body) =
+        short_lease_server.create_session(&short_ws_id, "turn 1 lease fenced", &binding);
     assert_eq!(fn_st, 202);
     let sid_fenced = fn_body["session_id"].as_str().unwrap().to_owned();
-    assert!(ll_provider.wait_for_calls(5, std::time::Duration::from_secs(5)));
+    assert!(ll_provider.wait_for_calls(5, std::time::Duration::from_secs(10)));
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.busy_timeout(std::time::Duration::from_secs(5))
@@ -15198,6 +15284,19 @@ fn final_binary_anthropic_sse_stream_lease_loss_recovery_and_catalog_queries() {
         .unwrap();
     }
     std::thread::sleep(std::time::Duration::from_millis(1200));
+    drop(short_lease_server);
+
+    // Normal-lease server for `sid_park` settle cancel (2d), `in_flight` follow-up dedup, and catalog queries (2e).
+    let server = ServeChild::start_with_env(&ll_scenario, &[("TEST_OPENAI_KEY", "k")]);
+    let url = format!("http://127.0.0.1:{}", server.port);
+    let (_, ws_body) = server.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&server.token),
+        Some(&serde_json::json!({ "path": root })),
+        &[],
+    );
+    let ws_id = ws_body["workspace_id"].as_str().unwrap().to_owned();
 
     // 2d. `acquire_parked` retry settle: park `sid_park` at `waiting_input`, hold lease for 25ms,
     //     and call `POST /v1/sessions/{sid_park}/cancel` -> settles and returns 200!

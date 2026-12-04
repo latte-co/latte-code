@@ -731,7 +731,7 @@ fn write_provider_reply(
     stop: &AtomicBool,
 ) -> Result<(), String> {
     if let Some(gate) = &reply.gate {
-        gate.wait_open(stop, Duration::from_secs(10))?;
+        gate.wait_open(stop, Duration::from_secs(25))?;
     }
     if !reply.delay_before_reply.is_zero() {
         let deadline = Instant::now() + reply.delay_before_reply;
