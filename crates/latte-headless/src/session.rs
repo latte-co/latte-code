@@ -270,6 +270,23 @@ pub enum SessionRuntimeError {
     Effect(String),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SummaryOutcome {
+    Summary(String),
+    Degraded,
+    Cancelled,
+}
+
+#[cfg(test)]
+impl SummaryOutcome {
+    fn as_deref(&self) -> Option<&str> {
+        match self {
+            Self::Summary(text) => Some(text.as_str()),
+            Self::Degraded | Self::Cancelled => None,
+        }
+    }
+}
+
 /// Transcript-first provider coordinator. The active cancellation map is
 /// process-local only; durable recovery remains in the engine.
 #[derive(Clone)]
@@ -1051,11 +1068,11 @@ impl SessionRuntimeService {
             )
             .await
         {
-            Ok(Some(summary)) => summary,
+            Ok(SummaryOutcome::Summary(summary)) => summary,
             // No in-flight turn exists to degrade into: surface the failure
             // (still counting it in the breaker) rather than pretending the
             // compaction happened.
-            Ok(None) => {
+            Ok(SummaryOutcome::Degraded | SummaryOutcome::Cancelled) => {
                 self.note_compaction_failure(session_id);
                 return Err(SessionRuntimeError::History(
                     "manual compaction summary request failed".into(),
@@ -3256,8 +3273,8 @@ impl SessionRuntimeService {
             .summarize_history(snapshot, &source, Some((&warm_prefix, repo_idx)), None)
             .await
         {
-            Ok(Some(summary)) => summary,
-            Ok(None) => {
+            Ok(SummaryOutcome::Summary(summary)) => summary,
+            Ok(SummaryOutcome::Degraded | SummaryOutcome::Cancelled) => {
                 self.note_compaction_failure(snapshot.session_id);
                 return Ok(PreparedHistory::Degraded(plain));
             }
@@ -3465,15 +3482,15 @@ impl SessionRuntimeService {
         source_text: &str,
         warm_prefix: Option<(&[Message], Option<usize>)>,
         lease: Option<&SessionLeaseGuard>,
-    ) -> Result<Option<String>, SessionRuntimeError> {
+    ) -> Result<SummaryOutcome, SessionRuntimeError> {
         let Ok(profile) = self.resolved_profile(&snapshot.binding) else {
-            return Ok(None);
+            return Ok(SummaryOutcome::Degraded);
         };
         let Ok(instructions) = profile.summarize_prompt() else {
-            return Ok(None);
+            return Ok(SummaryOutcome::Degraded);
         };
         let Ok(provider) = (self.provider)(&snapshot.binding) else {
-            return Ok(None);
+            return Ok(SummaryOutcome::Degraded);
         };
         let budget = profile.history_policy().budget().unwrap_or(0);
         let max_source_bytes = profile.compaction().max_summary_source_bytes;
@@ -3564,6 +3581,7 @@ impl SessionRuntimeService {
             loop {
                 tokio::select! {
                     completed = &mut output => break completed,
+                    () = cancellation.cancelled() => break output.await,
                     () = &mut heartbeat => {
                         if self
                             .engine
@@ -3591,18 +3609,22 @@ impl SessionRuntimeService {
         } else {
             output.await
         };
-        self.active
-            .lock()
-            .expect("active mutex poisoned")
-            .remove(&snapshot.session_id);
+        let cancelled = {
+            let mut active = self.active.lock().expect("active mutex poisoned");
+            active.remove(&snapshot.session_id);
+            cancellation.is_cancelled()
+        };
+        if cancelled || matches!(completed, Err(ProviderError::Cancelled)) {
+            return Ok(SummaryOutcome::Cancelled);
+        }
         let Some(message) = completed.ok().and_then(|response| response.message) else {
-            return Ok(None);
+            return Ok(SummaryOutcome::Degraded);
         };
         let trimmed = message.trim();
         if trimmed.is_empty() {
-            Ok(None)
+            Ok(SummaryOutcome::Degraded)
         } else {
-            Ok(Some(redact_session_text(trimmed)))
+            Ok(SummaryOutcome::Summary(redact_session_text(trimmed)))
         }
     }
 
@@ -4695,11 +4717,11 @@ impl SessionRuntimeService {
                 }
             }
         };
-        let cancelled = cancellation.is_cancelled();
-        self.active
-            .lock()
-            .expect("active mutex poisoned")
-            .remove(&session_id);
+        let cancelled = {
+            let mut active = self.active.lock().expect("active mutex poisoned");
+            active.remove(&session_id);
+            cancellation.is_cancelled()
+        };
         if cancelled {
             return self.mark_cancelled_started_effect_unknown(&started, lease);
         }
@@ -4856,6 +4878,9 @@ impl SessionRuntimeService {
                     let (rebased_snapshot, rebased_messages) = self
                         .maybe_compact_mid_turn(next, next_messages, &lease, false, &volatile)
                         .await?;
+                    if rebased_snapshot.lifecycle != SessionLifecycle::Running {
+                        return Ok(rebased_snapshot);
+                    }
                     snapshot = rebased_snapshot;
                     messages = rebased_messages;
                 }
@@ -5135,8 +5160,12 @@ impl SessionRuntimeService {
             // Provider-side failure: forced recovery reports no progress so
             // the caller surfaces the original overflow; an ordinary round
             // audits and continues.
-            Ok(Some(summary)) => summary,
-            Ok(None) => {
+            Ok(SummaryOutcome::Summary(summary)) => summary,
+            Ok(SummaryOutcome::Cancelled) => {
+                let interrupted = self.commit_provider_cancel(&snapshot, lease)?;
+                return Ok((interrupted, current_messages));
+            }
+            Ok(SummaryOutcome::Degraded) => {
                 if forced {
                     return Ok(unchanged!());
                 }
@@ -5301,22 +5330,18 @@ impl SessionRuntimeService {
                 }
             }
         };
-        self.active
-            .lock()
-            .expect("active mutex poisoned")
-            .remove(&session_id);
+        let cancelled = {
+            let mut active = self.active.lock().expect("active mutex poisoned");
+            active.remove(&session_id);
+            cancellation.is_cancelled()
+        };
+        let output = if cancelled {
+            Err(ProviderError::Cancelled)
+        } else {
+            output
+        };
         let finished = match output {
-            Err(ProviderError::Cancelled) => self.commit(
-                session_id,
-                turn_id,
-                snapshot.session_revision,
-                turn_revision,
-                CommitSessionTurnUpdate::Interrupt {
-                    source_key: format!("{turn_id}:provider-cancel"),
-                    reconciliation_effect_id: None,
-                },
-                lease,
-            )?,
+            Err(ProviderError::Cancelled) => self.commit_provider_cancel(&snapshot, lease)?,
             Err(ProviderError::ContextOverflow { .. }) if !overflow_retried => {
                 // The provider rejected the request against its real context
                 // window — the local byte budget is only an estimate, so this
@@ -5335,6 +5360,9 @@ impl SessionRuntimeService {
                         volatile,
                     )
                     .await?;
+                if rebased.lifecycle != SessionLifecycle::Running {
+                    return Ok(RoundFlow::Done(rebased));
+                }
                 if rebased.session_revision == snapshot.session_revision {
                     // No shrink was possible (no older eligible segments, a
                     // breaker trip, or a rebuilt request no smaller than the
@@ -5636,6 +5664,28 @@ impl SessionRuntimeService {
             }
         };
         Ok(RoundFlow::Done(finished))
+    }
+
+    fn commit_provider_cancel(
+        &self,
+        snapshot: &SessionSnapshot,
+        lease: &Lease,
+    ) -> Result<SessionSnapshot, SessionRuntimeError> {
+        let turn_id = snapshot
+            .active_turn_id
+            .ok_or(SessionRuntimeError::InvalidState)?;
+        let turn_revision = active_turn_revision(snapshot)?;
+        self.commit(
+            snapshot.session_id,
+            turn_id,
+            snapshot.session_revision,
+            turn_revision,
+            CommitSessionTurnUpdate::Interrupt {
+                source_key: format!("{turn_id}:provider-cancel"),
+                reconciliation_effect_id: None,
+            },
+            lease,
+        )
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -17055,5 +17105,274 @@ mod tests {
                 latte_engine::StorageError::SessionCommandReplayMismatch
             ))
         ));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn acknowledged_cancel_overrides_provider_ok_and_discards_queued_follow_up() {
+        struct SucceedAfterCancelProvider {
+            calls: std::sync::atomic::AtomicUsize,
+            in_flight_notify: tokio::sync::Notify,
+        }
+
+        impl Provider for SucceedAfterCancelProvider {
+            fn complete(
+                &self,
+                _request: ProviderRequest,
+                context: ProviderContext,
+            ) -> crate::provider::ProviderFuture<'_> {
+                let call_idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    assert_eq!(
+                        call_idx, 0,
+                        "queued follow-up must never start a second provider call after cancel"
+                    );
+                    self.in_flight_notify.notify_one();
+                    context.cancellation.cancelled().await;
+                    Ok(response(
+                        Some("late provider success after cancel"),
+                        Vec::new(),
+                    ))
+                })
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(root.path())
+            .build()
+            .unwrap();
+        let provider = Arc::new(SucceedAfterCancelProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            in_flight_notify: tokio::sync::Notify::new(),
+        });
+        let transitions = Arc::new(std::sync::Mutex::new(Vec::<(
+            SessionId,
+            String,
+            QueuedFollowUpStatus,
+        )>::new()));
+        let sink_transitions = Arc::clone(&transitions);
+        let sink: Arc<dyn SessionQueueStatusSink> =
+            Arc::new(move |sid: SessionId, qid: &str, st: QueuedFollowUpStatus| {
+                sink_transitions
+                    .lock()
+                    .unwrap()
+                    .push((sid, qid.to_owned(), st));
+            });
+        let provider_for_factory = Arc::clone(&provider);
+        let service = SessionRuntimeService::new(
+            engine,
+            root.path(),
+            SessionHistoryPolicy::default(),
+            Arc::new(move |_| {
+                Ok(crate::registry::ResolvedProvider {
+                    provider: Arc::clone(&provider_for_factory) as Arc<dyn Provider>,
+                    binding: crate::registry::ProviderModelBinding {
+                        binding_version: 1,
+                        provider_name: "openai".into(),
+                        provider_type: "openai-chat".into(),
+                        protocol: "chat_completions".into(),
+                        model: "gpt-4.1".into(),
+                        config_fingerprint: "cfg".into(),
+                        tools_fingerprint: "tools".into(),
+                        aliases: std::collections::BTreeMap::new(),
+                    },
+                })
+            }),
+        )
+        .with_queue_status_sink(sink);
+
+        let session_id = SessionId::from_uuid(Uuid::now_v7());
+        let notified = provider.in_flight_notify.notified();
+        let run_service = service.clone();
+        let turn_task = tokio::spawn(async move {
+            run_service
+                .start(session_id, "turn 1 before cancel".into(), binding(), None)
+                .await
+        });
+        notified.await;
+
+        let queued = service
+            .queue_follow_up_with_id(
+                session_id,
+                Some("q-after-cancel".into()),
+                "queued prompt that must not start".into(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(queued.position, 1);
+
+        let live = service.load_full(session_id).unwrap();
+        let live_turn_rev = active_turn_revision(&live).unwrap();
+        let cancel_ack = service
+            .cancel_durable(session_id, live.session_revision, live_turn_rev)
+            .unwrap();
+        assert_eq!(cancel_ack.session_id, session_id);
+
+        let settled = turn_task.await.unwrap().unwrap();
+        assert_eq!(settled.lifecycle, SessionLifecycle::Interrupted);
+        assert_eq!(
+            settled.turns.len(),
+            1,
+            "no new turn may be created for the queued item"
+        );
+        assert_eq!(
+            settled.turns[0].status,
+            latte_core::SessionTurnStatus::Interrupted
+        );
+        assert_eq!(
+            provider.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "provider must not be called for discarded follow-up"
+        );
+        assert_eq!(
+            service.queued_follow_up_status(session_id, "q-after-cancel"),
+            QueuedFollowUpStatus::Discarded
+        );
+        assert_eq!(
+            transitions.lock().unwrap().as_slice(),
+            &[(
+                session_id,
+                "q-after-cancel".into(),
+                QueuedFollowUpStatus::Discarded,
+            )]
+        );
+        assert!(
+            !settled
+                .transcript
+                .entries
+                .iter()
+                .any(|e| e.text.contains("late provider success after cancel")
+                    || e.text.contains("queued prompt that must not start")),
+            "neither late completion nor queued prompt may enter transcript"
+        );
+        assert!(
+            settled.transcript.entries.iter().any(|e| e
+                .text
+                .contains("1 queued follow-up prompt(s) were discarded")),
+            "terminal discard audit card must be recorded"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn acknowledged_cancel_during_mid_turn_summarizer_interrupts_and_discards_queue() {
+        struct OverflowThenCancelSummaryProvider {
+            calls: std::sync::atomic::AtomicUsize,
+            summary_in_flight: tokio::sync::Notify,
+        }
+
+        impl Provider for OverflowThenCancelSummaryProvider {
+            fn complete(
+                &self,
+                _request: ProviderRequest,
+                context: ProviderContext,
+            ) -> crate::provider::ProviderFuture<'_> {
+                let idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    match idx {
+                        0 | 1 => Ok(response(Some(&"a".repeat(3800)), Vec::new())),
+                        2 => Err(ProviderError::ContextOverflow {
+                            request_id: "req-overflow".into(),
+                        }),
+                        3 => {
+                            self.summary_in_flight.notify_one();
+                            context.cancellation.cancelled().await;
+                            Ok(response(Some("late summary after cancel"), Vec::new()))
+                        }
+                        other => panic!("unexpected provider call index {other}"),
+                    }
+                })
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(root.path())
+            .build()
+            .unwrap();
+        let provider = Arc::new(OverflowThenCancelSummaryProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            summary_in_flight: tokio::sync::Notify::new(),
+        });
+        let provider_for_factory = Arc::clone(&provider);
+        let policy = SessionHistoryPolicy {
+            max_request_bytes: 20_000,
+            max_input_bytes: 18_000,
+            reserved_output_bytes: 2_000,
+            context_cap_bytes: 256,
+            ..SessionHistoryPolicy::default()
+        };
+        let mut ctx_policy = ContextPolicy::from(policy.clone());
+        ctx_policy.compaction.strategy = latte_core::CompactionStrategy::SummarizeOnDiscard;
+        ctx_policy.compaction.retain_ratio = 20;
+        let service = SessionRuntimeService::new(
+            engine,
+            root.path(),
+            policy,
+            Arc::new(move |_| {
+                Ok(crate::registry::ResolvedProvider {
+                    provider: Arc::clone(&provider_for_factory) as Arc<dyn Provider>,
+                    binding: crate::registry::ProviderModelBinding {
+                        binding_version: 1,
+                        provider_name: "openai".into(),
+                        provider_type: "openai-chat".into(),
+                        protocol: "chat_completions".into(),
+                        model: "gpt-4.1".into(),
+                        config_fingerprint: "cfg".into(),
+                        tools_fingerprint: "tools".into(),
+                        aliases: std::collections::BTreeMap::new(),
+                    },
+                })
+            }),
+        )
+        .with_profile_catalog(Arc::new(ProfileCatalog::without_registry(ctx_policy)));
+
+        let session_id = SessionId::from_uuid(Uuid::now_v7());
+        let turn1 = service
+            .start(session_id, "seed history 1".into(), binding(), None)
+            .await
+            .unwrap();
+        let turn2 = service
+            .follow_up(session_id, turn1.session_revision, "seed history 2".into())
+            .await
+            .unwrap();
+        assert_eq!(turn2.lifecycle, SessionLifecycle::Ready);
+
+        let notified = provider.summary_in_flight.notified();
+        tokio::pin!(notified);
+        let run_service = service.clone();
+        let mut turn3_task = tokio::spawn(async move {
+            run_service
+                .follow_up(session_id, turn2.session_revision, "p".repeat(6_000))
+                .await
+        });
+        tokio::select! {
+            () = &mut notified => {}
+            early = &mut turn3_task => panic!("turn 3 finished before mid-turn summary: {early:?}"),
+        }
+
+        service
+            .queue_follow_up_with_id(
+                session_id,
+                Some("q-mid-summary-cancel".into()),
+                "must not run after mid-turn summary cancel".into(),
+                None,
+            )
+            .unwrap();
+        let live = service.load_full(session_id).unwrap();
+        let live_turn_rev = active_turn_revision(&live).unwrap();
+        service
+            .cancel_durable(session_id, live.session_revision, live_turn_rev)
+            .unwrap();
+
+        let settled = turn3_task.await.unwrap().unwrap();
+        assert_eq!(settled.lifecycle, SessionLifecycle::Interrupted);
+        assert_eq!(settled.turns.len(), 3);
+        assert_eq!(
+            service.queued_follow_up_status(session_id, "q-mid-summary-cancel"),
+            QueuedFollowUpStatus::Discarded
+        );
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 }

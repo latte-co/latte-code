@@ -1149,3 +1149,207 @@ async fn queue_follow_up_client_queue_id_deduplicates_and_rejects_mismatch() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn acknowledged_cancel_overrides_late_provider_success_and_discards_queue() {
+    struct SucceedOnCancelProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    impl Provider for SucceedOnCancelProvider {
+        fn complete(&self, _: ProviderRequest, context: ProviderContext) -> ProviderFuture<'_> {
+            let idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let started = Arc::clone(&self.started);
+            Box::pin(async move {
+                assert_eq!(idx, 0, "discarded queued item must not invoke provider");
+                started.notify_one();
+                context.cancellation.cancelled().await;
+                Ok(ProviderResponse {
+                    message: Some("late provider completion".into()),
+                    tool_calls: Vec::new(),
+                    input_request: None,
+                    usage: ProviderUsage::default(),
+                    finish_reason: Some(latte_headless::provider::FinishReason::Stop),
+                    provider_state: None,
+                })
+            })
+        }
+    }
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let provider = Arc::new(SucceedOnCancelProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        started: Arc::clone(&started),
+    });
+    let provider_for_factory = Arc::clone(&provider);
+    let factory: latte_headless::session::SessionProviderFactory =
+        Arc::new(move |binding: &SessionProviderBinding| {
+            Ok(ResolvedProvider {
+                provider: Arc::clone(&provider_for_factory) as Arc<dyn Provider>,
+                binding: ProviderModelBinding {
+                    binding_version: binding.binding_version,
+                    provider_name: binding.provider_name.clone(),
+                    provider_type: binding.provider_type.clone(),
+                    protocol: binding.protocol.clone(),
+                    model: binding.model.clone(),
+                    config_fingerprint: binding.config_fingerprint.clone(),
+                    tools_fingerprint: binding.tools_fingerprint.clone(),
+                    aliases: binding.aliases.clone(),
+                },
+            })
+        });
+    let builder: WorkspaceRuntimeBuilder = Arc::new(move |root: &std::path::Path| {
+        let db = root.join(".latte/state.db");
+        std::fs::create_dir_all(db.parent().unwrap()).map_err(|e| e.to_string())?;
+        let engine = latte_engine::EngineBuilder::new()
+            .workspace_root(root)
+            .database_path(&db)
+            .conversation_root(root.join(".latte/sessions"))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let runtime = latte_headless::session::SessionRuntimeService::new(
+            engine.clone(),
+            root,
+            Default::default(),
+            factory.clone(),
+        );
+        let registry = Arc::new(
+            latte_headless::registry::ProviderRegistry::parse_jsonc(
+                r#"{version:1,default_model:'p/m',providers:{p:{type:'openai-chat',models:['m'],base_url:'https://api.example/v1',api_key:{source:'env',name:'KEY'}}}}"#,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        Ok(latte_server::BuiltWorkspace {
+            engine,
+            runtime,
+            registry,
+        })
+    });
+    let state = new_state(TOKEN.to_string(), builder, Arc::new(|_| None));
+    let workspace = tempfile::tempdir().unwrap();
+    let workspace_id = create_workspace(&state, &workspace.path().to_string_lossy()).await;
+
+    let sse_resp = router(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/workspaces/{workspace_id}/events"))
+                .method(Method::GET)
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("accept", "text/event-stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+
+    let notified = started.notified();
+    let command_id = uuid::Uuid::now_v7().to_string();
+    let session_id = uuid::Uuid::now_v7().to_string();
+    let (create_st, _) = call_with_headers(
+        &state,
+        Method::POST,
+        &format!("/v1/workspaces/{workspace_id}/sessions"),
+        Some(serde_json::json!({
+            "session_id": session_id,
+            "command_id": command_id,
+            "prompt": "active turn to cancel",
+            "binding": valid_binding(),
+        })),
+        &[("idempotency-key", &command_id)],
+    )
+    .await;
+    assert_eq!(create_st, StatusCode::ACCEPTED);
+    notified.await;
+
+    let (q_st, q_body) = call(
+        &state,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/queue"),
+        Some(serde_json::json!({
+            "queue_id": "q-cancel-win",
+            "prompt": "queued prompt must be discarded",
+        })),
+    )
+    .await;
+    assert_eq!(q_st, StatusCode::ACCEPTED);
+    assert_eq!(q_body["queue_id"].as_str(), Some("q-cancel-win"));
+
+    let (_, live_body) = call(
+        &state,
+        Method::GET,
+        &format!("/v1/sessions/{session_id}"),
+        None,
+    )
+    .await;
+    let srev = live_body["snapshot"]["revision"].as_u64().unwrap();
+    let trev = live_body["snapshot"]["turns"][0]["turn_revision"]
+        .as_u64()
+        .unwrap();
+
+    let (cancel_st, _) = call(
+        &state,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/cancel"),
+        Some(serde_json::json!({
+            "expected_session_revision": srev,
+            "expected_turn_revision": trev,
+        })),
+    )
+    .await;
+    assert_eq!(cancel_st, StatusCode::OK);
+
+    let mut settled = false;
+    for _ in 0..200 {
+        let (st, b) = call(
+            &state,
+            Method::GET,
+            &format!("/v1/sessions/{session_id}"),
+            None,
+        )
+        .await;
+        if st == StatusCode::OK && b["snapshot"]["lifecycle"].as_str() != Some("running") {
+            assert_eq!(b["snapshot"]["lifecycle"].as_str(), Some("interrupted"));
+            assert_eq!(b["snapshot"]["turns"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                b["snapshot"]["turns"][0]["status"].as_str(),
+                Some("interrupted")
+            );
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(settled, "session did not settle as interrupted");
+
+    let (q_get_st, q_get_body) = call(
+        &state,
+        Method::GET,
+        &format!("/v1/sessions/{session_id}/queue/q-cancel-win"),
+        None,
+    )
+    .await;
+    assert_eq!(q_get_st, StatusCode::OK);
+    assert_eq!(q_get_body["status"].as_str(), Some("discarded"));
+
+    use futures::StreamExt;
+    let mut stream = sse_resp.into_body().into_data_stream();
+    let mut buf = String::new();
+    let mut saw_discarded_event = false;
+    while let Ok(Some(Ok(chunk))) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), stream.next()).await
+    {
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        if buf.contains("\"queue_id\":\"q-cancel-win\"") && buf.contains("\"status\":\"discarded\"")
+        {
+            saw_discarded_event = true;
+            break;
+        }
+    }
+    assert!(
+        saw_discarded_event,
+        "SSE never emitted discarded queue_status: {buf}"
+    );
+}

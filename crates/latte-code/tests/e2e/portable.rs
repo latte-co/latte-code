@@ -6336,11 +6336,15 @@ fn final_binary_server_rejects_only_stale_queued_item_and_runs_matching_tail_onc
         &[],
     );
     assert_eq!(cancel_code, 200);
+    // Release the pending provider completion immediately after `POST /cancel` returns 200:
+    // even if the provider finishes returning a 200 OK completion right after cancellation was
+    // acknowledged, the runtime must honor cancellation, interrupt Turn 3, discard `third_queue_id`,
+    // and never create a 4th turn.
+    turn3_gate.release();
 
     let sse_discarded = sse_status_rx
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("expected queue_status discarded SSE event for item C");
-    turn3_gate.release();
     assert_eq!(
         sse_discarded["queue_id"].as_str(),
         Some(third_queue_id.as_str())
@@ -6358,6 +6362,39 @@ fn final_binary_server_rejects_only_stale_queued_item_and_runs_matching_tail_onc
     );
     assert_eq!(third_get_code, 200);
     assert_eq!(third_get_body["status"].as_str(), Some("discarded"));
+
+    let mut cancelled_snap = serde_json::Value::Null;
+    for _ in 0..200 {
+        let (st, snap_body) = server.request(
+            "GET",
+            &format!("/v1/sessions/{session_id}"),
+            Some(&server.token),
+            None,
+            &[],
+        );
+        if st == 200 && snap_body["snapshot"]["lifecycle"].as_str() != Some("running") {
+            cancelled_snap = snap_body["snapshot"].clone();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(cancelled_snap["lifecycle"].as_str(), Some("interrupted"));
+    assert_eq!(
+        cancelled_snap["turns"].as_array().unwrap().len(),
+        3,
+        "discarded item C must not create a 4th turn"
+    );
+    assert_eq!(
+        cancelled_snap["turns"][2]["status"].as_str(),
+        Some("interrupted")
+    );
+    assert_eq!(
+        provider.requests().len(),
+        3,
+        "discarded item C must not invoke the provider"
+    );
+    let cancelled_transcript = serde_json::to_string(&cancelled_snap["transcript"]).unwrap();
+    assert!(!cancelled_transcript.contains("item C queued before peer cancel"));
 
     // Unknown `queue_id` (both on a session with settled history and on a session with none)
     // returns `200 {"status": "expired"}`.
