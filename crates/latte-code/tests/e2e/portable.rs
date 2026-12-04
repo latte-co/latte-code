@@ -6336,11 +6336,11 @@ fn final_binary_server_rejects_only_stale_queued_item_and_runs_matching_tail_onc
         &[],
     );
     assert_eq!(cancel_code, 200);
-    turn3_gate.release();
 
     let sse_discarded = sse_status_rx
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("expected queue_status discarded SSE event for item C");
+    turn3_gate.release();
     assert_eq!(
         sse_discarded["queue_id"].as_str(),
         Some(third_queue_id.as_str())
