@@ -19042,3 +19042,349 @@ data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"inpu
     );
     ab_prov.assert_consumed();
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn final_binary_cancel_during_input_summary_and_post_cancel_lease_heartbeat() {
+    // 1. Cancel acknowledged while `POST /v1/sessions/{id}/input` is awaiting pre-continuation
+    //    history summarization: the parked `waiting_input` turn must settle as `interrupted`,
+    //    never commit `ProvideInput` or invoke the continuation provider call, and discard
+    //    any queued follow-up.
+    let p1_scenario = Scenario::new();
+    let input_sum_gate = crate::support::ReplyGate::new();
+    let p1_provider = ScriptedProvider::start([
+        ProviderReply::completion(&"A".repeat(2_000)),
+        ProviderReply::completion(&"B".repeat(3_000)),
+        ProviderReply::input_request("shape", "Which shape?", false),
+        ProviderReply::completion("late input summary").gated(&input_sum_gate),
+    ]);
+    let p1_ep = p1_provider.endpoint();
+    std::fs::create_dir_all(p1_scenario.home().join(".latte")).unwrap();
+    std::fs::write(
+        p1_scenario.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{
+                version: 1,
+                default_model: "main/mock",
+                providers: {{
+                    main: {{
+                        type: "openai-chat",
+                        models: ["mock"],
+                        endpoint: {p1_ep:?},
+                        api_key: {{ source: "env", name: "TEST_OPENAI_KEY" }},
+                        compatibility_input_request: true,
+                        max_attempts: 1
+                    }}
+                }},
+                verification: {{ argv: ["verification-must-not-run"] }},
+                session: {{
+                    max_request_bytes: 5600,
+                    max_input_bytes: 5600,
+                    reserved_output_bytes: 1,
+                    context_cap_bytes: 65536,
+                    provider_timeout_ms: 60000,
+                    compaction: {{
+                        enabled: true,
+                        max_summary_source_bytes: 8192
+                    }}
+                }}
+            }}"#
+        ),
+    )
+    .unwrap();
+    let p1_server = ServeChild::start_with_env(&p1_scenario, &[("TEST_OPENAI_KEY", "k")]);
+    let p1_root = p1_scenario.root().to_string_lossy().into_owned();
+    let (_, p1_ws_body) = p1_server.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&p1_server.token),
+        Some(&serde_json::json!({ "path": p1_root })),
+        &[],
+    );
+    let p1_ws_id = p1_ws_body["workspace_id"].as_str().unwrap().to_string();
+    let p1_binding = server_binding(&p1_scenario);
+    let (p1_create_st, p1_create_body) =
+        p1_server.create_session(&p1_ws_id, &"x".repeat(3_000), &p1_binding);
+    assert_eq!(p1_create_st, 202);
+    let p1_sid = p1_create_body["session_id"].as_str().unwrap().to_string();
+
+    let p1_ready = wait_session_lifecycle(&p1_server, &p1_sid, "ready");
+    let p1_ready_rev = p1_ready["snapshot"]["revision"].as_u64().unwrap();
+    let p1_follow_cmd = "01900000-0000-7000-8000-00000000f101";
+    let (p1_follow_st, p1_follow_body) = p1_server.request(
+        "POST",
+        &format!("/v1/sessions/{p1_sid}/follow-up"),
+        Some(&p1_server.token),
+        Some(&serde_json::json!({
+            "command_id": p1_follow_cmd,
+            "prompt": "second",
+            "expected_session_revision": p1_ready_rev,
+        })),
+        &[("Idempotency-Key", p1_follow_cmd)],
+    );
+    assert_eq!(p1_follow_st, 202, "{p1_follow_body}");
+
+    let p1_parked = wait_session_lifecycle(&p1_server, &p1_sid, "waiting_input");
+    let parked_session_rev = p1_parked["snapshot"]["revision"].as_u64().unwrap();
+    let parked_turn_rev = p1_parked["snapshot"]["pending"]["expected_turn_revision"]
+        .as_u64()
+        .unwrap();
+
+    let (p1_q_st, p1_q_body) = p1_server.request(
+        "POST",
+        &format!("/v1/sessions/{p1_sid}/queue"),
+        Some(&p1_server.token),
+        Some(&serde_json::json!({
+            "queue_id": "q-e2e-input-sum-cancel",
+            "prompt": "queued prompt must be discarded",
+        })),
+        &[],
+    );
+    assert_eq!(p1_q_st, 202, "{p1_q_body}");
+
+    let (p1_in_st, p1_in_body) = std::thread::scope(|scope| {
+        let input_worker = scope.spawn(|| {
+            p1_server.request(
+                "POST",
+                &format!("/v1/sessions/{p1_sid}/input"),
+                Some(&p1_server.token),
+                Some(&serde_json::json!({
+                    "request_id": "shape",
+                    "value": "y".repeat(2_000),
+                    "expected_session_revision": parked_session_rev,
+                    "expected_turn_revision": parked_turn_rev,
+                })),
+                &[],
+            )
+        });
+        assert!(
+            p1_provider.wait_for_calls(4, std::time::Duration::from_secs(15)),
+            "input-path summarizer request never arrived"
+        );
+        let (cancel_st, cancel_body) = p1_server.request(
+            "POST",
+            &format!("/v1/sessions/{p1_sid}/cancel"),
+            Some(&p1_server.token),
+            Some(&serde_json::json!({
+                "expected_session_revision": parked_session_rev,
+                "expected_turn_revision": parked_turn_rev,
+            })),
+            &[],
+        );
+        assert_eq!(cancel_st, 200, "{cancel_body}");
+        input_sum_gate.release();
+        input_worker.join().unwrap()
+    });
+    assert_eq!(p1_in_st, 200, "{p1_in_body}");
+    assert_eq!(p1_in_body["snapshot"]["lifecycle"].as_str(), Some("failed"));
+    assert_eq!(p1_in_body["snapshot"]["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        p1_in_body["snapshot"]["turns"][1]["status"].as_str(),
+        Some("failed")
+    );
+    assert_eq!(
+        p1_in_body["snapshot"]["turns"][1]["failure_code"].as_str(),
+        Some("cancelled")
+    );
+    let (p1_status_code, p1_status_body) = p1_server.request(
+        "GET",
+        &format!("/v1/sessions/{p1_sid}/queue/q-e2e-input-sum-cancel"),
+        Some(&p1_server.token),
+        None,
+        &[],
+    );
+    assert_eq!(p1_status_code, 200);
+    assert_eq!(p1_status_body["status"].as_str(), Some("discarded"));
+    assert_eq!(
+        p1_provider.requests().len(),
+        4,
+        "neither input continuation nor queued follow-up may invoke the provider"
+    );
+    p1_provider.assert_consumed();
+    drop(p1_server);
+
+    // 2. Post-cancel lease heartbeat: a non-streaming `openai-chat` response sends `200 OK`
+    //    headers immediately so `OpenAiProvider` is parked inside `response.json().await`,
+    //    then `POST /cancel` acknowledges `200 OK`, and the response body stays unread past
+    //    the isolated `LATTE_LEASE_TTL_MS=4500` initial expiry (`heartbeat = 1500ms`).
+    //    SQLite `runtime_lease.expires_at_ms` must renew after `POST /cancel` past the initial
+    //    expiry, and once the body flushes the turn must settle cleanly as `interrupted`.
+    let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_body_ep = format!(
+        "http://127.0.0.1:{}/v1/chat/completions",
+        tcp_listener.local_addr().unwrap().port()
+    );
+    let (headers_sent_tx, headers_sent_rx) = std::sync::mpsc::channel::<()>();
+    let (release_body_tx, release_body_rx) = std::sync::mpsc::channel::<()>();
+    let slow_server_thread = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut stream, _) = tcp_listener.accept().unwrap();
+        let mut req_buf = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            req_buf.extend_from_slice(&chunk[..n]);
+        }
+        let payload = br#"{"id":"slow-1","choices":[{"index":0,"message":{"role":"assistant","content":"late body after lease renewal"},"finish_reason":"stop"}]}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+        .unwrap();
+        stream.flush().unwrap();
+        headers_sent_tx.send(()).unwrap();
+        release_body_rx.recv().unwrap();
+        stream.write_all(payload).unwrap();
+        stream.flush().unwrap();
+    });
+
+    let p2_scenario = Scenario::new();
+    std::fs::create_dir_all(p2_scenario.home().join(".latte")).unwrap();
+    std::fs::write(
+        p2_scenario.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{
+                version: 1,
+                default_model: "main/mock",
+                providers: {{
+                    main: {{
+                        type: "openai-chat",
+                        streaming: false,
+                        models: ["mock"],
+                        endpoint: {slow_body_ep:?},
+                        api_key: {{ source: "env", name: "TEST_OPENAI_KEY" }},
+                        max_attempts: 1
+                    }}
+                }},
+                verification: {{ argv: ["verification-must-not-run"] }},
+                session: {{
+                    provider_timeout_ms: 60000
+                }}
+            }}"#
+        ),
+    )
+    .unwrap();
+    let p2_server = ServeChild::start_with_env(
+        &p2_scenario,
+        &[("LATTE_LEASE_TTL_MS", "4500"), ("TEST_OPENAI_KEY", "k")],
+    );
+    let p2_root = p2_scenario.root().to_string_lossy().into_owned();
+    let (_, p2_ws_body) = p2_server.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&p2_server.token),
+        Some(&serde_json::json!({ "path": p2_root })),
+        &[],
+    );
+    let p2_ws_id = p2_ws_body["workspace_id"].as_str().unwrap().to_string();
+    let p2_binding = server_binding(&p2_scenario);
+    let (p2_create_st, p2_create_body) =
+        p2_server.create_session(&p2_ws_id, "slow post-cancel body drain", &p2_binding);
+    assert_eq!(p2_create_st, 202);
+    let p2_sid = p2_create_body["session_id"].as_str().unwrap().to_string();
+
+    headers_sent_rx
+        .recv_timeout(std::time::Duration::from_secs(15))
+        .expect("provider never entered non-streaming body read");
+
+    let (p2_q_st, _) = p2_server.request(
+        "POST",
+        &format!("/v1/sessions/{p2_sid}/queue"),
+        Some(&p2_server.token),
+        Some(&serde_json::json!({
+            "queue_id": "q-e2e-slow-drain",
+            "prompt": "must discard after slow drain",
+        })),
+        &[],
+    );
+    assert_eq!(p2_q_st, 202);
+
+    let p2_db_path = p2_scenario.database_path();
+    let p2_scope = format!("session:{p2_sid}");
+    let read_p2_lease = || -> (i64, i64) {
+        let conn = rusqlite::Connection::open_with_flags(
+            &p2_db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        conn.query_row(
+            "SELECT fencing_token, expires_at_ms FROM runtime_lease WHERE scope = ?1",
+            [&p2_scope],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    let (initial_token, initial_expires_at_ms) = read_p2_lease();
+
+    let (_, live_p2) = p2_server.request(
+        "GET",
+        &format!("/v1/sessions/{p2_sid}"),
+        Some(&p2_server.token),
+        None,
+        &[],
+    );
+    let active_session_rev = live_p2["snapshot"]["revision"].as_u64().unwrap();
+    let active_turn_rev = live_p2["snapshot"]["turns"][0]["turn_revision"]
+        .as_u64()
+        .unwrap();
+    let (p2_cancel_st, p2_cancel_body) = p2_server.request(
+        "POST",
+        &format!("/v1/sessions/{p2_sid}/cancel"),
+        Some(&p2_server.token),
+        Some(&serde_json::json!({
+            "expected_session_revision": active_session_rev,
+            "expected_turn_revision": active_turn_rev,
+        })),
+        &[],
+    );
+    assert_eq!(p2_cancel_st, 200, "{p2_cancel_body}");
+    let (_, expires_at_cancel_ms) = read_p2_lease();
+
+    let hb_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut renewed_after_cancel_past_initial = false;
+    while std::time::Instant::now() < hb_deadline {
+        let (current_token, current_expires_at_ms) = read_p2_lease();
+        let now_ms = i64::try_from(latte_core::wall_time_ms()).unwrap();
+        if current_token == initial_token
+            && current_expires_at_ms > expires_at_cancel_ms
+            && now_ms > initial_expires_at_ms
+            && current_expires_at_ms > now_ms
+        {
+            renewed_after_cancel_past_initial = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    release_body_tx.send(()).unwrap();
+    slow_server_thread.join().unwrap();
+    assert!(
+        renewed_after_cancel_past_initial,
+        "heartbeat stopped renewing runtime_lease after POST /cancel (initial_expires={initial_expires_at_ms}, cancel_expires={expires_at_cancel_ms})"
+    );
+
+    let p2_settled = wait_session_lifecycle(&p2_server, &p2_sid, "interrupted");
+    assert_eq!(p2_settled["snapshot"]["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        p2_settled["snapshot"]["turns"][0]["status"].as_str(),
+        Some("interrupted")
+    );
+    let p2_transcript = serde_json::to_string(&p2_settled["snapshot"]["transcript"]).unwrap();
+    assert!(!p2_transcript.contains("late body after lease renewal"));
+    assert!(!p2_transcript.contains("must discard after slow drain"));
+
+    let (p2_status_code, p2_status_body) = p2_server.request(
+        "GET",
+        &format!("/v1/sessions/{p2_sid}/queue/q-e2e-slow-drain"),
+        Some(&p2_server.token),
+        None,
+        &[],
+    );
+    assert_eq!(p2_status_code, 200);
+    assert_eq!(p2_status_body["status"].as_str(), Some("discarded"));
+}

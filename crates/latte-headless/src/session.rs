@@ -743,6 +743,9 @@ enum PreparedHistory {
     /// the budget): degrade to the silent-discard behavior, with a durable
     /// failure audit card.
     Degraded(Vec<Message>),
+    /// Compaction was explicitly cancelled while the summary request was in
+    /// flight; callers must abort continuation and preserve cancellation.
+    Cancelled,
 }
 
 impl SessionRunnerGuard {
@@ -1810,7 +1813,10 @@ impl SessionRuntimeService {
                 reminder,
             )
         };
-        let prepared = match self.prepare_history(&snapshot, &prompt, &volatile).await {
+        let prepared = match self
+            .prepare_history(&snapshot, &prompt, &volatile, None)
+            .await
+        {
             Ok(prepared) => prepared,
             Err(error) => {
                 self.restore_reminder(session_id, armed_reminder);
@@ -1823,6 +1829,12 @@ impl SessionRuntimeService {
             | PreparedHistory::Degraded(messages)
             | PreparedHistory::Elided { messages, .. }
             | PreparedHistory::Summarized { messages, .. } => messages.clone(),
+            PreparedHistory::Cancelled => {
+                let error = SessionRuntimeError::Provider(ProviderError::Cancelled);
+                self.restore_reminder(session_id, armed_reminder);
+                signal_accept(accept, Err(classify_create_error(&error)));
+                return Err(error);
+            }
         };
         let turn_id = new_turn_id();
         let lease = match self.acquire(session_id) {
@@ -2422,6 +2434,7 @@ impl SessionRuntimeService {
     }
 
     /// Provides a non-secret request value and continues the same child.
+    #[allow(clippy::too_many_lines)]
     pub async fn provide_input(
         &self,
         session_id: SessionId,
@@ -2445,6 +2458,7 @@ impl SessionRuntimeService {
         {
             return Err(SessionRuntimeError::InvalidState);
         }
+        let lease = self.acquire_parked_async(session_id).await?;
         // A reminder armed while the turn was parked at the input gate
         // belongs to this answer; the repository snapshot is rebuilt fresh.
         let (volatile, armed_reminder) = {
@@ -2459,7 +2473,10 @@ impl SessionRuntimeService {
                 reminder,
             )
         };
-        let prepared = match self.prepare_history(&snapshot, &value, &volatile).await {
+        let prepared = match self
+            .prepare_history(&snapshot, &value, &volatile, Some(&lease))
+            .await
+        {
             Ok(prepared) => prepared,
             Err(error) => {
                 // The answer turn was not resumed: the armed reminder still
@@ -2473,10 +2490,24 @@ impl SessionRuntimeService {
             | PreparedHistory::Degraded(messages)
             | PreparedHistory::Elided { messages, .. }
             | PreparedHistory::Summarized { messages, .. } => messages.clone(),
+            PreparedHistory::Cancelled => {
+                return self.interrupt_cancelled_input_turn(
+                    session_id,
+                    turn_id,
+                    snapshot.session_revision,
+                    turn.turn_revision,
+                    armed_reminder,
+                    lease,
+                );
+            }
         };
-        let provider = (self.provider)(&snapshot.binding)
-            .map_err(SessionRuntimeError::ProviderConfiguration)?;
-        let lease = self.acquire_parked_async(session_id).await?;
+        let provider = match (self.provider)(&snapshot.binding) {
+            Ok(provider) => provider,
+            Err(error) => {
+                self.restore_reminder(session_id, armed_reminder);
+                return Err(SessionRuntimeError::ProviderConfiguration(error));
+            }
+        };
         // Adopt-or-create the queue intake under the lease (issue #22): the
         // prompts queued while this turn was parked survive the resume and
         // run when this turn's own drain reaches them.
@@ -2539,6 +2570,34 @@ impl SessionRuntimeService {
             }
         };
         Box::pin(self.drain_mailbox(done, runner)).await
+    }
+
+    fn interrupt_cancelled_input_turn(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        expected_session_revision: u64,
+        expected_turn_revision: u64,
+        armed_reminder: Option<String>,
+        lease: SessionLeaseGuard,
+    ) -> Result<SessionSnapshot, SessionRuntimeError> {
+        self.restore_reminder(session_id, armed_reminder);
+        let interrupted = self.commit(
+            session_id,
+            turn_id,
+            expected_session_revision,
+            expected_turn_revision,
+            CommitSessionTurnUpdate::Interrupt {
+                source_key: format!("{turn_id}:cancel"),
+                reconciliation_effect_id: None,
+            },
+            &lease,
+        )?;
+        drop(lease);
+        Ok(self.audit_terminal_discard(&interrupted, {
+            let mut mailboxes = self.mailboxes.lock().expect("mailbox mutex poisoned");
+            mailboxes.remove(&session_id)
+        }))
     }
 
     /// Resolves a durable v2 effect permission. Allow consumes the exact
@@ -3004,7 +3063,7 @@ impl SessionRuntimeService {
         key_suffix: &str,
     ) -> Result<SessionSnapshot, SessionRuntimeError> {
         let update = match prepared {
-            PreparedHistory::Complete(_) => return Ok(snapshot),
+            PreparedHistory::Complete(_) | PreparedHistory::Cancelled => return Ok(snapshot),
             PreparedHistory::Summarized {
                 superseded,
                 summary,
@@ -3071,6 +3130,7 @@ impl SessionRuntimeService {
         snapshot: &SessionSnapshot,
         prompt: &str,
         volatile: &VolatileTurnContext,
+        lease: Option<&SessionLeaseGuard>,
     ) -> Result<PreparedHistory, SessionRuntimeError> {
         let profile = self.resolved_profile(&snapshot.binding)?;
         let system = Self::build_system_head(&profile)?;
@@ -3161,7 +3221,7 @@ impl SessionRuntimeService {
         // Tier 2: model summary over the (possibly skeletonized) shrink
         // prefix; failure or an over-budget summary degrades to the plain
         // window instead of failing the turn.
-        self.prepare_summary_tier(snapshot, &fitting, boundary, &fit_env, plain)
+        self.prepare_summary_tier(snapshot, &fitting, boundary, &fit_env, plain, lease)
             .await
     }
 
@@ -3247,6 +3307,7 @@ impl SessionRuntimeService {
         boundary: usize,
         env: &PreTurnFitEnv<'_>,
         plain: Vec<Message>,
+        lease: Option<&SessionLeaseGuard>,
     ) -> Result<PreparedHistory, SessionRuntimeError> {
         let compaction = env.profile.compaction();
         let (retain_from, mut source) = Self::compaction_source(fitting, boundary, compaction);
@@ -3267,14 +3328,17 @@ impl SessionRuntimeService {
             },
             retain_from.is_none().then_some(env.prompt_message),
         );
-        // Pre-turn preparation holds no lease yet, so the summarizer runs
-        // without a lease heartbeat; provider-side failures degrade.
+        // Follow-up preparation runs before acquiring a lease, while resumed
+        // input preparation passes its held lease so the summarizer stays
+        // heartbeated; provider-side failures degrade, whereas explicit
+        // cancellation propagates untouched.
         let summary = match self
-            .summarize_history(snapshot, &source, Some((&warm_prefix, repo_idx)), None)
+            .summarize_history(snapshot, &source, Some((&warm_prefix, repo_idx)), lease)
             .await
         {
             Ok(SummaryOutcome::Summary(summary)) => summary,
-            Ok(SummaryOutcome::Degraded | SummaryOutcome::Cancelled) => {
+            Ok(SummaryOutcome::Cancelled) => return Ok(PreparedHistory::Cancelled),
+            Ok(SummaryOutcome::Degraded) => {
                 self.note_compaction_failure(snapshot.session_id);
                 return Ok(PreparedHistory::Degraded(plain));
             }
@@ -3572,16 +3636,15 @@ impl SessionRuntimeService {
         );
         tokio::pin!(output);
         let completed = if let Some(lease) = lease {
-            // Manual and between-rounds compaction await this provider call
-            // while holding the session lease: renew on the same heartbeat
-            // cadence as a regular step so a healthy summary cannot outlive
-            // its lease and have its append rejected.
+            // Manual, resumed-input, and between-rounds compaction await this
+            // provider call while holding the session lease: keep renewing on
+            // the same heartbeat cadence until `output` resolves (including any
+            // post-cancel body drain) so the subsequent commit stays fenced.
             let heartbeat = tokio::time::sleep(self.heartbeat_interval());
             tokio::pin!(heartbeat);
             loop {
                 tokio::select! {
                     completed = &mut output => break completed,
-                    () = cancellation.cancelled() => break output.await,
                     () = &mut heartbeat => {
                         if self
                             .engine
@@ -4696,6 +4759,9 @@ impl SessionRuntimeService {
         tokio::pin!(execution);
         let heartbeat = tokio::time::sleep(self.heartbeat_interval());
         tokio::pin!(heartbeat);
+        // Keep the lease heartbeat running until `execution` finishes its
+        // cancellation teardown so `mark_cancelled_started_effect_unknown`
+        // never hits an expired lease during child-process cleanup.
         let execution = loop {
             tokio::select! {
                 result = &mut execution => break result,
@@ -4709,11 +4775,6 @@ impl SessionRuntimeService {
                     heartbeat
                         .as_mut()
                         .reset(tokio::time::Instant::now() + self.heartbeat_interval());
-                }
-                () = cancellation.cancelled() => {
-                    let _ = execution.await;
-                    self.active.lock().expect("active mutex poisoned").remove(&session_id);
-                    return self.mark_cancelled_started_effect_unknown(&started, lease);
                 }
             }
         };
@@ -5306,6 +5367,11 @@ impl SessionRuntimeService {
             tokio::pin!(output);
             let heartbeat = tokio::time::sleep(self.heartbeat_interval());
             tokio::pin!(heartbeat);
+            // Do not drop an in-flight provider future and race it against a
+            // terminal write. Providers receive `cancellation` and may still
+            // finish draining body bytes before settling; keep the lease
+            // heartbeat active until `output` resolves so `commit_provider_cancel`
+            // holds a valid lease.
             loop {
                 tokio::select! {
                     output = &mut output => break output,
@@ -5319,13 +5385,6 @@ impl SessionRuntimeService {
                         heartbeat
                             .as_mut()
                             .reset(tokio::time::Instant::now() + self.heartbeat_interval());
-                    }
-                    () = cancellation.cancelled() => {
-                        // Do not drop an in-flight provider future and race it
-                        // against a terminal write. Providers receive the same
-                        // token and must finish cancellation before we record a
-                        // v2 interruption.
-                        break output.await;
                     }
                 }
             }
@@ -17374,5 +17433,492 @@ mod tests {
             QueuedFollowUpStatus::Discarded
         );
         assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cancel_during_waiting_input_summary_interrupts_turn_and_discards_queue() {
+        struct InputSummaryCancelProvider {
+            calls: std::sync::atomic::AtomicUsize,
+            summary_in_flight: tokio::sync::Notify,
+        }
+
+        impl Provider for InputSummaryCancelProvider {
+            fn complete(
+                &self,
+                _request: ProviderRequest,
+                context: ProviderContext,
+            ) -> crate::provider::ProviderFuture<'_> {
+                let idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    match idx {
+                        0 => Ok(response(Some(&"A".repeat(2_000)), Vec::new())),
+                        1 => Ok(response(Some(&"B".repeat(3_000)), Vec::new())),
+                        2 => Ok(ProviderResponse {
+                            message: None,
+                            tool_calls: Vec::new(),
+                            input_request: Some(InputRequest {
+                                id: "shape".into(),
+                                prompt: "Which shape?".into(),
+                                secret: false,
+                            }),
+                            usage: crate::provider::ProviderUsage::default(),
+                            finish_reason: None,
+                            provider_state: None,
+                        }),
+                        3 => {
+                            self.summary_in_flight.notify_one();
+                            context.cancellation.cancelled().await;
+                            Ok(response(Some("late input summary"), Vec::new()))
+                        }
+                        other => panic!(
+                            "input continuation or queued follow-up must not run after cancel (call {other})"
+                        ),
+                    }
+                })
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(root.path())
+            .build()
+            .unwrap();
+        let provider = Arc::new(InputSummaryCancelProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            summary_in_flight: tokio::sync::Notify::new(),
+        });
+        let transitions = Arc::new(std::sync::Mutex::new(Vec::<(
+            SessionId,
+            String,
+            QueuedFollowUpStatus,
+        )>::new()));
+        let sink_transitions = Arc::clone(&transitions);
+        let sink: Arc<dyn SessionQueueStatusSink> =
+            Arc::new(move |sid: SessionId, qid: &str, st: QueuedFollowUpStatus| {
+                sink_transitions
+                    .lock()
+                    .unwrap()
+                    .push((sid, qid.to_owned(), st));
+            });
+        let factory_provider = Arc::clone(&provider);
+        let service = SessionRuntimeService::new(
+            engine,
+            root.path(),
+            tight_policy(),
+            Arc::new(move |_| {
+                Ok(ResolvedProvider {
+                    provider: factory_provider.clone(),
+                    binding: crate::registry::ProviderModelBinding::direct(&[]),
+                })
+            }),
+        )
+        .with_profile_catalog(compacting_catalog())
+        .with_queue_status_sink(sink);
+
+        let session_id = SessionId::from_uuid(Uuid::now_v7());
+        let ready = service
+            .start(session_id, "x".repeat(3_000), binding(), None)
+            .await
+            .unwrap();
+        let waiting = service
+            .follow_up(session_id, ready.session_revision, "second".into())
+            .await
+            .unwrap();
+        assert_eq!(waiting.lifecycle, SessionLifecycle::WaitingInput);
+
+        service.restore_reminder(
+            session_id,
+            Some("preserve me across cancelled input".into()),
+        );
+        service
+            .queue_follow_up_with_id(
+                session_id,
+                Some("q-input-summary-cancel".into()),
+                "queued prompt must not run".into(),
+                None,
+            )
+            .unwrap();
+
+        let notified = provider.summary_in_flight.notified();
+        tokio::pin!(notified);
+        let run_service = service.clone();
+        let expected_session_rev = waiting.session_revision;
+        let expected_turn_rev = test_turn_revision(&waiting);
+        let mut input_task = tokio::spawn(async move {
+            run_service
+                .provide_input(
+                    session_id,
+                    expected_session_rev,
+                    expected_turn_rev,
+                    "shape".into(),
+                    "y".repeat(2_000),
+                )
+                .await
+        });
+        tokio::select! {
+            () = &mut notified => {}
+            early = &mut input_task => panic!("provide_input settled before summarizer: {early:?}"),
+        }
+
+        let cancel_ack = service
+            .cancel_durable(session_id, expected_session_rev, expected_turn_rev)
+            .unwrap();
+        assert_eq!(cancel_ack.session_id, session_id);
+
+        let settled = input_task.await.unwrap().unwrap();
+        assert_eq!(settled.lifecycle, SessionLifecycle::Failed);
+        assert_eq!(settled.turns.len(), 2);
+        assert_eq!(
+            settled.turns[1].status,
+            latte_core::SessionTurnStatus::Failed
+        );
+        assert_eq!(settled.turns[1].failure_code, Some(FailureCode::Cancelled));
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert_eq!(
+            service.queued_follow_up_status(session_id, "q-input-summary-cancel"),
+            QueuedFollowUpStatus::Discarded
+        );
+        assert_eq!(
+            transitions.lock().unwrap().as_slice(),
+            &[(
+                session_id,
+                "q-input-summary-cancel".into(),
+                QueuedFollowUpStatus::Discarded,
+            )]
+        );
+        assert!(
+            !settled
+                .transcript
+                .entries
+                .iter()
+                .any(|e| e.text.contains("yyy")
+                    || e.text.contains("late input summary")
+                    || e.text.contains("queued prompt must not run")),
+            "cancelled input answer, summary, and queued prompt must not enter transcript"
+        );
+        assert!(
+            settled.transcript.entries.iter().any(|e| e
+                .text
+                .contains("1 queued follow-up prompt(s) were discarded")),
+            "terminal discard audit card must be recorded"
+        );
+        assert!(!service.compaction_breaker_tripped(session_id));
+        assert!(
+            service
+                .compaction_failures
+                .lock()
+                .unwrap()
+                .get(&session_id)
+                .is_none(),
+            "user cancellation must not charge a compaction failure"
+        );
+        assert_eq!(
+            service.take_reminder(session_id).as_deref(),
+            Some("preserve me across cancelled input"),
+            "unconsumed armed reminder must survive cancelled input preparation"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_during_follow_up_summary_aborts_before_turn_creation() {
+        struct FollowUpSummaryCancelProvider {
+            calls: std::sync::atomic::AtomicUsize,
+            summary_in_flight: tokio::sync::Notify,
+        }
+
+        impl Provider for FollowUpSummaryCancelProvider {
+            fn complete(
+                &self,
+                _request: ProviderRequest,
+                context: ProviderContext,
+            ) -> crate::provider::ProviderFuture<'_> {
+                let idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    match idx {
+                        0 => Ok(response(Some(&"A".repeat(2_000)), Vec::new())),
+                        1 => {
+                            self.summary_in_flight.notify_one();
+                            context.cancellation.cancelled().await;
+                            Ok(response(Some("cancelled follow-up summary"), Vec::new()))
+                        }
+                        other => panic!("unexpected provider call {other}"),
+                    }
+                })
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(root.path())
+            .build()
+            .unwrap();
+        let provider = Arc::new(FollowUpSummaryCancelProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            summary_in_flight: tokio::sync::Notify::new(),
+        });
+        let factory_provider = Arc::clone(&provider);
+        let service = SessionRuntimeService::new(
+            engine,
+            root.path(),
+            tight_policy(),
+            Arc::new(move |_| {
+                Ok(ResolvedProvider {
+                    provider: factory_provider.clone(),
+                    binding: crate::registry::ProviderModelBinding::direct(&[]),
+                })
+            }),
+        )
+        .with_profile_catalog(compacting_catalog());
+
+        let session_id = SessionId::from_uuid(Uuid::now_v7());
+        let ready = service
+            .start(session_id, "x".repeat(3_000), binding(), None)
+            .await
+            .unwrap();
+        service.set_reminder(session_id, "keep-for-next").unwrap();
+
+        let notified = provider.summary_in_flight.notified();
+        tokio::pin!(notified);
+        let run_service = service.clone();
+        let mut follow_task = tokio::spawn(async move {
+            run_service
+                .follow_up(session_id, ready.session_revision, "second".into())
+                .await
+        });
+        tokio::select! {
+            () = &mut notified => {}
+            early = &mut follow_task => panic!("follow_up finished before summary: {early:?}"),
+        }
+        service.cancel(session_id);
+
+        let err = follow_task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, SessionRuntimeError::Provider(ProviderError::Cancelled)),
+            "expected Cancelled, got {err:?}"
+        );
+        let after = service.load_full(session_id).unwrap();
+        assert_eq!(after.lifecycle, SessionLifecycle::Ready);
+        assert_eq!(after.turns.len(), 1);
+        assert_eq!(
+            service.take_reminder(session_id).as_deref(),
+            Some("keep-for-next")
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cancelled_provider_and_summarizer_keep_renewing_lease_past_initial_expiry() {
+        struct SlowPostCancelDrainProvider {
+            calls: std::sync::atomic::AtomicUsize,
+            in_flight: tokio::sync::Notify,
+            drain_delay: Duration,
+        }
+
+        impl Provider for SlowPostCancelDrainProvider {
+            fn complete(
+                &self,
+                _request: ProviderRequest,
+                context: ProviderContext,
+            ) -> crate::provider::ProviderFuture<'_> {
+                let idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let drain = self.drain_delay;
+                Box::pin(async move {
+                    match idx {
+                        // Sub-case A: main provider step holds response body past initial lease TTL after cancel.
+                        0 => {
+                            self.in_flight.notify_one();
+                            context.cancellation.cancelled().await;
+                            tokio::time::sleep(drain).await;
+                            Ok(response(Some("late main body after ttl"), Vec::new()))
+                        }
+                        // Sub-case B: leased input summarizer holds response body past initial lease TTL after cancel.
+                        1 => Ok(response(Some(&"A".repeat(2_000)), Vec::new())),
+                        2 => Ok(response(Some(&"B".repeat(3_000)), Vec::new())),
+                        3 => Ok(ProviderResponse {
+                            message: None,
+                            tool_calls: Vec::new(),
+                            input_request: Some(InputRequest {
+                                id: "shape".into(),
+                                prompt: "Which shape?".into(),
+                                secret: false,
+                            }),
+                            usage: crate::provider::ProviderUsage::default(),
+                            finish_reason: None,
+                            provider_state: None,
+                        }),
+                        4 => {
+                            self.in_flight.notify_one();
+                            context.cancellation.cancelled().await;
+                            tokio::time::sleep(drain).await;
+                            Ok(response(Some("late summary body after ttl"), Vec::new()))
+                        }
+                        // Sub-case C: mid-turn overflow summarizer on a `Running` turn holds body past initial TTL after cancel.
+                        5 | 6 => Ok(response(Some(&"a".repeat(2_200)), Vec::new())),
+                        7 => Err(ProviderError::ContextOverflow {
+                            request_id: "req-slow-sum".into(),
+                        }),
+                        8 => {
+                            self.in_flight.notify_one();
+                            context.cancellation.cancelled().await;
+                            tokio::time::sleep(drain).await;
+                            Ok(response(
+                                Some("late mid-turn summary after ttl"),
+                                Vec::new(),
+                            ))
+                        }
+                        other => panic!("unexpected provider call {other}"),
+                    }
+                })
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(root.path())
+            .build()
+            .unwrap();
+        let provider = Arc::new(SlowPostCancelDrainProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            in_flight: tokio::sync::Notify::new(),
+            drain_delay: Duration::from_millis(320),
+        });
+        let factory_provider = Arc::clone(&provider);
+        let service = SessionRuntimeService::new(
+            engine,
+            root.path(),
+            tight_policy(),
+            Arc::new(move |_| {
+                Ok(ResolvedProvider {
+                    provider: factory_provider.clone(),
+                    binding: crate::registry::ProviderModelBinding::direct(&[]),
+                })
+            }),
+        )
+        .with_profile_catalog(compacting_catalog())
+        .with_lease_ttl_ms(180);
+
+        // Sub-case A: main `run_provider_step` cancelled, then drains 320ms (> 180ms initial TTL).
+        let sid_main = SessionId::from_uuid(Uuid::now_v7());
+        let notified_a = provider.in_flight.notified();
+        tokio::pin!(notified_a);
+        let run_a = service.clone();
+        let mut task_a = tokio::spawn(async move {
+            run_a
+                .start(sid_main, "slow cancel body".into(), binding(), None)
+                .await
+        });
+        tokio::select! {
+            () = &mut notified_a => {}
+            early = &mut task_a => panic!("start settled early: {early:?}"),
+        }
+        service
+            .queue_follow_up_with_id(
+                sid_main,
+                Some("q-slow-main".into()),
+                "must discard".into(),
+                None,
+            )
+            .unwrap();
+        let live_a = service.load_full(sid_main).unwrap();
+        service
+            .cancel_durable(
+                sid_main,
+                live_a.session_revision,
+                active_turn_revision(&live_a).unwrap(),
+            )
+            .unwrap();
+        let settled_a = task_a
+            .await
+            .unwrap()
+            .expect("lease heartbeat must remain active while cancelled provider drains");
+        assert_eq!(settled_a.lifecycle, SessionLifecycle::Interrupted);
+        assert_eq!(
+            service.queued_follow_up_status(sid_main, "q-slow-main"),
+            QueuedFollowUpStatus::Discarded
+        );
+
+        // Sub-case B: leased `summarize_history` cancelled, then drains 320ms (> 180ms initial TTL).
+        let sid_sum = SessionId::from_uuid(Uuid::now_v7());
+        let ready = service
+            .start(sid_sum, "x".repeat(3_000), binding(), None)
+            .await
+            .unwrap();
+        let waiting = service
+            .follow_up(sid_sum, ready.session_revision, "second".into())
+            .await
+            .unwrap();
+        assert_eq!(waiting.lifecycle, SessionLifecycle::WaitingInput);
+
+        let notified_b = provider.in_flight.notified();
+        tokio::pin!(notified_b);
+        let run_b = service.clone();
+        let expected_session_rev = waiting.session_revision;
+        let expected_turn_rev = test_turn_revision(&waiting);
+        let mut task_b = tokio::spawn(async move {
+            run_b
+                .provide_input(
+                    sid_sum,
+                    expected_session_rev,
+                    expected_turn_rev,
+                    "shape".into(),
+                    "y".repeat(2_000),
+                )
+                .await
+        });
+        tokio::select! {
+            () = &mut notified_b => {}
+            early = &mut task_b => panic!("provide_input settled early: {early:?}"),
+        }
+        service
+            .cancel_durable(sid_sum, expected_session_rev, expected_turn_rev)
+            .unwrap();
+        let settled_b = task_b
+            .await
+            .unwrap()
+            .expect("lease heartbeat must remain active while cancelled input summarizer drains");
+        assert_eq!(settled_b.lifecycle, SessionLifecycle::Failed);
+        assert_eq!(
+            settled_b.turns[1].failure_code,
+            Some(FailureCode::Cancelled)
+        );
+        assert_eq!(settled_b.turns.len(), 2);
+
+        // Sub-case C: mid-turn `summarize_history` on a `Running` turn cancelled, then drains 320ms (> 180ms TTL).
+        let sid_mid = SessionId::from_uuid(Uuid::now_v7());
+        let mid_t1 = service
+            .start(sid_mid, "seed 1".into(), binding(), None)
+            .await
+            .unwrap();
+        let mid_t2 = service
+            .follow_up(sid_mid, mid_t1.session_revision, "seed 2".into())
+            .await
+            .unwrap();
+        let notified_c = provider.in_flight.notified();
+        tokio::pin!(notified_c);
+        let run_c = service.clone();
+        let mut task_c = tokio::spawn(async move {
+            run_c
+                .follow_up(sid_mid, mid_t2.session_revision, "trigger overflow".into())
+                .await
+        });
+        tokio::select! {
+            () = &mut notified_c => {}
+            early = &mut task_c => panic!("mid-turn overflow follow_up settled early: {early:?}"),
+        }
+        let live_c = service.load_full(sid_mid).unwrap();
+        service
+            .cancel_durable(
+                sid_mid,
+                live_c.session_revision,
+                active_turn_revision(&live_c).unwrap(),
+            )
+            .unwrap();
+        let settled_c = task_c.await.unwrap().expect(
+            "lease heartbeat must remain active while cancelled mid-turn summarizer drains",
+        );
+        assert_eq!(settled_c.lifecycle, SessionLifecycle::Interrupted);
+        assert_eq!(settled_c.turns.len(), 3);
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 9);
     }
 }
