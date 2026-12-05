@@ -19417,11 +19417,16 @@ fn final_binary_cancel_during_input_summary_and_post_cancel_lease_heartbeat() {
     //    `waiting_input` turn and discards its queued follow-up.
     let p3_scenario = Scenario::new();
     let p3_sum_gate = crate::support::ReplyGate::new();
+    let p4_sum_gate = crate::support::ReplyGate::new();
     let p3_provider = ScriptedProvider::start([
         ProviderReply::completion(&"A".repeat(2_000)),
         ProviderReply::completion(&"B".repeat(3_000)),
         ProviderReply::input_request("shape", "Which shape?", false),
         ProviderReply::completion("abandoned summary").gated(&p3_sum_gate),
+        ProviderReply::completion(&"A".repeat(2_000)),
+        ProviderReply::completion(&"B".repeat(3_000)),
+        ProviderReply::input_request("shape", "Which shape?", false),
+        ProviderReply::completion("overlapping summary").gated(&p4_sum_gate),
     ]);
     let p3_ep = p3_provider.endpoint();
     std::fs::create_dir_all(p3_scenario.home().join(".latte")).unwrap();
@@ -19597,4 +19602,132 @@ fn final_binary_cancel_during_input_summary_and_post_cancel_lease_heartbeat() {
     assert_eq!(p3_status_code, 200);
     assert_eq!(p3_status_body["status"].as_str(), Some("discarded"));
     p3_sum_gate.release();
+
+    // 4. Simultaneous `/input` TCP disconnect and peer `POST /cancel` released from a
+    //    shared barrier: regardless of which thread wins the active-token mutex first,
+    //    acknowledged `POST /cancel` (200) must leave the turn settled as `failed`
+    //    (`failure_code: cancelled`) with its queued prompt `discarded`.
+    let (p4_create_st, p4_create_body) =
+        p3_server.create_session(&p3_ws_id, &"x".repeat(3_000), &p3_binding);
+    assert_eq!(p4_create_st, 202);
+    let p4_sid = p4_create_body["session_id"].as_str().unwrap().to_string();
+    let p4_ready = wait_session_lifecycle(&p3_server, &p4_sid, "ready");
+    let p4_ready_rev = p4_ready["snapshot"]["revision"].as_u64().unwrap();
+    let p4_follow_cmd = "01900000-0000-7000-8000-00000000f401";
+    let (p4_follow_st, _) = p3_server.request(
+        "POST",
+        &format!("/v1/sessions/{p4_sid}/follow-up"),
+        Some(&p3_server.token),
+        Some(&serde_json::json!({
+            "command_id": p4_follow_cmd,
+            "prompt": "second",
+            "expected_session_revision": p4_ready_rev,
+        })),
+        &[("Idempotency-Key", p4_follow_cmd)],
+    );
+    assert_eq!(p4_follow_st, 202);
+    let p4_parked = wait_session_lifecycle(&p3_server, &p4_sid, "waiting_input");
+    let p4_session_rev = p4_parked["snapshot"]["revision"].as_u64().unwrap();
+    let p4_turn_rev = p4_parked["snapshot"]["pending"]["expected_turn_revision"]
+        .as_u64()
+        .unwrap();
+    let (p4_queue_st, _) = p3_server.request(
+        "POST",
+        &format!("/v1/sessions/{p4_sid}/queue"),
+        Some(&p3_server.token),
+        Some(&serde_json::json!({
+            "queue_id": "q-e2e-overlap-cancel",
+            "prompt": "must discard on simultaneous disconnect and cancel",
+        })),
+        &[],
+    );
+    assert_eq!(p4_queue_st, 202);
+
+    let p4_conn = {
+        use std::io::Write;
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "request_id": "shape",
+            "value": "y".repeat(2_000),
+            "expected_session_revision": p4_session_rev,
+            "expected_turn_revision": p4_turn_rev,
+        }))
+        .unwrap();
+        let mut raw_conn = std::net::TcpStream::connect(("127.0.0.1", p3_server.port)).unwrap();
+        write!(
+            raw_conn,
+            "POST /v1/sessions/{p4_sid}/input HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            p3_server.port,
+            p3_server.token,
+            payload.len()
+        )
+        .unwrap();
+        raw_conn.write_all(&payload).unwrap();
+        raw_conn.flush().unwrap();
+        assert!(
+            p3_provider.wait_for_calls(8, std::time::Duration::from_secs(15)),
+            "overlapping input summarizer request never arrived"
+        );
+        raw_conn
+    };
+
+    let barrier = std::sync::Barrier::new(2);
+    let (p4_cancel_st, p4_cancel_body) = std::thread::scope(|scope| {
+        let disconnect_worker = scope.spawn(|| {
+            barrier.wait();
+            let _ = p4_conn.shutdown(std::net::Shutdown::Both);
+            drop(p4_conn);
+        });
+        let cancel_worker = scope.spawn(|| {
+            barrier.wait();
+            p3_server.request(
+                "POST",
+                &format!("/v1/sessions/{p4_sid}/cancel"),
+                Some(&p3_server.token),
+                Some(&serde_json::json!({
+                    "expected_session_revision": p4_session_rev,
+                    "expected_turn_revision": p4_turn_rev,
+                })),
+                &[],
+            )
+        });
+        disconnect_worker.join().unwrap();
+        cancel_worker.join().unwrap()
+    });
+    assert_eq!(p4_cancel_st, 200, "{p4_cancel_body}");
+
+    let p4_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut p4_settled = serde_json::Value::Null;
+    while std::time::Instant::now() < p4_deadline {
+        let (st, b) = p3_server.request(
+            "GET",
+            &format!("/v1/sessions/{p4_sid}"),
+            Some(&p3_server.token),
+            None,
+            &[],
+        );
+        if st == 200 && b["snapshot"]["lifecycle"].as_str() == Some("failed") {
+            p4_settled = b["snapshot"].clone();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(
+        p4_settled["lifecycle"].as_str(),
+        Some("failed"),
+        "simultaneous disconnect and POST /cancel left session unsettled: {p4_settled}"
+    );
+    assert_eq!(
+        p4_settled["turns"][1]["failure_code"].as_str(),
+        Some("cancelled")
+    );
+    let (p4_status_code, p4_status_body) = p3_server.request(
+        "GET",
+        &format!("/v1/sessions/{p4_sid}/queue/q-e2e-overlap-cancel"),
+        Some(&p3_server.token),
+        None,
+        &[],
+    );
+    assert_eq!(p4_status_code, 200);
+    assert_eq!(p4_status_body["status"].as_str(), Some("discarded"));
+    p4_sum_gate.release();
 }

@@ -832,8 +832,7 @@ impl ActiveCancellationGuard {
         )
     }
 
-    fn finish(mut self) -> bool {
-        self.disarmed = true;
+    fn unregister_and_read_cancelled(&self) -> bool {
         let mut active = self.active.lock().expect("active mutex poisoned");
         if active
             .get(&self.session_id)
@@ -843,21 +842,18 @@ impl ActiveCancellationGuard {
         }
         self.token.is_cancelled()
     }
+
+    fn finish(mut self) -> bool {
+        self.disarmed = true;
+        self.unregister_and_read_cancelled()
+    }
 }
 
 impl Drop for ActiveCancellationGuard {
     fn drop(&mut self) {
         if !self.disarmed {
-            let was_cancelled = self.token.is_cancelled();
+            let was_cancelled = self.unregister_and_read_cancelled();
             self.token.cancel();
-            let mut active = self.active.lock().expect("active mutex poisoned");
-            if active
-                .get(&self.session_id)
-                .is_some_and(|current| Arc::ptr_eq(current, &self.token))
-            {
-                active.remove(&self.session_id);
-            }
-            drop(active);
             if was_cancelled && let Some(flag) = &self.cancelled_on_drop {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -18220,6 +18216,239 @@ mod tests {
         );
         assert_eq!(
             service.queued_follow_up_status(sid_race, "q-ack-then-drop"),
+            QueuedFollowUpStatus::Discarded
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn overlapping_disconnect_drop_and_cancel_linearize_under_active_mutex() {
+        struct DropHook {
+            entered_tx: Option<std::sync::mpsc::Sender<()>>,
+            release_rx: Option<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl Drop for DropHook {
+            fn drop(&mut self) {
+                if let Some(tx) = self.entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.take() {
+                    let _ = rx.recv();
+                }
+            }
+        }
+
+        struct OverlapSummaryProvider {
+            calls: std::sync::atomic::AtomicUsize,
+            summary_in_flight: tokio::sync::Notify,
+            hooks: std::sync::Mutex<VecDeque<DropHook>>,
+        }
+
+        impl Provider for OverlapSummaryProvider {
+            fn complete(
+                &self,
+                _request: ProviderRequest,
+                _context: ProviderContext,
+            ) -> crate::provider::ProviderFuture<'_> {
+                let idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let hook = if matches!(idx, 3 | 7) {
+                    self.hooks.lock().unwrap().pop_front()
+                } else {
+                    None
+                };
+                Box::pin(async move {
+                    let _keep_until_drop = hook;
+                    match idx {
+                        0 | 4 => Ok(response(Some(&"A".repeat(2_000)), Vec::new())),
+                        1 | 5 => Ok(response(Some(&"B".repeat(3_000)), Vec::new())),
+                        2 | 6 => Ok(ProviderResponse {
+                            message: None,
+                            tool_calls: Vec::new(),
+                            input_request: Some(InputRequest {
+                                id: "shape".into(),
+                                prompt: "Which shape?".into(),
+                                secret: false,
+                            }),
+                            usage: crate::provider::ProviderUsage::default(),
+                            finish_reason: None,
+                            provider_state: None,
+                        }),
+                        3 | 7 => {
+                            self.summary_in_flight.notify_one();
+                            std::future::pending::<Result<ProviderResponse, ProviderError>>().await
+                        }
+                        other => panic!("unexpected provider call {other}"),
+                    }
+                })
+            }
+        }
+
+        let (entered_1_tx, entered_1_rx) = std::sync::mpsc::channel();
+        let (entered_2_tx, entered_2_rx) = std::sync::mpsc::channel();
+        let (release_2_tx, release_2_rx) = std::sync::mpsc::channel();
+        let root = tempfile::tempdir().unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(root.path())
+            .build()
+            .unwrap();
+        let provider = Arc::new(OverlapSummaryProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            summary_in_flight: tokio::sync::Notify::new(),
+            hooks: std::sync::Mutex::new(VecDeque::from([
+                DropHook {
+                    entered_tx: Some(entered_1_tx),
+                    release_rx: None,
+                },
+                DropHook {
+                    entered_tx: Some(entered_2_tx),
+                    release_rx: Some(release_2_rx),
+                },
+            ])),
+        });
+        let factory_provider = Arc::clone(&provider);
+        let service = SessionRuntimeService::new(
+            engine,
+            root.path(),
+            tight_policy(),
+            Arc::new(move |_| {
+                Ok(ResolvedProvider {
+                    provider: factory_provider.clone(),
+                    binding: crate::registry::ProviderModelBinding::direct(&[]),
+                })
+            }),
+        )
+        .with_profile_catalog(compacting_catalog());
+
+        // Overlap 1: `provide_input` enters `Drop` FIRST, while the `active` mutex is held by a
+        // concurrent canceller that signals `token.cancel()` before releasing the mutex.
+        let sid_lock = SessionId::from_uuid(Uuid::now_v7());
+        let ready_1 = service
+            .start(sid_lock, "x".repeat(3_000), binding(), None)
+            .await
+            .unwrap();
+        let waiting_1 = service
+            .follow_up(sid_lock, ready_1.session_revision, "second".into())
+            .await
+            .unwrap();
+        service
+            .queue_follow_up_with_id(
+                sid_lock,
+                Some("q-overlap-lock".into()),
+                "must discard on overlapping lock contention".into(),
+                None,
+            )
+            .unwrap();
+
+        let run_1 = service.clone();
+        let lock_session_rev = waiting_1.session_revision;
+        let lock_turn_rev = test_turn_revision(&waiting_1);
+        let mut fut_1 = Box::pin(async move {
+            run_1
+                .provide_input(
+                    sid_lock,
+                    lock_session_rev,
+                    lock_turn_rev,
+                    "shape".into(),
+                    "y".repeat(2_000),
+                )
+                .await
+        });
+        let notified_1 = provider.summary_in_flight.notified();
+        tokio::pin!(notified_1);
+        tokio::select! {
+            () = &mut notified_1 => {}
+            early = &mut fut_1 => panic!("provide_input settled early: {early:?}"),
+        }
+
+        let dropper_1 = {
+            let held_active = service.active.lock().unwrap();
+            let dropper_1 = std::thread::spawn(move || drop(fut_1));
+            entered_1_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("provider future drop hook never ran");
+            // Give `dropper_1` a brief slice to advance past `DropHook::drop` and block on
+            // `self.active.lock()` inside `ActiveCancellationGuard::drop`.
+            std::thread::sleep(Duration::from_millis(15));
+            held_active
+                .get(&sid_lock)
+                .expect("token must still be registered under active lock")
+                .cancel();
+            dropper_1
+        };
+        dropper_1.join().unwrap();
+
+        let settled_1 = service.load_full(sid_lock).unwrap();
+        assert_eq!(settled_1.lifecycle, SessionLifecycle::Failed);
+        assert_eq!(
+            settled_1.turns[1].failure_code,
+            Some(FailureCode::Cancelled)
+        );
+        assert_eq!(
+            service.queued_follow_up_status(sid_lock, "q-overlap-lock"),
+            QueuedFollowUpStatus::Discarded
+        );
+
+        // Overlap 2: `provide_input` is mid-`Drop` (inside `DropHook::drop`, before
+        // `ActiveCancellationGuard::drop` acquires `self.active`) when `cancel_durable` runs.
+        let sid_mid = SessionId::from_uuid(Uuid::now_v7());
+        let ready_2 = service
+            .start(sid_mid, "x".repeat(3_000), binding(), None)
+            .await
+            .unwrap();
+        let waiting_2 = service
+            .follow_up(sid_mid, ready_2.session_revision, "second".into())
+            .await
+            .unwrap();
+        service
+            .queue_follow_up_with_id(
+                sid_mid,
+                Some("q-mid-drop-cancel".into()),
+                "must discard when cancel_durable overlaps drop".into(),
+                None,
+            )
+            .unwrap();
+
+        let run_2 = service.clone();
+        let mid_session_rev = waiting_2.session_revision;
+        let mid_turn_rev = test_turn_revision(&waiting_2);
+        let mut fut_2 = Box::pin(async move {
+            run_2
+                .provide_input(
+                    sid_mid,
+                    mid_session_rev,
+                    mid_turn_rev,
+                    "shape".into(),
+                    "y".repeat(2_000),
+                )
+                .await
+        });
+        let notified_2 = provider.summary_in_flight.notified();
+        tokio::pin!(notified_2);
+        tokio::select! {
+            () = &mut notified_2 => {}
+            early = &mut fut_2 => panic!("provide_input settled early: {early:?}"),
+        }
+
+        let dropper_2 = std::thread::spawn(move || drop(fut_2));
+        entered_2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second drop hook never ran");
+        let cancel_ack = service
+            .cancel_durable(sid_mid, mid_session_rev, mid_turn_rev)
+            .expect("cancel_durable overlapping drop must succeed");
+        assert_eq!(cancel_ack.session_id, sid_mid);
+        release_2_tx.send(()).unwrap();
+        dropper_2.join().unwrap();
+
+        let settled_2 = service.load_full(sid_mid).unwrap();
+        assert_eq!(settled_2.lifecycle, SessionLifecycle::Failed);
+        assert_eq!(
+            settled_2.turns[1].failure_code,
+            Some(FailureCode::Cancelled)
+        );
+        assert_eq!(
+            service.queued_follow_up_status(sid_mid, "q-mid-drop-cancel"),
             QueuedFollowUpStatus::Discarded
         );
     }
