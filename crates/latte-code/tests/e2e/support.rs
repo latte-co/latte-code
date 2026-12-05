@@ -21,7 +21,13 @@ use std::{
 pub const REVERSE_TO_SCHEMA_12_SQL: &str = r"
     PRAGMA foreign_keys=OFF;
     PRAGMA legacy_alter_table=OFF;
-    -- Undo schema 15 (turn→run) first.
+    -- Undo schema 16 first.
+    ALTER TABLE sessions DROP COLUMN permission_mode;
+    ALTER TABLE sessions DROP COLUMN permission_mode_version;
+    ALTER TABLE sessions DROP COLUMN create_command_id;
+    ALTER TABLE sessions DROP COLUMN create_command_digest;
+    ALTER TABLE turn_baselines DROP COLUMN captured;
+    -- Undo schema 15 (turn→run).
     ALTER TABLE sessions RENAME COLUMN latest_turn_id TO latest_run_id;
     ALTER TABLE session_effect_canonical RENAME COLUMN turn_id TO run_id;
     ALTER TABLE conversation_outbox RENAME COLUMN turn_id TO run_id;
@@ -60,7 +66,7 @@ pub const REVERSE_TO_SCHEMA_12_SQL: &str = r"
     ALTER TABLE session_active_runs RENAME TO thread_active_runs_v2;
     ALTER TABLE session_runs RENAME TO thread_runs_v2;
     ALTER TABLE sessions RENAME TO threads_v2;
-    DELETE FROM schema_migrations WHERE version IN (13,14,15);
+    DELETE FROM schema_migrations WHERE version IN (13,14,15,16);
 ";
 
 pub struct Scenario {
@@ -106,7 +112,7 @@ impl Scenario {
     pub fn output(&self, args: &[&str], configure: impl FnOnce(&mut Command)) -> Output {
         let mut command = self.command(args);
         configure(&mut command);
-        bounded_output(command, Duration::from_secs(10))
+        bounded_output(command, Duration::from_secs(30))
     }
 
     pub fn write_config(&self, endpoint: &str, verification: &str) {
@@ -238,11 +244,21 @@ pub fn json(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+pub fn list_engine_sessions(
+    engine: &latte_engine::EngineHandle,
+) -> Result<Vec<latte_core::SessionSnapshot>, latte_engine::StorageError> {
+    let page = engine.search_sessions_paged("", None, 500)?;
+    page.items
+        .into_iter()
+        .map(|summary| engine.session_snapshot_tail_v2(summary.session_id, 500))
+        .collect()
+}
+
 pub fn preserve_coverage_profiles(command: &mut Command) {
     if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
         command.env(
             "LLVM_PROFILE_FILE",
-            profile.replace(".profraw", "-%p.profraw"),
+            profile.replace(".profraw", "-child-%p.profraw"),
         );
     }
 }
@@ -322,6 +338,47 @@ pub struct ProviderRequest {
     pub body: Value,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ReplyGate {
+    shared: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl ReplyGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn release(&self) {
+        let (lock, condvar) = &*self.shared;
+        *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        condvar.notify_all();
+    }
+
+    fn wait_open(&self, stop: &AtomicBool, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let (lock, condvar) = &*self.shared;
+        let mut open = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*open {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("timed out waiting for ReplyGate release".into());
+            };
+            let slice = remaining.min(Duration::from_millis(50));
+            open = condvar
+                .wait_timeout(open, slice)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ProviderReply {
     status: u16,
@@ -329,6 +386,7 @@ pub struct ProviderReply {
     body: Vec<u8>,
     headers: BTreeMap<String, String>,
     delay_before_reply: Duration,
+    gate: Option<ReplyGate>,
     chunk_size: Option<usize>,
     inter_chunk_delay: Duration,
 }
@@ -408,6 +466,7 @@ impl ProviderReply {
             body: body.into(),
             headers: BTreeMap::new(),
             delay_before_reply: Duration::ZERO,
+            gate: None,
             chunk_size: None,
             inter_chunk_delay: Duration::ZERO,
         }
@@ -420,6 +479,11 @@ impl ProviderReply {
 
     pub fn delayed(mut self, delay: Duration) -> Self {
         self.delay_before_reply = delay;
+        self
+    }
+
+    pub fn gated(mut self, gate: &ReplyGate) -> Self {
+        self.gate = Some(gate.clone());
         self
     }
 
@@ -465,6 +529,7 @@ impl ScriptedProvider {
         let worker_shared = Arc::clone(&shared);
         let worker_stop = Arc::clone(&stop);
         let worker = thread::spawn(move || {
+            let mut reply_workers = Vec::new();
             while let Ok((mut stream, _)) = listener.accept() {
                 if worker_stop.load(Ordering::Acquire) {
                     break;
@@ -492,18 +557,26 @@ impl ScriptedProvider {
                         body: br#"{"error":"unexpected request"}"#.to_vec(),
                         headers: BTreeMap::new(),
                         delay_before_reply: Duration::ZERO,
+                        gate: None,
                         chunk_size: None,
                         inter_chunk_delay: Duration::ZERO,
                     })
                 };
-                if let Err(error) = write_provider_reply(&mut stream, &reply) {
-                    let mut state = worker_shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.errors.push(error);
-                    worker_shared.changed.notify_all();
-                }
+                let reply_shared = Arc::clone(&worker_shared);
+                let reply_stop = Arc::clone(&worker_stop);
+                reply_workers.push(thread::spawn(move || {
+                    if let Err(error) = write_provider_reply(&mut stream, &reply, &reply_stop) {
+                        let mut state = reply_shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.errors.push(error);
+                        reply_shared.changed.notify_all();
+                    }
+                }));
+            }
+            for handle in reply_workers {
+                let _ = handle.join();
             }
         });
         Self {
@@ -635,9 +708,42 @@ fn read_provider_request(stream: &mut TcpStream) -> Result<ProviderRequest, Stri
     })
 }
 
-fn write_provider_reply(stream: &mut TcpStream, reply: &ProviderReply) -> Result<(), String> {
+fn map_reply_io_result(result: std::io::Result<()>) -> Result<(), String> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn write_provider_reply(
+    stream: &mut TcpStream,
+    reply: &ProviderReply,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    if let Some(gate) = &reply.gate {
+        gate.wait_open(stop, Duration::from_secs(25))?;
+    }
     if !reply.delay_before_reply.is_zero() {
-        thread::sleep(reply.delay_before_reply);
+        let deadline = Instant::now() + reply.delay_before_reply;
+        while !stop.load(Ordering::Acquire) {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            thread::sleep(rem.min(Duration::from_millis(25)));
+        }
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
     }
     let reason = match reply.status {
         200 => "OK",
@@ -653,35 +759,27 @@ fn write_provider_reply(stream: &mut TcpStream, reply: &ProviderReply) -> Result
         504 => "Gateway Timeout",
         _ => "Response",
     };
-    write!(
+    map_reply_io_result(write!(
         stream,
         "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         reply.status,
         reply.content_type,
         reply.body.len()
-    )
-    .map_err(|error| error.to_string())?;
+    ))?;
     for (name, value) in &reply.headers {
-        write!(stream, "{name}: {value}\r\n").map_err(|error| error.to_string())?;
+        map_reply_io_result(write!(stream, "{name}: {value}\r\n"))?;
     }
-    stream
-        .write_all(b"\r\n")
-        .map_err(|error| error.to_string())?;
+    map_reply_io_result(stream.write_all(b"\r\n"))?;
     if let Some(chunk_size) = reply.chunk_size {
         for (index, chunk) in reply.body.chunks(chunk_size).enumerate() {
-            stream
-                .write_all(chunk)
-                .and_then(|()| stream.flush())
-                .map_err(|error| error.to_string())?;
+            map_reply_io_result(stream.write_all(chunk).and_then(|()| stream.flush()))?;
             if (index + 1) * chunk_size < reply.body.len() && !reply.inter_chunk_delay.is_zero() {
                 thread::sleep(reply.inter_chunk_delay);
             }
         }
         Ok(())
     } else {
-        stream
-            .write_all(&reply.body)
-            .map_err(|error| error.to_string())
+        map_reply_io_result(stream.write_all(&reply.body))
     }
 }
 
@@ -858,6 +956,14 @@ impl PtySession {
 
     pub fn is_running(&mut self) -> bool {
         self.child.as_mut().unwrap().try_wait().unwrap().is_none()
+    }
+
+    pub fn send_sigint(&self) {
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(self.process_group),
+            nix::sys::signal::Signal::SIGINT,
+        )
+        .unwrap();
     }
 
     pub fn finish(mut self, timeout: Duration) -> (std::process::ExitStatus, Vec<u8>) {

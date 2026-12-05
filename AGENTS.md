@@ -12,7 +12,7 @@ Latte Code is a Rust 2024 workspace implementing a code agent with a Ratatui fro
 - `crates/latte-server`: HTTP REST + SSE server with multi-workspace management; the CLI and TUI reach every session command through it.
 - `crates/latte-tui`: pure UI projection/reducer and Ratatui terminal lifecycle.
 - `crates/latte-code`: binary composition, CLI contracts, and configuration merging.
-- `docs/`: architecture and operations docs (Chinese only).
+- `docs/`: architecture and operations docs (English only).
 
 Local `.latte/`, `.oh-my-code/`, `.tmp/`, `target/`, logs, and secrets are not project source.
 
@@ -62,4 +62,4 @@ Follow the [E2E authoring guide](docs/testing/e2e-authoring-guide.md). A feature
 - Required verification cannot complete when failed, missing, or not run.
 - TUI actions reduce to typed runtime commands; Enter never implicitly approves permission.
 
-Formal docs are maintained in Chinese only; keep that single set current and self-consistent. Document only implemented behavior and name platform limits. Do not commit, push, tag, publish, or create a PR without an explicit user request.
+Formal docs are maintained in English only; keep that single set current and self-consistent. Document only implemented behavior and name platform limits. Do not commit, push, tag, publish, or create a PR without an explicit user request.

@@ -1,106 +1,54 @@
-# Agent Runtime 运行契约
+# Agent Runtime Contract
 
-状态：**描述已实现行为。** 本文合并了原 `agent-harness/` 设计方案中仍然成立的
-部分（异步 Turn Runner、Session 存储与恢复、Effect Authority、事件与投影、
-TUI Runtime、验证 Harness）。未实现的提案（可信 Reminder Producer、Steer、
-durable inbox、扩展 Registry、delegated child Turn、cassette replay、live canary
-等）不再作为设计文档维护，以 [Roadmap](../roadmap.md) 的未完成条目为准。
-存储细节的权威是 [全局 Session 与数据存储](data-storage.md)。
+Status: **Describes implemented behavior.** This document consolidates the parts of the former `agent-harness/` design specification that hold in production (asynchronous `Turn` Runner, `Session` storage and recovery, `Effect` authority, events and projections, TUI runtime, and verification harness). Unimplemented proposals (trusted Reminder Producer, Steer, durable inbox, extension Registry, delegated child `Turn`, cassette replay, live canary, and related items) are no longer maintained as standalone design documents and are tracked as open items in the [Roadmap](../roadmap.md). The authoritative contract for storage details is [Global Session and Data Storage](data-storage.md).
 
-## 1. 异步 Turn Runner 与 Mailbox（已实现）
+## 1. Asynchronous Turn Runner and Mailbox (Implemented)
 
-- 每个 Session 同时至多一个 agent loop（进程内 Runner）；不同 Session 可并发。
-- 每个 Session 一个有界 FIFO 用户 Prompt Mailbox（容量 8）。Active Child 期间
-  TUI 按 Enter 入队，Runner 只在下一个可运行边界物化输入；满队列返回无密钥
-  `MailboxFull` 并保留 composer，绝不丢弃旧输入。
-- mailbox、partial delta、stream handle、timer 与 cancellation token 都是进程内
-  状态；未物化 mailbox 在进程崩溃时可丢失，这是不持久化 Provider attempt/Draft
-  的有意取舍。权限门停泊（park）的 turn 保留 mailbox 条目，恢复路径按队列采纳。
-- 只有当前 Session lease owner 可运行 Runner；失去 lease 后停止消费、取消可取消
-  的 Provider work、关闭 writer，已 `Started` effect 交由 engine 记录 `Unknown`
-  并 reconciliation。
-- 数据输入只在安全点进入 Provider history：当前 Provider outcome 已完整组装、
-  tool result 已全部观察、没有未决 `Started` effect 与 pending
-  permission/input/reconciliation。进行中的 effect 不会因排队输入改变 descriptor、
-  approval、revision 或执行顺序。
+- Each `Session` runs at most one agent loop (in-process Runner) at a time; distinct `Session` instances run concurrently.
+- Each `Session` owns a bounded FIFO user-prompt Mailbox (capacity 8). Pressing Enter in the TUI while an active child is running enqueues the prompt, and the Runner materializes queued input only at the next runnable boundary; a full queue returns a secret-free `MailboxFull` error and preserves the composer buffer, never dropping older queued inputs.
+- The mailbox, partial streaming deltas, stream handles, timers, and cancellation tokens are strictly in-process state; unmaterialized mailbox entries may be lost on process crash, an intentional trade-off to avoid persisting transient Provider attempts or drafts. A `Turn` parked at a permission gate preserves its mailbox entries, and the resume path adopts them in FIFO order.
+- Only the current `Session` lease owner may run the Runner; upon losing the lease, it stops consuming queued inputs, cancels cancellable Provider work, closes writers, and leaves any `Started` `Effect` for the engine to record as `Unknown` and require reconciliation.
+- Queued data inputs enter Provider history only at safe points: once the current Provider outcome is completely assembled, all tool results have been observed, and there are no unsettled `Started` effects or pending permission, input, or reconciliation requests. Queued inputs never alter the descriptor, approval, revision, or execution order of an in-flight `Effect`.
 
-## 2. Session 存储与恢复（已实现）
+## 2. Session Storage and Recovery (Implemented)
 
-权威契约见 [全局 Session 与数据存储](data-storage.md)。运行时要点：
+See [Global Session and Data Storage](data-storage.md) for the authoritative storage contract. Key runtime invariants:
 
-- 内容以每 Session 一份 append-only JSONL 保存；SQLite 只保存可查询 metadata 与
-  需要事务/CAS 的 control state。二者都在用户全局 Latte Code home，绝不在
-  workspace；workspace 配置不能重定向全局存储。
-- 接受即物化：Prompt 通过本地校验被接受时，Session/Turn 与精确 User Content 在
-  解析 Credential、构造 Provider 或发起网络 I/O 之前持久化。接受后的 Provider
-  启动失败保留 User Card 并追加有界、已脱敏 Failure，可重试；Credential 与原始
-  Provider Diagnostic 绝不持久化。
-- 启动时只裁剪一条撕裂 JSONL 尾行；`materializing` 残行按有效文件修复或删除。
-  `Started` 而观察不确定的 effect 必须为 `Unknown`，只能经显式 reconciliation 终结。
+- Conversation content is persisted in one append-only JSONL file per `Session`; SQLite stores only queryable metadata and control state requiring transactions or compare-and-swap (CAS) semantics. Both reside under the user-global Latte Code home and never inside a workspace; workspace configuration cannot redirect global storage.
+- Materialize on acceptance: as soon as a prompt passes local validation and is accepted, the `Session`/`Turn` and exact user content are persisted before resolving credentials, constructing a Provider, or initiating network I/O. Provider startup failures after acceptance preserve the user card and append a bounded, redacted failure card that can be retried; credentials and raw Provider diagnostics are never persisted.
+- Startup trims at most one torn trailing JSONL line; residual `materializing` rows are repaired from valid files or deleted. Any `Started` `Effect` whose observation is ambiguous must be recorded as `Unknown` and can terminate only through explicit reconciliation.
 
-## 3. Effect Authority、策略与隔离（已实现）
+## 3. Effect Authority, Policy, and Isolation (Implemented)
 
-- `latte-engine` 是唯一特权 Effect 权威；Provider、headless loop、TUI、slash
-  command 只可提交 typed request 并读取 redacted projection，不能获得 SQLite
-  writer、workspace directory capability、process spawn 或 general shell capability。
-- Effect 状态机：`Declared -> Prepared -> Started -> ObservedSuccess |
-  ObservedFailed | Unknown`（`Declared` 仅测试路径使用）。执行前持久化意图与
-  pre-effect hash；approval 消费与 `Prepared -> Started` 在同一事务。精确
-  descriptor 只存 engine 私有表；公开 transcript/event 仅有 redacted operation、
-  target、scope、result summary 与 stable effect ID。
-- approval 精确绑定 descriptor digest、turn revision、lease fencing token，
-  单次使用；Enter、stale UI、不同 revision/lease/effect 都不能重用。
-- 取消只停止可取消的 Provider/process work，不推断 effect 未发生；观察不明确即
-  `Unknown`，reconciliation 独立、显式、可审计，不能被自动 retry 或后续 prompt
-  绕过。
-- filesystem 经 workspace-relative capability 执行，拒绝 path escape、link
-  replacement；process argv-first，显式 shell 是独立高风险 action；输出/超时/
-  取消/进程组监管有上界，无完整监督的平台在 `Started` 前失败关闭。Provider
-  output、repo/tool 文本都是不可信输入。
+- `latte-engine` is the sole privileged `Effect` authority (`EffectAuthority`); Providers, the headless loop, the TUI, and slash commands may submit only typed requests and read redacted projections (`EffectView`), and never obtain a SQLite writer, workspace directory capability, process-spawn capability, or general shell capability.
+- `Effect` state machine: `Declared -> Prepared -> Started -> ObservedSuccess | ObservedFailed | Unknown` (`Declared` is used by test paths only). Intent and the pre-effect hash are persisted before execution; approval consumption and the `Prepared -> Started` transition commit in a single transaction. Exact descriptors live exclusively in engine-private tables; public transcripts and events expose only the redacted operation, target, scope, result summary, and stable `EffectId`.
+- Approvals bind strictly to the descriptor digest, turn revision, and lease fencing token, and are single-use; Enter, stale UI views, or mismatched revisions, leases, or effects can never reuse an approval.
+- Cancellation stops only cancellable Provider and process work and never infers that an `Effect` did not occur; ambiguous observation becomes `Unknown`, and reconciliation is standalone, explicit, and auditable, never bypassed by automatic retries or subsequent prompts.
+- Filesystem operations execute through workspace-relative capabilities (handle-relative), rejecting path escapes and symlink replacements; process execution is argv-first with explicit shell invocation classified as a distinct high-risk action; output sizes, timeouts, cancellation, and process-group supervision are bounded, and platforms lacking complete supervision fail closed before reaching `Started`. Provider outputs and repository or tool text are treated as untrusted input.
 
-## 4. 事件、投影与回放（已实现）
+## 4. Events, Projections, and Replay (Implemented)
 
-- durable domain event 由 engine 与 state projection 在同一事务写入，按 Session
-  递增 sequence；transient progress 只描述 streaming/spinner 等进程内展示。TUI
-  不得把 transient event 当作权威 state。
-- Turn/Effect/Permission/Transcript 更新、revision 递增与 event append 原子提交；
-  重复 source key 只产生一次状态变化与一次可见 event。
-- event buffer 有界；slow consumer、reconnect 或 sequence gap 时，前端丢弃
-  transient state 并重读权威 snapshot/page。
-- 回放从 JSONL 构造 model-visible history，从 SQLite 构造 control state；回放不
-  调用 Provider、不执行 tool、不重新消费 approval。
+- Durable domain events are written by the engine in the same transaction as state projections with a monotonically increasing per-`Session` sequence number; transient progress describes only in-process presentation indicators such as streaming deltas and spinners. The TUI must never treat transient events as authoritative state.
+- `Turn`, `Effect`, permission, and transcript updates, revision increments, and event appends commit atomically; duplicate source keys produce at most one state transition and one visible event.
+- Event buffers are bounded; on a slow consumer, reconnect, or sequence gap, frontends discard transient state and reload the authoritative snapshot or page.
+- Replay reconstructs model-visible history from JSONL and control state from SQLite; replay never invokes a Provider, executes tools, or re-consumes approvals.
 
-## 5. TUI Runtime（已实现）
+## 5. TUI Runtime (Implemented)
 
-- `latte-tui` 是纯 presentation projection 与 reducer：不解析 credential、不创建
-  Provider、不访问 SQLite、不读写 workspace、不执行 effect，也不把 key event 变成
-  未类型化 engine call。composition root 提供 typed command sink、snapshot
-  loader、event source、clock、terminal backend 与 shutdown handle。
-- 三层结构：Reducer（纯函数）→ Runtime adapter（crossterm input、timer、订阅、
-  terminal lifecycle，不含产品决策）→ Renderer（只读 model 绘制 Ratatui frame，
-  不得 I/O、spawn 或阻塞）。
-- permission、input-request 与 reconciliation card 拥有完整 key event，不能被
-  slash popup、Enter 或 stale overlay 越权处理；adapter 在 event gap/reconnect
-  后清空 transient progress 并重读 snapshot；所有退出路径恢复 raw mode、
-  alternate screen、keyboard enhancement 与 cursor state。
-- 输入按 grapheme cluster 编辑，CJK/emoji 按终端显示宽度计算；来自
-  Provider/tool/error 的文本在 layout 前过滤控制字符、限制长度并遵守 redaction；
-  小终端退化布局而非隐藏 composer、pending permission 或退出路径。
+- `latte-tui` is a pure presentation projection and reducer: it never resolves credentials, constructs Providers, accesses SQLite, reads or writes workspaces, executes effects, or converts key events into untyped engine calls. The composition root supplies a typed command sink, snapshot loader, event source, clock, terminal backend, and shutdown handle.
+- Three-layer structure: Reducer (pure function) -> Runtime adapter (Crossterm input, timers, subscriptions, and terminal lifecycle, containing zero product decisions) -> Renderer (draws Ratatui frames from a read-only model without performing I/O, spawning processes, or blocking).
+- Permission, input-request, and reconciliation cards own complete key events and cannot be preempted by the slash popup, Enter, or stale overlays; the adapter clears transient progress and reloads the snapshot after event gaps or reconnects; all exit paths restore raw mode, alternate screen, keyboard enhancement, and cursor state.
+- Input editing operates on Unicode grapheme clusters, computing CJK and emoji widths from terminal display widths; text originating from Providers, tools, or errors is stripped of control characters, length-bounded, and redacted before layout; small terminals degrade layout gracefully rather than hiding the composer, pending permissions, or exit paths.
 
-## 6. 验证 Harness（已实现）
+## 6. Verification Harness (Implemented)
 
-- 测试 harness 是可替换的 production-boundary dependency 与 fixture，不是另一套
-  runtime，也不是绕过 `latte-engine` 的后门。它驱动最终 `latte-code` binary、
-  scripted Provider、临时 state home、SQLite、event subscription 与真实 PTY，
-  无公网、无真实 credential、有界、可清理。
-- test double 遵循与 production 相同的 schema、policy 与 capacity；fixture 只用
-  loopback `127.0.0.1` Provider，严格断言 model、messages、tools、请求顺序与
-  精确次数，绝不录制 Authorization 或 secret。
-- 分层与覆盖率门禁、场景编写规则见 [E2E 编写手册](../testing/e2e-authoring-guide.md)。
+- The test harness consists of swappable production-boundary dependencies and fixtures; it is neither an alternate runtime nor a backdoor around `latte-engine`. It drives the final `latte-code` binary, scripted Providers, temporary state homes, SQLite databases, event subscriptions, and real PTYs without public network access or live credentials, with bounded execution and deterministic cleanup.
+- Test doubles obey the exact same schemas, policies, and capacity bounds as production; fixtures use loopback `127.0.0.1` Providers exclusively, strictly asserting the model, messages, tools, request ordering, and exact call counts while never recording `Authorization` headers or secrets.
+- For test tiering, coverage gates, and scenario authoring rules, see the [E2E Authoring Guide](../testing/e2e-authoring-guide.md).
 
-## 关联文档
+## Related Documents
 
-- [全局 Session 与数据存储](data-storage.md)
-- [Rust 架构](architecture-overview.md)
-- [UT / E2E 编写手册](../testing/e2e-authoring-guide.md)
-- [能力 Roadmap](../roadmap.md)
+- [Global Session and Data Storage](data-storage.md)
+- [Rust Architecture](architecture-overview.md)
+- [UT / E2E Authoring Guide](../testing/e2e-authoring-guide.md)
+- [Capability Roadmap](../roadmap.md)

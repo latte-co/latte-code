@@ -6,18 +6,21 @@
 use crate::{
     ConnectionState, TuiError,
     command::{
-        BUILTINS, BuiltinCommand, CommandDescriptor, SlashResolution, resolve_slash,
-        slash_suggestions,
+        ArgumentPolicy, BUILTINS, BuiltinCommand, CommandAvailability, CommandContext,
+        CommandDescriptor, SlashResolution, command_availability, resolve_slash, slash_suggestions,
     },
 };
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
 use latte_core::{
-    ContextUsage, SessionEvent, SessionEventEnvelope, SessionId, SessionLifecycle,
-    SessionPendingRequest, SessionSnapshot, SessionSummary, SessionTransientProgress,
-    SessionTurnStatus, TranscriptEntry, TranscriptKind, TurnId, redact_session_text,
+    ContextUsage, EffectId, FailureCode, IdSource, QueuedFollowUpStatus, SessionId,
+    SessionLifecycle, SessionPendingRequest, SessionSnapshot, SessionSummary,
+    SessionTransientProgress, SessionTurnStatus, SessionTurnSummary, SystemIdSource,
+    TranscriptEntry, TranscriptKind, TurnId, redact_session_text,
 };
+#[cfg(test)]
+use latte_core::{SessionEvent, SessionEventEnvelope};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -45,51 +48,9 @@ const MODEL_NOT_CONFIGURED: &str = "Not configured";
 /// event gap and transient progress must be discarded.
 pub trait SessionProjectionClient {
     fn snapshots(&mut self) -> Result<Vec<SessionSnapshot>, String>;
-    fn session_catalog(&mut self) -> Result<Vec<SessionSummary>, String> {
-        self.snapshots().map(|snapshots| {
-            snapshots
-                .into_iter()
-                .map(|snapshot| SessionSummary {
-                    session_id: snapshot.session_id,
-                    title: snapshot
-                        .transcript
-                        .entries
-                        .iter()
-                        .find(|entry| entry.kind == TranscriptKind::User)
-                        .map_or_else(|| "Untitled session".into(), |entry| entry.text.clone()),
-                    workspace_root: String::new(),
-                    parent_session_id: None,
-                    lifecycle: snapshot.lifecycle,
-                    provider_name: snapshot.binding.provider_name,
-                    model: snapshot.binding.model,
-                    created_at_ms: snapshot
-                        .transcript
-                        .entries
-                        .first()
-                        .map_or(0, |entry| entry.created_at_ms),
-                    updated_at_ms: snapshot
-                        .transcript
-                        .entries
-                        .last()
-                        .map_or(0, |entry| entry.created_at_ms),
-                })
-                .collect()
-        })
-    }
-    fn session(&mut self, session_id: SessionId) -> Result<SessionSnapshot, String> {
-        self.snapshots()?
-            .into_iter()
-            .find(|snapshot| snapshot.session_id == session_id)
-            .ok_or_else(|| format!("session {session_id} was not found"))
-    }
-    fn exact_session_catalog(&mut self, query: &str) -> Result<Vec<SessionSummary>, String> {
-        self.session_catalog().map(|sessions| {
-            sessions
-                .into_iter()
-                .filter(|session| session.session_id.to_string() == query || session.title == query)
-                .collect()
-        })
-    }
+    fn session_catalog(&mut self) -> Result<Vec<SessionSummary>, String>;
+    fn session(&mut self, session_id: SessionId) -> Result<SessionSnapshot, String>;
+    fn exact_session_catalog(&mut self, query: &str) -> Result<Vec<SessionSummary>, String>;
     fn exact_session(&mut self, query: &str) -> Result<Option<SessionSnapshot>, String> {
         let matches = self.exact_session_catalog(query)?;
         let [session] = matches.as_slice() else {
@@ -97,28 +58,12 @@ pub trait SessionProjectionClient {
         };
         self.session(session.session_id).map(Some)
     }
-    fn search_session_catalog(&mut self, query: &str) -> Result<Vec<SessionSummary>, String> {
-        let query = query.trim().to_lowercase();
-        self.session_catalog().map(|sessions| {
-            sessions
-                .into_iter()
-                .filter(|session| {
-                    query.is_empty()
-                        || session.title.to_lowercase().contains(&query)
-                        || session.session_id.to_string().contains(&query)
-                })
-                .collect()
-        })
-    }
+    fn search_session_catalog(&mut self, query: &str) -> Result<Vec<SessionSummary>, String>;
     fn poll(&mut self) -> SessionProjectionPoll;
 
     /// Read-only next-request context usage for one session (exact bytes,
-    /// estimated tokens, discard count, proactive-compaction flag). Defaults
-    /// to unavailable so test doubles do not have to serve it; the status bar
-    /// simply renders without a meter.
-    fn context_usage(&mut self, _session_id: SessionId) -> Result<ContextUsage, String> {
-        Err("context usage projection unavailable".into())
-    }
+    /// estimated tokens, discard count, proactive-compaction flag).
+    fn context_usage(&mut self, session_id: SessionId) -> Result<ContextUsage, String>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +91,7 @@ pub enum SessionUiInput {
         query: Option<String>,
     },
     SessionOpened(Box<SessionSnapshot>),
+    #[cfg(test)]
     Event(SessionEventEnvelope),
     Progress(SessionTransientProgress),
     Lagged,
@@ -153,6 +99,8 @@ pub enum SessionUiInput {
     Disconnected,
     CommandError(String),
     CommandCompleted(String),
+    CompactionError(String),
+    CompactionCompleted(String),
     SubmissionAssigned {
         submission_id: u64,
         session_id: SessionId,
@@ -160,8 +108,20 @@ pub enum SessionUiInput {
     SubmissionError {
         submission_id: u64,
     },
+    QueueSubmissionUncertain {
+        submission_id: u64,
+    },
     SubmissionCompleted {
         submission_id: u64,
+    },
+    QueueAccepted {
+        submission_id: u64,
+        queue_id: Option<String>,
+    },
+    QueueStatus {
+        session_id: SessionId,
+        queue_id: String,
+        status: QueuedFollowUpStatus,
     },
     InputSubmissionError {
         submission_id: u64,
@@ -175,6 +135,17 @@ pub enum SessionUiInput {
     },
     ModelSwitchCompleted {
         switch_id: u64,
+    },
+    PermissionModeError {
+        change_id: u64,
+        session_id: SessionId,
+        error: String,
+    },
+    PermissionModeCompleted {
+        change_id: u64,
+        session_id: SessionId,
+        mode: latte_core::PermissionMode,
+        permission_mode_version: u64,
     },
     Tick,
     /// Read-only next-request context usage refreshed alongside a snapshot
@@ -199,6 +170,19 @@ pub enum SessionUiFeedback {
         submission_id: u64,
         result: Result<String, String>,
     },
+    QueueAccepted {
+        submission_id: u64,
+        queue_id: Option<String>,
+    },
+    QueueUncertain {
+        submission_id: u64,
+        error: String,
+    },
+    QueueStatus {
+        session_id: SessionId,
+        queue_id: String,
+        status: QueuedFollowUpStatus,
+    },
     InputSubmissionResult {
         submission_id: u64,
         result: Result<String, String>,
@@ -207,7 +191,14 @@ pub enum SessionUiFeedback {
         switch_id: u64,
         result: Result<String, String>,
     },
+    PermissionModeResult {
+        change_id: u64,
+        session_id: SessionId,
+        mode: latte_core::PermissionMode,
+        result: Result<u64, String>,
+    },
     Command(Result<String, String>),
+    Compaction(Result<String, String>),
     SessionManagement(Result<SessionManagementOutcome, String>),
 }
 
@@ -235,6 +226,35 @@ impl SessionUiFeedback {
     }
 
     #[must_use]
+    pub fn queue_accepted(submission_id: u64, queue_id: Option<String>) -> Self {
+        Self::QueueAccepted {
+            submission_id,
+            queue_id,
+        }
+    }
+
+    #[must_use]
+    pub fn queue_uncertain(submission_id: u64, error: String) -> Self {
+        Self::QueueUncertain {
+            submission_id,
+            error,
+        }
+    }
+
+    #[must_use]
+    pub fn queue_status(
+        session_id: SessionId,
+        queue_id: String,
+        status: QueuedFollowUpStatus,
+    ) -> Self {
+        Self::QueueStatus {
+            session_id,
+            queue_id,
+            status,
+        }
+    }
+
+    #[must_use]
     pub fn input_submission(submission_id: u64, result: Result<String, String>) -> Self {
         Self::InputSubmissionResult {
             submission_id,
@@ -248,6 +268,11 @@ impl SessionUiFeedback {
     }
 
     #[must_use]
+    pub fn compaction(result: Result<String, String>) -> Self {
+        Self::Compaction(result)
+    }
+
+    #[must_use]
     pub fn session_management(result: Result<SessionManagementOutcome, String>) -> Self {
         Self::SessionManagement(result)
     }
@@ -255,6 +280,21 @@ impl SessionUiFeedback {
     #[must_use]
     pub fn model_switch(switch_id: u64, result: Result<String, String>) -> Self {
         Self::ModelSwitchResult { switch_id, result }
+    }
+
+    #[must_use]
+    pub fn permission_mode(
+        change_id: u64,
+        session_id: SessionId,
+        mode: latte_core::PermissionMode,
+        result: Result<u64, String>,
+    ) -> Self {
+        Self::PermissionModeResult {
+            change_id,
+            session_id,
+            mode,
+            result,
+        }
     }
 }
 
@@ -276,12 +316,21 @@ pub enum SessionUiAction {
         submission_id: u64,
         session_id: SessionId,
         expected_session_revision: u64,
+        expected_permission_mode: Option<latte_core::PermissionMode>,
+        uncertain_queue_id: Option<String>,
         prompt: String,
     },
     QueueFollowUp {
         submission_id: u64,
+        queue_id: String,
         session_id: SessionId,
+        expected_permission_mode: Option<latte_core::PermissionMode>,
         prompt: String,
+    },
+    CheckQueuedFollowUp {
+        session_id: SessionId,
+        queue_id: String,
+        include_queued: bool,
     },
     Cancel {
         session_id: SessionId,
@@ -302,7 +351,10 @@ pub enum SessionUiAction {
     /// normal permission approval and requires its own confirmation chord.
     ReconcileUnknown {
         session_id: SessionId,
-        effect_id: String,
+        effect_id: EffectId,
+    },
+    CompactSession {
+        session_id: SessionId,
     },
     ShowSessions {
         query: Option<String>,
@@ -328,8 +380,45 @@ pub enum SessionUiAction {
         provider_name: String,
         model: String,
     },
+    SetPermissionMode {
+        change_id: u64,
+        session_id: Option<SessionId>,
+        expected_permission_mode_version: Option<u64>,
+        mode: latte_core::PermissionMode,
+    },
     RefreshSnapshots,
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingPermissionMode {
+    change_id: u64,
+    session_id: SessionId,
+    target: latte_core::PermissionMode,
+    rollback: latte_core::PermissionMode,
+    rollback_version: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QueuedSubmissionTracker {
+    AwaitingReceipt {
+        queue_id: String,
+    },
+    ReconcilingPriorQueue {
+        queue_id: String,
+    },
+    Tracked {
+        queue_id: String,
+        dispatched_turn_id: Option<TurnId>,
+    },
+    LegacyUntracked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UncertainQueueRetry {
+    session_id: SessionId,
+    prompt: String,
+    queue_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -385,24 +474,8 @@ struct ModelPickerState {
     index: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SessionPermissionMode {
-    Ask,
-}
-
-impl SessionPermissionMode {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Ask => "Ask",
-        }
-    }
-
-    const fn card_label(self) -> &'static str {
-        match self {
-            Self::Ask => "Ask mode",
-        }
-    }
-}
+/// Alias for [`latte_core::PermissionMode`] kept on the TUI session surface.
+pub type SessionPermissionMode = latte_core::PermissionMode;
 
 /// The composer is the default and owns every printable character. Transcript
 /// shortcuts are reachable only after an explicit mode switch.
@@ -413,11 +486,11 @@ pub enum SessionFocus {
     Navigation,
 }
 
-/// Explicit conversation target. A new draft has no durable Session identity.
+/// Explicit session target. A new draft has no durable Session identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ActiveConversation {
-    NewSessionDraft,
-    Session(SessionId),
+pub enum ActiveSession {
+    SessionDraft,
+    Existing(SessionId),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -430,6 +503,7 @@ enum SlashPopupState {
 #[derive(Clone, Debug, Default)]
 struct SubmissionRefreshState {
     composer: bool,
+    queue_uncertain: bool,
     input: bool,
 }
 
@@ -443,16 +517,35 @@ pub struct SessionUiModel {
     /// identity across refreshes but never compares per-session sequence values.
     pub sessions: Vec<SessionSnapshot>,
     pub session_catalog: Vec<SessionSummary>,
-    pub active_conversation: Option<ActiveConversation>,
+    pub active_session: Option<ActiveSession>,
     pub selected: usize,
     pub composer: String,
     pub input: String,
+    /// Byte offset from the end of `composer` (`0` = caret at the end).
+    composer_tail_offset: usize,
+    /// Byte offset from the end of `input` (`0` = caret at the end).
+    input_tail_offset: usize,
+    /// Submitted prompts in chronological order for Up/Down history recall.
+    pub history: Vec<String>,
+    history_index: Option<usize>,
+    history_saved_draft: String,
+    /// Active session permission mode (`Ask`, `AutoEdit`, `FullAuto`).
+    pub permission_mode: latte_core::PermissionMode,
+    draft_permission_mode: latte_core::PermissionMode,
+    pending_permission_mode: Option<PendingPermissionMode>,
+    last_settled_permission_mode_id: u64,
+    /// Most recent redacted runtime submission error reason, if any.
+    last_submission_error: Option<String>,
+    last_input_submission_error: Option<String>,
     /// Wrapped display rows above the current transcript tail. Zero follows
     /// new durable cards; `u16::MAX` represents the oldest available row.
     pub scroll: u16,
     pub connection: ConnectionState,
     pub progress: Vec<SessionTransientProgress>,
     pub status: String,
+    /// Transient user-visible notice from slash validation, disabled command
+    /// invocation, or manual compaction feedback.
+    pub command_notice: Option<String>,
     pub help: bool,
     /// Explicit command palette opened by Ctrl+P. Keeping this as local UI
     /// state means no palette command can bypass the typed runtime boundary.
@@ -463,22 +556,32 @@ pub struct SessionUiModel {
     pub session_picker: bool,
     pub session_index: usize,
     model_picker: Option<ModelPickerState>,
-    draft_model: Option<(String, String)>,
+    pub pending_model_selection: Option<(String, String)>,
     pub focus: SessionFocus,
     pub navigation_index: usize,
     pub expanded_actions: BTreeSet<String>,
     pub size: (u16, u16),
     /// At most one local queued composer submission, dispatched only after a
     /// freshly loaded completed/ready snapshot.
+    #[cfg(test)]
     pub queued_follow_up: Option<String>,
     /// Locally projected user message retained until a matching durable user
     /// transcript entry arrives. While present the composer is intentionally
     /// locked, preventing duplicate Enter dispatches.
     pub pending_submission: Option<PendingSubmission>,
-    /// A next-message draft displaced while an earlier submission is restored
+    /// Prompt held locally until an in-flight permission-mode change for the
+    /// same session is durably confirmed by the server. If the mode update
+    /// fails, the prompt is restored to the composer without ever being sent.
+    gated_permission_submission: Option<(SessionId, String)>,
+    /// Identity bound to an in-flight `QueueFollowUp`.
+    queued_submission: Option<(u64, QueuedSubmissionTracker)>,
+    /// Preserves the client-minted `queue_id` after an ambiguous queue transport
+    /// failure so a user retry deduplicates idempotently on the server.
+    uncertain_queue_retry: Option<UncertainQueueRetry>,
+    /// A next-message text displaced while an earlier submission is restored
     /// after a persistence failure. It returns to the composer after the
     /// restored submission is durably accepted, so eager typing is never lost.
-    deferred_composer_draft: Option<String>,
+    deferred_composer_text: Option<String>,
     /// A request-scoped input value retained until its exact durable input
     /// card is observed. It is independent from the composer submission so a
     /// provider/configuration failure cannot consume or restore the wrong
@@ -487,6 +590,8 @@ pub struct SessionUiModel {
     /// The composer remains locked until the authoritative snapshot contains
     /// the selected binding, preventing a follow-up from racing the switch.
     pub pending_model_switch: Option<PendingModelSwitch>,
+    /// Session currently running an explicit idle `/compact` command.
+    pub pending_compaction: Option<SessionId>,
     /// Permission decisions are accepted only after the exact request has
     /// reached a rendered frame. Projection updates are processed before
     /// terminal input, so this barrier prevents an already-buffered `d` or
@@ -500,14 +605,15 @@ pub struct SessionUiModel {
     pub submission_error: Option<String>,
     pub next_submission_id: u64,
     pub next_model_switch_id: u64,
+    pub next_permission_mode_id: u64,
     /// A reconciliation acknowledgement is high-impact: it records the
     /// unknown effect as failed and terminalizes the linked child. Opening
     /// this state is not itself an action; only Ctrl+A can dispatch it.
-    pub reconciliation_confirmation: Option<(SessionId, String)>,
+    pub reconciliation_confirmation: Option<(SessionId, EffectId)>,
     /// Event-only hint retained until the next authoritative snapshot. Normal
     /// projection snapshots derive the same identifier from their durable
     /// failure card, so this is never an authority source.
-    pub reconciliation_hint: Option<(SessionId, String)>,
+    pub reconciliation_hint: Option<(SessionId, EffectId)>,
     /// A first Ctrl+C interrupts active work and arms a short, explicit exit
     /// confirmation. Only a second Ctrl+C inside the window exits the TUI.
     pub ctrl_c_exit_armed_until: Option<Instant>,
@@ -528,14 +634,26 @@ impl Default for SessionUiModel {
             startup: None,
             sessions: Vec::new(),
             session_catalog: Vec::new(),
-            active_conversation: None,
+            active_session: None,
             selected: 0,
             composer: String::new(),
             input: String::new(),
+            composer_tail_offset: 0,
+            input_tail_offset: 0,
+            history: Vec::new(),
+            history_index: None,
+            history_saved_draft: String::new(),
+            permission_mode: latte_core::PermissionMode::Ask,
+            draft_permission_mode: latte_core::PermissionMode::Ask,
+            pending_permission_mode: None,
+            last_settled_permission_mode_id: 0,
+            last_submission_error: None,
+            last_input_submission_error: None,
             scroll: 0,
             connection: ConnectionState::Connected,
             progress: Vec::new(),
             status: "Ready".into(),
+            command_notice: None,
             help: false,
             command_palette: false,
             command_index: 0,
@@ -544,22 +662,28 @@ impl Default for SessionUiModel {
             session_picker: false,
             session_index: 0,
             model_picker: None,
-            draft_model: None,
+            pending_model_selection: None,
             focus: SessionFocus::Composer,
             navigation_index: 0,
             expanded_actions: BTreeSet::new(),
             size: (80, 24),
+            #[cfg(test)]
             queued_follow_up: None,
             pending_submission: None,
-            deferred_composer_draft: None,
+            gated_permission_submission: None,
+            queued_submission: None,
+            uncertain_queue_retry: None,
+            deferred_composer_text: None,
             pending_input_submission: None,
             pending_model_switch: None,
+            pending_compaction: None,
             rendered_permission_request: None,
             input_target: None,
             submission_refresh: SubmissionRefreshState::default(),
             submission_error: None,
             next_submission_id: 1,
             next_model_switch_id: 1,
+            next_permission_mode_id: 1,
             reconciliation_confirmation: None,
             reconciliation_hint: None,
             ctrl_c_exit_armed_until: None,
@@ -572,7 +696,7 @@ impl Default for SessionUiModel {
 impl SessionUiModel {
     #[must_use]
     pub fn with_startup(startup: SessionStartupPresentation) -> Self {
-        let draft_model = (!startup.default_provider.is_empty()
+        let pending_model_selection = (!startup.default_provider.is_empty()
             && !startup.default_model.is_empty())
         .then(|| {
             (
@@ -580,25 +704,28 @@ impl SessionUiModel {
                 startup.default_model.clone(),
             )
         });
-        let status = if draft_model.is_some() {
+        let status = if pending_model_selection.is_some() {
             "Ready".into()
         } else {
             PROVIDER_SETUP_GUIDANCE.into()
         };
+        let permission_mode = startup.permission_mode;
         Self {
             startup: Some(startup),
-            draft_model,
+            pending_model_selection,
+            permission_mode,
+            draft_permission_mode: permission_mode,
             status,
-            active_conversation: Some(ActiveConversation::NewSessionDraft),
+            active_session: Some(ActiveSession::SessionDraft),
             ..Self::default()
         }
     }
 
     #[must_use]
     pub fn selected_session(&self) -> Option<&SessionSnapshot> {
-        match self.active_conversation {
-            Some(ActiveConversation::NewSessionDraft) => None,
-            Some(ActiveConversation::Session(session_id)) => self
+        match self.active_session {
+            Some(ActiveSession::SessionDraft) => None,
+            Some(ActiveSession::Existing(session_id)) => self
                 .sessions
                 .iter()
                 .find(|session| session.session_id == session_id),
@@ -641,6 +768,7 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
         }
         SessionUiInput::Disconnected => {
             model.connection = ConnectionState::Disconnected;
+            model.pending_compaction = None;
             model.status = "Disconnected: actions disabled".into();
         }
         SessionUiInput::Lagged => {
@@ -652,7 +780,7 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
         SessionUiInput::Snapshot(sessions) => {
             let selected_id = model.selected_session().map(|session| session.session_id);
             model.sessions = sessions;
-            if model.active_conversation == Some(ActiveConversation::NewSessionDraft)
+            if model.active_session == Some(ActiveSession::SessionDraft)
                 && let Some(pending) = model.pending_submission.as_ref()
                 && let Some(session_id) = pending.session_id
                 && model
@@ -660,12 +788,12 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                     .iter()
                     .any(|session| session.session_id == session_id)
             {
-                model.active_conversation = Some(ActiveConversation::Session(session_id));
+                model.active_session = Some(ActiveSession::Existing(session_id));
             }
             model.selected = selected_id
-                .or(match model.active_conversation {
-                    Some(ActiveConversation::Session(session_id)) => Some(session_id),
-                    Some(ActiveConversation::NewSessionDraft) | None => None,
+                .or(match model.active_session {
+                    Some(ActiveSession::Existing(session_id)) => Some(session_id),
+                    Some(ActiveSession::SessionDraft) | None => None,
                 })
                 .and_then(|id| {
                     model
@@ -683,15 +811,18 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             model.connection = ConnectionState::Connected;
             model.progress.clear();
             model.status = "Transcript synchronized".into();
-            if model.selected_session().is_some_and(|session| {
-                session.lifecycle == SessionLifecycle::ReconciliationRequired
-                    || matches!(
-                        session.pending,
-                        Some(SessionPendingRequest::Permission { .. })
-                    )
-            }) {
-                model.command_palette = false;
-                model.help = false;
+            if model
+                .selected_session()
+                .is_some_and(session_blocks_overlays)
+            {
+                close_overlays_for_blocking_session(model);
+            }
+            if model
+                .selected_session()
+                .is_some_and(|session| session.active_turn_id.is_none())
+                && model.command_notice.as_deref() == Some("Cancelling active turn…")
+            {
+                model.command_notice = None;
             }
             model.reconciliation_hint = model.selected_session().and_then(|session| {
                 reconciliation_effect_from_snapshot(session)
@@ -701,8 +832,11 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             reconcile_pending_input_submission(model);
             reconcile_pending_model_switch(model);
             finalize_failed_submissions_after_snapshot(model);
+            restore_stranded_legacy_queued_submission(model);
+            #[cfg(test)]
             restore_stranded_follow_up(model);
             synchronize_input_target(model);
+            sync_selected_permission_mode(model);
             if model
                 .reconciliation_confirmation
                 .as_ref()
@@ -710,18 +844,30 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                     model.selected_session().is_none_or(|session| {
                         session.session_id != *session_id
                             || session.lifecycle != SessionLifecycle::ReconciliationRequired
-                            || reconciliation_effect_id(model, session).as_deref()
-                                != Some(effect_id.as_str())
+                            || reconciliation_effect_id(model, session).as_ref() != Some(effect_id)
                     })
                 })
             {
                 model.reconciliation_confirmation = None;
             }
+            #[cfg(test)]
             if model.queued_follow_up.is_some()
-                && let Some((session_id, expected_session_revision)) = model
-                    .selected_session()
-                    .filter(|session| session.lifecycle == SessionLifecycle::Ready)
-                    .map(|session| (session.session_id, session.revision))
+                && let Some((session_id, expected_session_revision, expected_permission_mode)) =
+                    model
+                        .selected_session()
+                        .filter(|session| {
+                            session.lifecycle == SessionLifecycle::Ready
+                                && model
+                                    .pending_permission_mode
+                                    .is_none_or(|pending| pending.session_id != session.session_id)
+                        })
+                        .map(|session| {
+                            (
+                                session.session_id,
+                                session.session_revision,
+                                session.permission_mode,
+                            )
+                        })
                 && let Some(submission_id) = model
                     .pending_submission
                     .as_ref()
@@ -732,8 +878,14 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                     submission_id,
                     session_id,
                     expected_session_revision,
+                    expected_permission_mode: Some(expected_permission_mode),
+                    uncertain_queue_id: None,
                     prompt,
                 }];
+            }
+            let check_actions = pending_queued_follow_up_check_actions(model);
+            if !check_actions.is_empty() {
+                return check_actions;
             }
         }
         SessionUiInput::SessionCatalog(sessions) => {
@@ -780,12 +932,32 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
         SessionUiInput::SessionOpened(snapshot) => {
             let snapshot = *snapshot;
             let session_id = snapshot.session_id;
+            let same_session = model
+                .selected_session()
+                .is_some_and(|current| current.session_id == session_id);
+            if !same_session {
+                model.command_notice = None;
+                model.command_palette = false;
+                model.help = false;
+                model.uncertain_queue_retry = None;
+            }
             model.sessions = vec![snapshot];
             model.selected = 0;
-            model.active_conversation = Some(ActiveConversation::Session(session_id));
+            model.active_session = Some(ActiveSession::Existing(session_id));
             model.session_picker = false;
-            model.command_palette = false;
-            model.help = false;
+            if model
+                .selected_session()
+                .is_some_and(session_blocks_overlays)
+            {
+                close_overlays_for_blocking_session(model);
+            }
+            if model
+                .selected_session()
+                .is_some_and(|session| session.active_turn_id.is_none())
+                && model.command_notice.as_deref() == Some("Cancelling active turn…")
+            {
+                model.command_notice = None;
+            }
             model.progress.clear();
             model.scroll = 0;
             model.status = format!("Resumed session {session_id}");
@@ -797,12 +969,20 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             reconcile_pending_input_submission(model);
             reconcile_pending_model_switch(model);
             finalize_failed_submissions_after_snapshot(model);
+            restore_stranded_legacy_queued_submission(model);
+            #[cfg(test)]
             restore_stranded_follow_up(model);
             synchronize_input_target(model);
+            sync_selected_permission_mode(model);
+            let check_actions = pending_queued_follow_up_check_actions(model);
+            if !check_actions.is_empty() {
+                return check_actions;
+            }
         }
         SessionUiInput::ContextUsage { session_id, usage } => {
             model.context_usage = Some((session_id, *usage));
         }
+        #[cfg(test)]
         SessionUiInput::Event(event) => {
             let Some(session) = model
                 .sessions
@@ -811,12 +991,12 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             else {
                 return vec![SessionUiAction::RefreshSnapshots];
             };
-            if event.revision != session.revision.saturating_add(1) {
+            if event.session_revision != session.session_revision.saturating_add(1) {
                 model.connection = ConnectionState::SnapshotRequired;
                 model.progress.clear();
                 return vec![SessionUiAction::RefreshSnapshots];
             }
-            session.revision = event.revision;
+            session.session_revision = event.session_revision;
             session.sequence = event.sequence;
             match event.event {
                 SessionEvent::LifecycleChanged { lifecycle, .. } => session.lifecycle = lifecycle,
@@ -838,13 +1018,36 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                     model.reconciliation_hint = Some((session.session_id, effect_id));
                 }
             }
+            if model
+                .selected_session()
+                .is_some_and(session_blocks_overlays)
+            {
+                close_overlays_for_blocking_session(model);
+            }
             reconcile_pending_submission(model);
             reconcile_pending_input_submission(model);
             synchronize_input_target(model);
         }
         SessionUiInput::Progress(progress) => record_progress(model, progress),
-        SessionUiInput::CommandError(error) => model.status = format!("Command rejected: {error}"),
+        SessionUiInput::CommandError(error) => {
+            let notice = format!("Command rejected: {error}");
+            model.status.clone_from(&notice);
+            model.command_notice = Some(notice);
+        }
         SessionUiInput::CommandCompleted(message) => model.status = message,
+        SessionUiInput::CompactionError(error) => {
+            model.pending_compaction = None;
+            let notice = format!("Compaction failed: {error}");
+            model.status.clone_from(&notice);
+            model.command_notice = Some(notice);
+            return vec![SessionUiAction::RefreshSnapshots];
+        }
+        SessionUiInput::CompactionCompleted(message) => {
+            model.pending_compaction = None;
+            model.status.clone_from(&message);
+            model.command_notice = Some(message);
+            return vec![SessionUiAction::RefreshSnapshots];
+        }
         SessionUiInput::ModelSwitchError { switch_id, error } => {
             if model
                 .pending_model_switch
@@ -852,7 +1055,9 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                 .is_some_and(|pending| pending.switch_id == switch_id)
             {
                 model.pending_model_switch = None;
-                model.status = format!("Model switch rejected: {error}");
+                let notice = format!("Model switch rejected: {error}");
+                model.status.clone_from(&notice);
+                model.command_notice = Some(notice);
             }
         }
         SessionUiInput::ModelSwitchCompleted { switch_id } => {
@@ -864,6 +1069,153 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                 model.status = "Model switch accepted; synchronizing session".into();
                 return vec![SessionUiAction::RefreshSnapshots];
             }
+        }
+        SessionUiInput::PermissionModeCompleted {
+            change_id,
+            session_id,
+            mode,
+            permission_mode_version,
+        } => {
+            if change_id <= model.last_settled_permission_mode_id {
+                return vec![SessionUiAction::RefreshSnapshots];
+            }
+            if let Some(pending) = model.pending_permission_mode.as_mut()
+                && pending.session_id == session_id
+                && change_id < pending.change_id
+            {
+                model.last_settled_permission_mode_id = change_id;
+                let (rb_mode, rb_ver) = model
+                    .sessions
+                    .iter_mut()
+                    .find(|session| session.session_id == session_id)
+                    .map_or((mode, permission_mode_version), |session| {
+                        apply_session_permission_mode(session, mode, permission_mode_version)
+                    });
+                pending.rollback = rb_mode;
+                pending.rollback_version = rb_ver;
+                return Vec::new();
+            }
+            if model
+                .pending_permission_mode
+                .as_ref()
+                .is_some_and(|pending| {
+                    pending.session_id == session_id && pending.change_id == change_id
+                })
+            {
+                model.pending_permission_mode = None;
+            }
+            model.last_settled_permission_mode_id = change_id;
+            let (effective_mode, effective_ver) = model
+                .sessions
+                .iter_mut()
+                .find(|session| session.session_id == session_id)
+                .map_or((mode, permission_mode_version), |session| {
+                    apply_session_permission_mode(session, mode, permission_mode_version)
+                });
+            sync_selected_permission_mode(model);
+            let superseded = effective_ver > permission_mode_version;
+            if model
+                .selected_session()
+                .is_some_and(|session| session.session_id == session_id)
+            {
+                if superseded {
+                    model.command_notice = None;
+                    model.status = format!(
+                        "Permission mode synchronized ({})",
+                        effective_mode.card_label()
+                    );
+                } else {
+                    set_notice(
+                        model,
+                        format!("Permission mode set to {}", mode.card_label()),
+                    );
+                }
+            }
+            if model
+                .gated_permission_submission
+                .as_ref()
+                .is_some_and(|(gated_session, _)| *gated_session == session_id)
+                && let Some((_, prompt)) = model.gated_permission_submission.take()
+            {
+                if effective_mode == mode {
+                    return dispatch_confirmed_session_submission(model, session_id, prompt);
+                }
+                restore_prompt_to_composer(model, prompt);
+                set_notice(
+                    model,
+                    format!(
+                        "Permission mode changed to {}; prompt restored for confirmation",
+                        effective_mode.card_label()
+                    ),
+                );
+                return Vec::new();
+            }
+            #[cfg(test)]
+            if model.queued_follow_up.is_some()
+                && let Some((ready_id, expected_session_revision, expected_permission_mode)) = model
+                    .selected_session()
+                    .filter(|session| {
+                        session.session_id == session_id
+                            && session.lifecycle == SessionLifecycle::Ready
+                    })
+                    .map(|session| {
+                        (
+                            session.session_id,
+                            session.session_revision,
+                            session.permission_mode,
+                        )
+                    })
+                && let Some(submission_id) = model
+                    .pending_submission
+                    .as_ref()
+                    .map(|submission| submission.submission_id)
+            {
+                let prompt = model.queued_follow_up.take().unwrap_or_default();
+                return vec![SessionUiAction::FollowUp {
+                    submission_id,
+                    session_id: ready_id,
+                    expected_session_revision,
+                    expected_permission_mode: Some(expected_permission_mode),
+                    uncertain_queue_id: None,
+                    prompt,
+                }];
+            }
+        }
+        SessionUiInput::PermissionModeError {
+            change_id,
+            session_id,
+            error,
+        } => {
+            let Some(pending) = model.pending_permission_mode else {
+                return Vec::new();
+            };
+            if pending.change_id != change_id || pending.session_id != session_id {
+                return Vec::new();
+            }
+            model.pending_permission_mode = None;
+            if let Some(session) = model
+                .sessions
+                .iter_mut()
+                .find(|session| session.session_id == session_id)
+                && pending.rollback_version >= session.permission_mode_version
+            {
+                session.permission_mode = pending.rollback;
+            }
+            sync_selected_permission_mode(model);
+            let notice = if model
+                .gated_permission_submission
+                .as_ref()
+                .is_some_and(|(gated_session, _)| *gated_session == session_id)
+                && let Some((_, prompt)) = model.gated_permission_submission.take()
+            {
+                restore_prompt_to_composer(model, prompt);
+                format!("Permission mode rejected: {error}; prompt not sent")
+            } else {
+                format!("Permission mode rejected: {error}")
+            };
+            model.status.clone_from(&notice);
+            model.command_notice = Some(notice);
+            return vec![SessionUiAction::RefreshSnapshots];
         }
         SessionUiInput::SubmissionAssigned {
             submission_id,
@@ -880,16 +1232,17 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                 false
             };
             if assigned {
-                if model.active_conversation == Some(ActiveConversation::NewSessionDraft)
+                if model.active_session == Some(ActiveSession::SessionDraft)
                     && let Some(index) = model
                         .sessions
                         .iter()
                         .position(|session| session.session_id == session_id)
                 {
-                    model.active_conversation = Some(ActiveConversation::Session(session_id));
+                    model.active_session = Some(ActiveSession::Existing(session_id));
                     model.selected = index;
                 }
                 reconcile_pending_submission(model);
+                sync_selected_permission_mode(model);
             }
         }
         SessionUiInput::SubmissionError { submission_id } => {
@@ -898,8 +1251,26 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                 .as_ref()
                 .is_some_and(|pending| pending.submission_id == submission_id)
             {
+                if matches!(
+                    model.queued_submission,
+                    Some((id, QueuedSubmissionTracker::ReconcilingPriorQueue { .. }))
+                        if id == submission_id
+                ) {
+                    model.queued_submission = None;
+                }
                 model.submission_refresh.composer = true;
                 model.status = "Submission result uncertain; checking durable transcript".into();
+                return vec![SessionUiAction::RefreshSnapshots];
+            }
+        }
+        SessionUiInput::QueueSubmissionUncertain { submission_id } => {
+            if model
+                .pending_submission
+                .as_ref()
+                .is_some_and(|pending| pending.submission_id == submission_id)
+            {
+                model.submission_refresh.queue_uncertain = true;
+                model.status = "Queue delivery uncertain; checking session state".into();
                 return vec![SessionUiAction::RefreshSnapshots];
             }
         }
@@ -909,7 +1280,133 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                 .as_ref()
                 .is_some_and(|pending| pending.submission_id == submission_id)
             {
-                model.status = "Submission accepted; synchronizing transcript".into();
+                if matches!(
+                    model.queued_submission,
+                    Some((id, QueuedSubmissionTracker::ReconcilingPriorQueue { .. }))
+                        if id == submission_id
+                ) {
+                    model.queued_submission = None;
+                    reconcile_pending_submission(model);
+                }
+                if model.pending_submission.is_some() {
+                    model.status = "Submission accepted; synchronizing transcript".into();
+                }
+            }
+        }
+        SessionUiInput::QueueAccepted {
+            submission_id,
+            queue_id,
+        } => {
+            let matches_pending = model
+                .queued_submission
+                .as_ref()
+                .is_some_and(|(id, _)| *id == submission_id)
+                || (model.queued_submission.is_none()
+                    && queue_id.is_some()
+                    && model
+                        .pending_submission
+                        .as_ref()
+                        .is_some_and(|p| p.submission_id == submission_id));
+            if matches_pending {
+                model.submission_refresh.queue_uncertain = false;
+                if let Some(queue_id) = queue_id {
+                    let existing_turn_id = match model.queued_submission.as_ref() {
+                        Some((
+                            _,
+                            QueuedSubmissionTracker::Tracked {
+                                queue_id: existing_id,
+                                dispatched_turn_id,
+                            },
+                        )) if *existing_id == queue_id => *dispatched_turn_id,
+                        _ => None,
+                    };
+                    model.queued_submission = Some((
+                        submission_id,
+                        QueuedSubmissionTracker::Tracked {
+                            queue_id,
+                            dispatched_turn_id: existing_turn_id,
+                        },
+                    ));
+                    if existing_turn_id.is_some() {
+                        reconcile_pending_submission(model);
+                        return Vec::new();
+                    }
+                    return pending_queued_follow_up_check_actions(model);
+                }
+                model.queued_submission =
+                    Some((submission_id, QueuedSubmissionTracker::LegacyUntracked));
+                reconcile_pending_submission(model);
+                restore_stranded_legacy_queued_submission(model);
+            }
+        }
+        SessionUiInput::QueueStatus {
+            session_id,
+            queue_id,
+            status,
+        } => {
+            if let Some(pending) = model.pending_submission.as_ref()
+                && pending.session_id == Some(session_id)
+                && let Some((
+                    tracked_id,
+                    QueuedSubmissionTracker::AwaitingReceipt { queue_id: stored }
+                    | QueuedSubmissionTracker::ReconcilingPriorQueue { queue_id: stored }
+                    | QueuedSubmissionTracker::Tracked {
+                        queue_id: stored, ..
+                    },
+                )) = model.queued_submission.as_ref()
+                && *tracked_id == pending.submission_id
+                && stored == &queue_id
+            {
+                model.submission_refresh.queue_uncertain = false;
+                match status {
+                    QueuedFollowUpStatus::Queued => {
+                        model.queued_submission = Some((
+                            pending.submission_id,
+                            QueuedSubmissionTracker::Tracked {
+                                queue_id,
+                                dispatched_turn_id: None,
+                            },
+                        ));
+                        model.status = "Submission accepted; synchronizing transcript".into();
+                    }
+                    QueuedFollowUpStatus::Dispatched { turn_id } => {
+                        model.queued_submission = Some((
+                            pending.submission_id,
+                            QueuedSubmissionTracker::Tracked {
+                                queue_id,
+                                dispatched_turn_id: Some(turn_id),
+                            },
+                        ));
+                        reconcile_pending_submission(model);
+                        if model.pending_submission.is_some() {
+                            return vec![SessionUiAction::RefreshSnapshots];
+                        }
+                    }
+                    QueuedFollowUpStatus::Rejected {
+                        actual_permission_mode,
+                        ..
+                    } => restore_queued_submission_with_notice(
+                        model,
+                        format!(
+                            "Permission mode changed to {}; queued prompt restored for confirmation",
+                            actual_permission_mode.card_label()
+                        ),
+                    ),
+                    QueuedFollowUpStatus::Discarded => restore_queued_submission_with_notice(
+                        model,
+                        "Active turn ended before queued follow-up could run; prompt restored",
+                    ),
+                    QueuedFollowUpStatus::Expired => restore_queued_submission_with_notice(
+                        model,
+                        "Queued follow-up status expired; prompt restored for confirmation",
+                    ),
+                }
+            } else if model.pending_submission.is_none()
+                && model.uncertain_queue_retry.as_ref().is_some_and(|retry| {
+                    retry.session_id == session_id && retry.queue_id == queue_id
+                })
+            {
+                return reconcile_uncertain_queue_retry_status(model, status);
             }
         }
         SessionUiInput::InputSubmissionError { submission_id } => {
@@ -1043,25 +1540,47 @@ fn reduce_key_at(model: &mut SessionUiModel, key: KeyEvent, now: Instant) -> Vec
         {
             if model.authority_enabled()
                 && model.permission_was_rendered(session.session_id, request_id)
-                && key.code == KeyCode::Char('d')
-                && key.modifiers.is_empty()
             {
-                return vec![SessionUiAction::ResolvePermission {
-                    session_id: session.session_id,
-                    request_id: request_id.clone(),
-                    allow: false,
-                }];
-            }
-            if model.authority_enabled()
-                && model.permission_was_rendered(session.session_id, request_id)
-                && key.code == KeyCode::Char('a')
-                && key.modifiers == KeyModifiers::CONTROL
-            {
-                return vec![SessionUiAction::ResolvePermission {
-                    session_id: session.session_id,
-                    request_id: request_id.clone(),
-                    allow: true,
-                }];
+                if matches!(key.code, KeyCode::Char('d' | 'n')) && key.modifiers.is_empty() {
+                    return vec![SessionUiAction::ResolvePermission {
+                        session_id: session.session_id,
+                        request_id: request_id.clone(),
+                        allow: false,
+                    }];
+                }
+                if (key.code == KeyCode::Char('a') && key.modifiers == KeyModifiers::CONTROL)
+                    || (key.code == KeyCode::Char('y') && key.modifiers.is_empty())
+                {
+                    return vec![SessionUiAction::ResolvePermission {
+                        session_id: session.session_id,
+                        request_id: request_id.clone(),
+                        allow: true,
+                    }];
+                }
+                if key.code == KeyCode::Char('a') && key.modifiers.is_empty() {
+                    let is_process = pending_permission_tool_name(&session, request_id).as_deref()
+                        == Some("process");
+                    let next_mode = if is_process {
+                        latte_core::PermissionMode::FullAuto
+                    } else {
+                        latte_core::PermissionMode::AutoEdit
+                    };
+                    let (change_id, expected_permission_mode_version) =
+                        set_model_permission_mode(model, next_mode);
+                    return vec![
+                        SessionUiAction::SetPermissionMode {
+                            change_id,
+                            session_id: Some(session.session_id),
+                            expected_permission_mode_version,
+                            mode: next_mode,
+                        },
+                        SessionUiAction::ResolvePermission {
+                            session_id: session.session_id,
+                            request_id: request_id.clone(),
+                            allow: true,
+                        },
+                    ];
+                }
             }
             // Permission owns the entire event. Enter, printable characters,
             // and navigation keys cannot mutate any pending input/composer.
@@ -1078,6 +1597,7 @@ fn reduce_key_at(model: &mut SessionUiModel, key: KeyEvent, now: Instant) -> Vec
             }
             if model.authority_enabled() && is_submit(key) && !model.input.trim().is_empty() {
                 let value = std::mem::take(&mut model.input);
+                model.input_tail_offset = 0;
                 let submission_id = model.next_submission_id;
                 model.next_submission_id = model.next_submission_id.saturating_add(1);
                 model.pending_input_submission = Some(PendingInputSubmission {
@@ -1096,21 +1616,12 @@ fn reduce_key_at(model: &mut SessionUiModel, key: KeyEvent, now: Instant) -> Vec
                     value,
                 }];
             }
-            if key.code == KeyCode::Backspace {
-                pop_grapheme(&mut model.input);
-                return Vec::new();
-            }
-            if is_newline(key) && model.input.len() < 16 * 1024 {
-                model.input.push('\n');
-                return Vec::new();
-            }
-            if let KeyCode::Char(value) = key.code
-                && !key.modifiers.contains(KeyModifiers::CONTROL)
-                && model.input.len() < 16 * 1024
-            {
-                model.input.push(value);
-                return Vec::new();
-            }
+            let _ = apply_editor_key(
+                &mut model.input,
+                &mut model.input_tail_offset,
+                key,
+                16 * 1024,
+            );
             // Waiting-input also owns the event; unhandled keys never fall
             // through into the follow-up composer.
             return Vec::new();
@@ -1140,6 +1651,47 @@ fn reduce_key_at(model: &mut SessionUiModel, key: KeyEvent, now: Instant) -> Vec
     }
 }
 
+fn session_blocks_overlays(session: &SessionSnapshot) -> bool {
+    matches!(
+        session.lifecycle,
+        SessionLifecycle::WaitingPermission
+            | SessionLifecycle::WaitingInput
+            | SessionLifecycle::ReconciliationRequired
+    ) || session.pending.is_some()
+}
+
+fn close_overlays_for_blocking_session(model: &mut SessionUiModel) {
+    model.command_palette = false;
+    model.help = false;
+    model.session_picker = false;
+    model.model_picker = None;
+}
+
+fn command_context(model: &SessionUiModel) -> CommandContext {
+    let session = model.selected_session();
+    CommandContext {
+        connected: model.authority_enabled(),
+        has_open_session: session.is_some(),
+        lifecycle: session.map(|value| value.lifecycle),
+        has_active_turn: session.is_some_and(|value| value.active_turn_id.is_some()),
+        has_pending_request: session.is_some_and(|value| value.pending.is_some()),
+        has_pending_submission: model.pending_submission.is_some()
+            || model.gated_permission_submission.is_some(),
+        has_pending_model_switch: model.pending_model_switch.is_some(),
+        has_pending_compaction: model.pending_compaction.is_some(),
+        #[cfg(test)]
+        has_queued_follow_up: model.queued_follow_up.is_some(),
+        #[cfg(not(test))]
+        has_queued_follow_up: false,
+    }
+}
+
+fn set_notice(model: &mut SessionUiModel, message: impl Into<String>) {
+    let message = message.into();
+    model.status.clone_from(&message);
+    model.command_notice = Some(message);
+}
+
 fn slash_popup_suggestions(model: &SessionUiModel) -> Vec<&'static CommandDescriptor> {
     if model.focus != SessionFocus::Composer
         || model.pending_submission.is_some()
@@ -1148,14 +1700,9 @@ fn slash_popup_suggestions(model: &SessionUiModel) -> Vec<&'static CommandDescri
         || model.command_palette
         || model.session_picker
         || model.model_picker.is_some()
-        || model.selected_session().is_some_and(|session| {
-            matches!(
-                session.lifecycle,
-                SessionLifecycle::WaitingPermission
-                    | SessionLifecycle::WaitingInput
-                    | SessionLifecycle::ReconciliationRequired
-            ) || session.pending.is_some()
-        })
+        || model
+            .selected_session()
+            .is_some_and(session_blocks_overlays)
     {
         return Vec::new();
     }
@@ -1183,20 +1730,36 @@ fn reduce_slash_popup_key(
             model.slash_index = (model.slash_index + 1).min(suggestions.len().saturating_sub(1));
             Some(Vec::new())
         }
-        KeyCode::Enter
-            if model.authority_enabled()
-                && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::CONTROL) =>
-        {
+        KeyCode::Tab if key.modifiers.is_empty() => {
             let command = suggestions[model.slash_index.min(suggestions.len().saturating_sub(1))];
-            if !matches!(
-                command.id,
-                BuiltinCommand::New | BuiltinCommand::Sessions | BuiltinCommand::Model
-            ) || session_switch_available(model)
+            model.composer = if command.arguments == ArgumentPolicy::None {
+                format!("/{}", command.name)
+            } else {
+                format!("/{} ", command.name)
+            };
+            model.slash_index = 0;
+            model.slash_popup_state = SlashPopupState::Eligible;
+            model.command_notice = None;
+            Some(Vec::new())
+        }
+        KeyCode::Enter if key.modifiers.is_empty() || key.modifiers == KeyModifiers::CONTROL => {
+            let command = suggestions[model.slash_index.min(suggestions.len().saturating_sub(1))];
+            if let CommandAvailability::Disabled { reason } =
+                command_availability(command.id, &command_context(model))
             {
-                model.composer.clear();
+                set_notice(model, reason);
+                return Some(Vec::new());
+            }
+            if command.arguments == ArgumentPolicy::Required {
+                model.composer = format!("/{} ", command.name);
                 model.slash_index = 0;
                 model.slash_popup_state = SlashPopupState::Eligible;
+                set_notice(model, format!("/{} requires an argument", command.name));
+                return Some(Vec::new());
             }
+            model.composer.clear();
+            model.slash_index = 0;
+            model.slash_popup_state = SlashPopupState::Eligible;
             Some(dispatch_builtin(model, command.id, String::new()))
         }
         _ => None,
@@ -1220,6 +1783,20 @@ fn reduce_palette_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<SessionU
         KeyCode::Enter => {
             let command = &BUILTINS[model.command_index.min(BUILTINS.len().saturating_sub(1))];
             model.command_palette = false;
+            if let CommandAvailability::Disabled { reason } =
+                command_availability(command.id, &command_context(model))
+            {
+                set_notice(model, reason);
+                return Vec::new();
+            }
+            if command.arguments == ArgumentPolicy::Required {
+                model.focus = SessionFocus::Composer;
+                model.composer = format!("/{} ", command.name);
+                model.slash_index = 0;
+                model.slash_popup_state = SlashPopupState::Eligible;
+                set_notice(model, format!("/{} requires an argument", command.name));
+                return Vec::new();
+            }
             return dispatch_builtin(model, command.id, String::new());
         }
         _ => {}
@@ -1279,7 +1856,7 @@ fn filtered_model_options(model: &SessionUiModel) -> Vec<SessionModelOption> {
 
 fn selected_provider_model(model: &SessionUiModel) -> Option<(String, String)> {
     model.selected_session().map_or_else(
-        || model.draft_model.clone(),
+        || model.pending_model_selection.clone(),
         |session| {
             Some((
                 session.binding.provider_name.clone(),
@@ -1362,7 +1939,7 @@ fn reduce_model_picker_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<Ses
                     return Vec::new();
                 }
                 let session_id = session.session_id;
-                let expected_session_revision = session.revision;
+                let expected_session_revision = session.session_revision;
                 let switch_id = model.next_model_switch_id;
                 model.next_model_switch_id = model.next_model_switch_id.saturating_add(1);
                 model.pending_model_switch = Some(PendingModelSwitch {
@@ -1383,7 +1960,8 @@ fn reduce_model_picker_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<Ses
                     model: option.model,
                 }];
             }
-            model.draft_model = Some((option.provider_name.clone(), option.model.clone()));
+            model.pending_model_selection =
+                Some((option.provider_name.clone(), option.model.clone()));
             model.status = format!(
                 "New sessions will use {}/{}",
                 option.provider_name, option.model
@@ -1394,41 +1972,29 @@ fn reduce_model_picker_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<Ses
     Vec::new()
 }
 
-fn session_switch_available(model: &SessionUiModel) -> bool {
-    model.pending_submission.is_none()
-        && model.pending_model_switch.is_none()
-        && model.selected_session().is_none_or(|session| {
-            session.active_turn_id.is_none()
-                && session.pending.is_none()
-                && session.lifecycle != SessionLifecycle::ReconciliationRequired
-        })
-}
-
+#[allow(clippy::too_many_lines)]
 fn dispatch_builtin(
     model: &mut SessionUiModel,
     command: BuiltinCommand,
     argument: String,
 ) -> Vec<SessionUiAction> {
-    if matches!(
-        command,
-        BuiltinCommand::New
-            | BuiltinCommand::Sessions
-            | BuiltinCommand::Model
-            | BuiltinCommand::Rename
-            | BuiltinCommand::Fork
-    ) && !session_switch_available(model)
+    if let CommandAvailability::Disabled { reason } =
+        command_availability(command, &command_context(model))
     {
-        model.status = "Session switching is disabled while work or a request is active".into();
+        set_notice(model, reason);
         return Vec::new();
     }
     match command {
         BuiltinCommand::New => {
             model.sessions.clear();
             model.selected = 0;
-            model.active_conversation = Some(ActiveConversation::NewSessionDraft);
+            model.active_session = Some(ActiveSession::SessionDraft);
+            model.pending_permission_mode = None;
+            model.uncertain_queue_retry = None;
+            sync_selected_permission_mode(model);
             model.session_picker = false;
             model.model_picker = None;
-            model.draft_model = model.startup.as_ref().and_then(|startup| {
+            model.pending_model_selection = model.startup.as_ref().and_then(|startup| {
                 (!startup.default_provider.is_empty() && !startup.default_model.is_empty()).then(
                     || {
                         (
@@ -1439,39 +2005,169 @@ fn dispatch_builtin(
                 )
             });
             model.help = false;
+            model.command_notice = None;
+            model.submission_error = None;
             model.progress.clear();
             model.scroll = 0;
-            model.status = "New conversation draft".into();
+            model.status = "New session draft".into();
             Vec::new()
         }
-        BuiltinCommand::Sessions => dispatch_session_search(model, &argument),
+        BuiltinCommand::Sessions => {
+            model.command_notice = None;
+            dispatch_session_search(model, &argument)
+        }
         BuiltinCommand::Rename => {
+            model.command_notice = None;
             selected_session_action(model, |session_id| SessionUiAction::RenameSession {
                 session_id,
                 title: argument,
             })
         }
         BuiltinCommand::Fork => {
+            model.command_notice = None;
             selected_session_action(model, |session_id| SessionUiAction::ForkSession {
                 session_id,
                 title: (!argument.is_empty()).then_some(argument),
             })
         }
         BuiltinCommand::Model => {
+            model.command_notice = None;
             open_model_picker(model);
             Vec::new()
         }
         BuiltinCommand::Help => {
+            model.command_notice = None;
             model.help = true;
             Vec::new()
         }
         BuiltinCommand::Navigation => {
+            model.command_notice = None;
             model.focus = SessionFocus::Navigation;
             model.help = false;
             Vec::new()
         }
-        BuiltinCommand::Refresh => vec![SessionUiAction::RefreshSnapshots],
+        BuiltinCommand::Refresh => {
+            model.command_notice = None;
+            vec![SessionUiAction::RefreshSnapshots]
+        }
         BuiltinCommand::Quit => vec![SessionUiAction::Quit],
+        BuiltinCommand::Compact => {
+            let Some(session_id) = model.selected_session().map(|session| session.session_id)
+            else {
+                set_notice(model, "This command requires an open saved session");
+                return Vec::new();
+            };
+            model.pending_compaction = Some(session_id);
+            set_notice(model, "Compacting conversation history…");
+            vec![SessionUiAction::CompactSession { session_id }]
+        }
+        BuiltinCommand::Cancel => {
+            let Some(session_id) = model.selected_session().map(|session| session.session_id)
+            else {
+                set_notice(model, "No active turn to cancel");
+                return Vec::new();
+            };
+            // Deliberately do NOT arm `ctrl_c_exit_armed_until`: `/cancel`
+            // interrupts the active turn without starting the Ctrl+C exit timer.
+            set_notice(model, "Cancelling active turn…");
+            vec![SessionUiAction::Cancel { session_id }]
+        }
+        BuiltinCommand::Mode => {
+            let next_mode = if argument.trim().is_empty() {
+                model.permission_mode.next()
+            } else {
+                let Ok(parsed) = latte_core::PermissionMode::parse_mode(&argument) else {
+                    set_notice(
+                        model,
+                        "Unknown permission mode; expected ask, auto-edit, or full-auto",
+                    );
+                    return Vec::new();
+                };
+                parsed
+            };
+            let (change_id, expected_permission_mode_version) =
+                set_model_permission_mode(model, next_mode);
+            let session_id = model.selected_session().map(|session| session.session_id);
+            if session_id.is_some() {
+                set_notice(
+                    model,
+                    format!("Updating permission mode to {}…", next_mode.card_label()),
+                );
+            } else {
+                set_notice(
+                    model,
+                    format!("Permission mode set to {}", next_mode.card_label()),
+                );
+            }
+            vec![SessionUiAction::SetPermissionMode {
+                change_id,
+                session_id,
+                expected_permission_mode_version,
+                mode: next_mode,
+            }]
+        }
+    }
+}
+
+fn sync_selected_permission_mode(model: &mut SessionUiModel) {
+    if let Some(session) = model.selected_session() {
+        let session_id = session.session_id;
+        let authoritative = session.permission_mode;
+        if let Some(pending) = model.pending_permission_mode
+            && pending.session_id == session_id
+        {
+            model.permission_mode = pending.target;
+            return;
+        }
+        model.permission_mode = authoritative;
+        let matching_notice = format!("Permission mode set to {}", authoritative.card_label());
+        if model.command_notice.as_deref().is_some_and(|notice| {
+            notice.starts_with("Permission mode set to ") && notice != matching_notice
+        }) {
+            model.command_notice = None;
+        }
+    } else {
+        model.permission_mode = model.draft_permission_mode;
+    }
+}
+
+fn set_model_permission_mode(
+    model: &mut SessionUiModel,
+    mode: latte_core::PermissionMode,
+) -> (u64, Option<u64>) {
+    let change_id = model.next_permission_mode_id;
+    model.next_permission_mode_id = model.next_permission_mode_id.saturating_add(1);
+    if let Some((session_id, authoritative_mode, authoritative_version)) =
+        model.selected_session().map(|session| {
+            (
+                session.session_id,
+                session.permission_mode,
+                session.permission_mode_version,
+            )
+        })
+    {
+        let (rollback, rollback_version) = match model.pending_permission_mode {
+            Some(pending) if pending.session_id == session_id => {
+                (pending.rollback, pending.rollback_version)
+            }
+            _ => (authoritative_mode, authoritative_version),
+        };
+        model.pending_permission_mode = Some(PendingPermissionMode {
+            change_id,
+            session_id,
+            target: mode,
+            rollback,
+            rollback_version,
+        });
+        model.permission_mode = mode;
+        (change_id, Some(authoritative_version))
+    } else {
+        model.draft_permission_mode = mode;
+        model.permission_mode = mode;
+        if let Some(startup) = model.startup.as_mut() {
+            startup.permission_mode = mode;
+        }
+        (change_id, None)
     }
 }
 
@@ -1480,7 +2176,7 @@ fn selected_session_action(
     action: impl FnOnce(SessionId) -> SessionUiAction,
 ) -> Vec<SessionUiAction> {
     let Some(session_id) = model.selected_session().map(|session| session.session_id) else {
-        model.status = "This command requires an open saved session".into();
+        set_notice(model, "This command requires an open saved session");
         return Vec::new();
     };
     vec![action(session_id)]
@@ -1503,7 +2199,10 @@ fn dispatch_session_search(model: &mut SessionUiModel, argument: &str) -> Vec<Se
         .split_whitespace()
         .any(|part| part.starts_with("--"))
     {
-        model.status = "The /sessions command accepts only a current-workspace query".into();
+        set_notice(
+            model,
+            "The /sessions command accepts only a current-workspace query",
+        );
         return Vec::new();
     }
     vec![SessionUiAction::SearchSessions {
@@ -1516,33 +2215,98 @@ fn reduce_composer_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<Session
         KeyCode::Esc => {
             model.focus = SessionFocus::Navigation;
             model.help = false;
+            return Vec::new();
         }
-        KeyCode::Backspace => {
-            pop_grapheme(&mut model.composer);
-            model.slash_index = 0;
-            model.slash_popup_state = SlashPopupState::Eligible;
+        KeyCode::BackTab => {
+            let next_mode = model.permission_mode.next();
+            let (change_id, expected_permission_mode_version) =
+                set_model_permission_mode(model, next_mode);
+            let session_id = model.selected_session().map(|session| session.session_id);
+            if session_id.is_some() {
+                set_notice(
+                    model,
+                    format!("Updating permission mode to {}…", next_mode.card_label()),
+                );
+            } else {
+                set_notice(
+                    model,
+                    format!("Permission mode: {}", next_mode.card_label()),
+                );
+            }
+            return vec![SessionUiAction::SetPermissionMode {
+                change_id,
+                session_id,
+                expected_permission_mode_version,
+                mode: next_mode,
+            }];
         }
-        KeyCode::Enter if is_newline(key) => {
-            model.composer.push('\n');
-            model.slash_index = 0;
-            model.slash_popup_state = SlashPopupState::Eligible;
+        KeyCode::PageUp => {
+            model.scroll = model.scroll.saturating_add(8);
+            return Vec::new();
+        }
+        KeyCode::PageDown => {
+            model.scroll = model.scroll.saturating_sub(8);
+            return Vec::new();
         }
         KeyCode::F(5) | KeyCode::Enter
             if is_submit(key)
                 && model.authority_enabled()
-                && model.pending_submission.is_none() =>
+                && ((model.pending_submission.is_none()
+                    && model.gated_permission_submission.is_none())
+                    || model.composer.trim_start().starts_with('/')) =>
         {
             return submit_composer(model);
         }
-        KeyCode::Char(value)
-            if !key.modifiers.contains(KeyModifiers::CONTROL)
-                && model.composer.len() < 16 * 1024 =>
-        {
-            model.composer.push(value);
-            model.slash_index = 0;
-            model.slash_popup_state = SlashPopupState::Eligible;
+        KeyCode::Up if key.modifiers.is_empty() => {
+            if move_cursor_vertical(&model.composer, &mut model.composer_tail_offset, -1) {
+                return Vec::new();
+            }
+            if !model.history.is_empty() {
+                let next_idx = match model.history_index {
+                    None => {
+                        model.history_saved_draft = model.composer.clone();
+                        model.history.len() - 1
+                    }
+                    Some(idx) => idx.saturating_sub(1),
+                };
+                model.history_index = Some(next_idx);
+                model.composer = model.history[next_idx].clone();
+                model.composer_tail_offset = 0;
+                model.slash_index = 0;
+                model.slash_popup_state = SlashPopupState::Eligible;
+            }
+            return Vec::new();
+        }
+        KeyCode::Down if key.modifiers.is_empty() => {
+            if move_cursor_vertical(&model.composer, &mut model.composer_tail_offset, 1) {
+                return Vec::new();
+            }
+            if let Some(idx) = model.history_index {
+                if idx + 1 < model.history.len() {
+                    model.history_index = Some(idx + 1);
+                    model.composer = model.history[idx + 1].clone();
+                } else {
+                    model.history_index = None;
+                    model.composer = std::mem::take(&mut model.history_saved_draft);
+                }
+                model.composer_tail_offset = 0;
+                model.slash_index = 0;
+                model.slash_popup_state = SlashPopupState::Eligible;
+            }
+            return Vec::new();
         }
         _ => {}
+    }
+    if apply_editor_key(
+        &mut model.composer,
+        &mut model.composer_tail_offset,
+        key,
+        16 * 1024,
+    ) {
+        model.history_index = None;
+        model.slash_index = 0;
+        model.slash_popup_state = SlashPopupState::Eligible;
+        model.command_notice = None;
     }
     Vec::new()
 }
@@ -1606,11 +2370,23 @@ fn reduce_paste(model: &mut SessionUiModel, value: &str) {
         .selected_session()
         .is_some_and(|session| matches!(session.pending, Some(SessionPendingRequest::Input { .. })))
     {
-        append_editor_text(&mut model.input, value, 16 * 1024);
+        insert_editor_text_at_cursor(
+            &mut model.input,
+            &mut model.input_tail_offset,
+            value,
+            16 * 1024,
+        );
     } else if model.focus == SessionFocus::Composer {
-        append_editor_text(&mut model.composer, value, 16 * 1024);
+        insert_editor_text_at_cursor(
+            &mut model.composer,
+            &mut model.composer_tail_offset,
+            value,
+            16 * 1024,
+        );
+        model.history_index = None;
         model.slash_index = 0;
         model.slash_popup_state = SlashPopupState::Eligible;
+        model.command_notice = None;
     }
 }
 
@@ -1626,14 +2402,15 @@ fn record_progress(model: &mut SessionUiModel, progress: SessionTransientProgres
             }) = model.progress.last_mut()
                 && *current_turn == turn_id
             {
-                append_bounded(current, &text, 16 * 1024);
+                append_bounded(current, &text, latte_core::SESSION_TEXT_CAP_BYTES);
                 return;
             }
-            if model.progress.len() < 64 {
-                model
-                    .progress
-                    .push(SessionTransientProgress::AssistantDelta { turn_id, text });
+            if model.progress.len() >= 64 {
+                model.progress.remove(0);
             }
+            model
+                .progress
+                .push(SessionTransientProgress::AssistantDelta { turn_id, text });
         }
         SessionTransientProgress::ProviderAttempt { turn_id, number } => {
             if let Some(SessionTransientProgress::ProviderAttempt {
@@ -1644,7 +2421,10 @@ fn record_progress(model: &mut SessionUiModel, progress: SessionTransientProgres
             }) {
                 *current_turn = turn_id;
                 *current = number;
-            } else if model.progress.len() < 64 {
+            } else {
+                if model.progress.len() >= 64 {
+                    model.progress.remove(0);
+                }
                 model
                     .progress
                     .push(SessionTransientProgress::ProviderAttempt { turn_id, number });
@@ -1661,7 +2441,10 @@ fn record_progress(model: &mut SessionUiModel, progress: SessionTransientProgres
                 matches!(item, SessionTransientProgress::ToolProgress { turn_id: candidate, name: candidate_name, .. } if *candidate == turn_id && candidate_name == &name)
             }) {
                 *current = detail;
-            } else if model.progress.len() < 64 {
+            } else {
+                if model.progress.len() >= 64 {
+                    model.progress.remove(0);
+                }
                 model.progress.push(SessionTransientProgress::ToolProgress {
                     turn_id,
                     name,
@@ -1681,7 +2464,169 @@ fn append_bounded(target: &mut String, value: &str, cap: usize) {
     }
 }
 
+fn cursor_byte_pos(text: &str, tail_offset: usize) -> usize {
+    let raw = text.len().saturating_sub(tail_offset);
+    if raw >= text.len() {
+        return text.len();
+    }
+    let mut boundary = 0;
+    for (idx, _) in text.grapheme_indices(true) {
+        if idx <= raw {
+            boundary = idx;
+        } else {
+            break;
+        }
+    }
+    boundary
+}
+
+fn move_cursor_left(text: &str, tail_offset: &mut usize) {
+    let pos = cursor_byte_pos(text, *tail_offset);
+    if let Some((prev_idx, _)) = text[..pos].grapheme_indices(true).next_back() {
+        *tail_offset = text.len().saturating_sub(prev_idx);
+    }
+}
+
+fn move_cursor_right(text: &str, tail_offset: &mut usize) {
+    let pos = cursor_byte_pos(text, *tail_offset);
+    if let Some((_, g)) = text[pos..].grapheme_indices(true).next() {
+        let next_pos = pos + g.len();
+        *tail_offset = text.len().saturating_sub(next_pos);
+    }
+}
+
+fn move_cursor_line_start(text: &str, tail_offset: &mut usize) {
+    let pos = cursor_byte_pos(text, *tail_offset);
+    let start = text[..pos].rfind('\n').map_or(0, |nl| nl + 1);
+    *tail_offset = text.len().saturating_sub(start);
+}
+
+fn move_cursor_line_end(text: &str, tail_offset: &mut usize) {
+    let pos = cursor_byte_pos(text, *tail_offset);
+    let end = text[pos..].find('\n').map_or(text.len(), |rel| pos + rel);
+    *tail_offset = text.len().saturating_sub(end);
+}
+
+fn move_cursor_vertical(text: &str, tail_offset: &mut usize, delta_line: isize) -> bool {
+    if !text.contains('\n') {
+        return false;
+    }
+    let pos = cursor_byte_pos(text, *tail_offset);
+    let line_start = text[..pos].rfind('\n').map_or(0, |nl| nl + 1);
+    let col_width = display_width(&text[line_start..pos]);
+    if delta_line < 0 {
+        if line_start == 0 {
+            return false;
+        }
+        let prev_end = line_start - 1;
+        let prev_start = text[..prev_end].rfind('\n').map_or(0, |nl| nl + 1);
+        let mut target = prev_start;
+        let mut acc = 0_usize;
+        for (rel, g) in text[prev_start..prev_end].grapheme_indices(true) {
+            let w = grapheme_width_at(g, acc);
+            if acc + w > col_width {
+                break;
+            }
+            acc += w;
+            target = prev_start + rel + g.len();
+        }
+        *tail_offset = text.len().saturating_sub(target);
+        true
+    } else {
+        let Some(rel_nl) = text[pos..].find('\n') else {
+            return false;
+        };
+        let next_start = pos + rel_nl + 1;
+        let next_end = text[next_start..]
+            .find('\n')
+            .map_or(text.len(), |r| next_start + r);
+        let mut target = next_start;
+        let mut acc = 0_usize;
+        for (rel, g) in text[next_start..next_end].grapheme_indices(true) {
+            let w = grapheme_width_at(g, acc);
+            if acc + w > col_width {
+                break;
+            }
+            acc += w;
+            target = next_start + rel + g.len();
+        }
+        *tail_offset = text.len().saturating_sub(target);
+        true
+    }
+}
+
+fn backspace_at_cursor(text: &mut String, tail_offset: &mut usize) -> bool {
+    let pos = cursor_byte_pos(text, *tail_offset);
+    let Some((prev_idx, _)) = text[..pos].grapheme_indices(true).next_back() else {
+        return false;
+    };
+    text.replace_range(prev_idx..pos, "");
+    *tail_offset = text.len().saturating_sub(prev_idx);
+    true
+}
+
+fn delete_at_cursor(text: &mut String, tail_offset: &mut usize) -> bool {
+    let pos = cursor_byte_pos(text, *tail_offset);
+    let Some((_, g)) = text[pos..].grapheme_indices(true).next() else {
+        return false;
+    };
+    let end = pos + g.len();
+    text.replace_range(pos..end, "");
+    *tail_offset = text.len().saturating_sub(pos);
+    true
+}
+
+fn delete_prev_word(text: &mut String, tail_offset: &mut usize) -> bool {
+    let pos = cursor_byte_pos(text, *tail_offset);
+    if pos == 0 {
+        return false;
+    }
+    let prefix = &text[..pos];
+    let trimmed = prefix.trim_end_matches(|c: char| c.is_whitespace() && c != '\n');
+    let start = if trimmed.len() < prefix.len() && trimmed.ends_with('\n') {
+        trimmed.len()
+    } else {
+        trimmed.rfind(char::is_whitespace).map_or(0, |ws| ws + 1)
+    };
+    text.replace_range(start..pos, "");
+    *tail_offset = text.len().saturating_sub(start);
+    true
+}
+
+fn delete_to_line_start(text: &mut String, tail_offset: &mut usize) -> bool {
+    let pos = cursor_byte_pos(text, *tail_offset);
+    let start = text[..pos].rfind('\n').map_or(0, |nl| nl + 1);
+    if start == pos {
+        return false;
+    }
+    text.replace_range(start..pos, "");
+    *tail_offset = text.len().saturating_sub(start);
+    true
+}
+
+fn insert_char_at_cursor(text: &mut String, tail_offset: &mut usize, ch: char, cap: usize) -> bool {
+    if text.len() + ch.len_utf8() > cap {
+        return false;
+    }
+    let pos = cursor_byte_pos(text, *tail_offset);
+    text.insert(pos, ch);
+    *tail_offset = text.len().saturating_sub(pos + ch.len_utf8());
+    true
+}
+
+#[cfg(test)]
 fn append_editor_text(target: &mut String, value: &str, cap: usize) {
+    let mut tail = 0;
+    insert_editor_text_at_cursor(target, &mut tail, value, cap);
+}
+
+fn insert_editor_text_at_cursor(
+    target: &mut String,
+    tail_offset: &mut usize,
+    value: &str,
+    cap: usize,
+) {
+    let mut sanitized = String::new();
     let mut chars = value.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\u{1b}' {
@@ -1698,10 +2643,71 @@ fn append_editor_text(target: &mut String, value: &str, cap: usize) {
         if ch.is_control() && ch != '\n' && ch != '\t' {
             continue;
         }
-        if target.len() + ch.len_utf8() > cap {
+        if target.len() + sanitized.len() + ch.len_utf8() > cap {
             break;
         }
-        target.push(ch);
+        sanitized.push(ch);
+    }
+    if sanitized.is_empty() {
+        return;
+    }
+    let pos = cursor_byte_pos(target, *tail_offset);
+    target.insert_str(pos, &sanitized);
+    *tail_offset = target.len().saturating_sub(pos + sanitized.len());
+}
+
+fn apply_editor_key(text: &mut String, tail_offset: &mut usize, key: KeyEvent, cap: usize) -> bool {
+    if is_newline(key) {
+        return insert_char_at_cursor(text, tail_offset, '\n', cap);
+    }
+    match key.code {
+        KeyCode::Left => {
+            move_cursor_left(text, tail_offset);
+            false
+        }
+        KeyCode::Right => {
+            move_cursor_right(text, tail_offset);
+            false
+        }
+        KeyCode::Home => {
+            move_cursor_line_start(text, tail_offset);
+            false
+        }
+        KeyCode::End => {
+            move_cursor_line_end(text, tail_offset);
+            false
+        }
+        KeyCode::Up if key.modifiers.is_empty() => {
+            let _ = move_cursor_vertical(text, tail_offset, -1);
+            false
+        }
+        KeyCode::Down if key.modifiers.is_empty() => {
+            let _ = move_cursor_vertical(text, tail_offset, 1);
+            false
+        }
+        KeyCode::Backspace => backspace_at_cursor(text, tail_offset),
+        KeyCode::Delete => delete_at_cursor(text, tail_offset),
+        KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
+            move_cursor_line_start(text, tail_offset);
+            false
+        }
+        KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
+            move_cursor_line_end(text, tail_offset);
+            false
+        }
+        KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => {
+            delete_at_cursor(text, tail_offset)
+        }
+        KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => {
+            delete_prev_word(text, tail_offset)
+        }
+        KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+            delete_to_line_start(text, tail_offset)
+        }
+        KeyCode::Char(value) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            insert_char_at_cursor(text, tail_offset, value, cap)
+        }
+        _ => false,
     }
 }
 
@@ -1712,46 +2718,59 @@ fn is_submit(key: KeyEvent) -> bool {
 }
 
 fn is_newline(key: KeyEvent) -> bool {
-    key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SHIFT
+    (key.code == KeyCode::Enter
+        && (key.modifiers == KeyModifiers::SHIFT || key.modifiers == KeyModifiers::ALT))
+        || (key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL)
 }
 
 fn submit_slash_candidate(model: &mut SessionUiModel) -> Option<Vec<SessionUiAction>> {
     match resolve_slash(&model.composer) {
         SlashResolution::ValidationError(error) => {
-            model.status = error;
+            set_notice(model, error);
             Some(Vec::new())
         }
         SlashResolution::Command {
             descriptor,
             argument,
         } => {
-            if matches!(
-                descriptor.id,
-                BuiltinCommand::New | BuiltinCommand::Sessions | BuiltinCommand::Model
-            ) && !session_switch_available(model)
+            if let CommandAvailability::Disabled { reason } =
+                command_availability(descriptor.id, &command_context(model))
             {
-                model.status =
-                    "Session switching is disabled while work or a request is active".into();
+                set_notice(model, reason);
                 return Some(Vec::new());
             }
             model.composer.clear();
+            model.composer_tail_offset = 0;
+            model.history_index = None;
             Some(dispatch_builtin(model, descriptor.id, argument))
         }
         SlashResolution::Prompt => None,
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn submit_composer(model: &mut SessionUiModel) -> Vec<SessionUiAction> {
-    if model.pending_submission.is_some() || model.composer.trim().is_empty() {
+    if model.composer.trim().is_empty() {
         return Vec::new();
     }
     if model.pending_model_switch.is_some() {
         model.status = "Wait for the model switch to finish before submitting".into();
         return Vec::new();
     }
+    if model.pending_compaction.is_some() {
+        set_notice(model, "Wait for compaction to finish before submitting");
+        return Vec::new();
+    }
+    // Allow exact slash commands (such as `/cancel` while a follow-up is queued
+    // and `pending_submission` is held) to resolve before `pending_submission`
+    // locking checks.
     if let Some(actions) = submit_slash_candidate(model) {
         return actions;
     }
+    if model.pending_submission.is_some() || model.gated_permission_submission.is_some() {
+        return Vec::new();
+    }
+    model.command_notice = None;
     if model.selected_session().is_none()
         && model.startup.is_some()
         && selected_provider_model(model).is_none()
@@ -1770,6 +2789,66 @@ fn submit_composer(model: &mut SessionUiModel) -> Vec<SessionUiAction> {
         return Vec::new();
     }
     let prompt = std::mem::take(&mut model.composer);
+    model.composer_tail_offset = 0;
+    model.history_index = None;
+    model.history_saved_draft.clear();
+    if model.history.last() != Some(&prompt) {
+        if model.history.len() >= 128 {
+            model.history.remove(0);
+        }
+        model.history.push(prompt.clone());
+    }
+    if let Some(session_id) = model.selected_session().map(|session| session.session_id)
+        && let Some(pending_mode) = model.pending_permission_mode
+        && pending_mode.session_id == session_id
+    {
+        model.gated_permission_submission = Some((session_id, prompt));
+        model.submission_error = None;
+        set_notice(
+            model,
+            format!(
+                "Waiting for {} confirmation before sending…",
+                pending_mode.target.card_label()
+            ),
+        );
+        return Vec::new();
+    }
+    dispatch_prompt_submission_now(model, prompt)
+}
+
+fn dispatch_confirmed_session_submission(
+    model: &mut SessionUiModel,
+    session_id: SessionId,
+    prompt: String,
+) -> Vec<SessionUiAction> {
+    let runnable = model.selected_session().is_some_and(|session| {
+        #[cfg(test)]
+        let queue_free = model.queued_follow_up.is_none();
+        #[cfg(not(test))]
+        let queue_free = true;
+        session.session_id == session_id
+            && (session.lifecycle == SessionLifecycle::Ready
+                || (session.lifecycle == SessionLifecycle::Running
+                    && session.active_turn_id.is_some()
+                    && session.pending.is_none()
+                    && queue_free))
+    });
+    if !runnable || model.pending_submission.is_some() {
+        restore_prompt_to_composer(model, prompt);
+        set_notice(
+            model,
+            "Session state changed while updating permission mode; prompt restored",
+        );
+        return Vec::new();
+    }
+    model.command_notice = None;
+    dispatch_prompt_submission_now(model, prompt)
+}
+
+fn dispatch_prompt_submission_now(
+    model: &mut SessionUiModel,
+    prompt: String,
+) -> Vec<SessionUiAction> {
     let submission_id = model.next_submission_id;
     model.next_submission_id = model.next_submission_id.saturating_add(1);
     let (session_id, after_sequence) = model.selected_session().map_or((None, 0), |session| {
@@ -1790,32 +2869,31 @@ fn submit_composer(model: &mut SessionUiModel) -> Vec<SessionUiAction> {
         session_id,
         after_sequence,
     });
+    model.queued_submission = None;
     model.submission_error = None;
+    let prior_uncertain = model.uncertain_queue_retry.take();
+    let matching_uncertain_qid =
+        matching_uncertain_queue_id(prior_uncertain.as_ref(), session_id, &prompt);
     match model.selected_session() {
-        None => match selected_provider_model(model) {
-            Some((provider_name, selected_model))
-                if model.startup.as_ref().is_some_and(|startup| {
-                    startup.default_provider != provider_name
-                        || startup.default_model != selected_model
-                }) =>
-            {
-                vec![SessionUiAction::StartWithModel {
-                    submission_id,
-                    prompt,
-                    provider_name,
-                    model: selected_model,
-                }]
-            }
-            _ => vec![SessionUiAction::Start {
-                submission_id,
-                prompt,
-            }],
-        },
+        None => dispatch_draft_submission(model, submission_id, prompt),
         Some(session) if session.lifecycle == SessionLifecycle::Ready => {
+            let session_id = session.session_id;
+            let expected_session_revision = session.session_revision;
+            let expected_permission_mode = Some(session.permission_mode);
+            if let Some(ref queue_id) = matching_uncertain_qid {
+                model.queued_submission = Some((
+                    submission_id,
+                    QueuedSubmissionTracker::ReconcilingPriorQueue {
+                        queue_id: queue_id.clone(),
+                    },
+                ));
+            }
             vec![SessionUiAction::FollowUp {
                 submission_id,
-                session_id: session.session_id,
-                expected_session_revision: session.revision,
+                session_id,
+                expected_session_revision,
+                expected_permission_mode,
+                uncertain_queue_id: matching_uncertain_qid,
                 prompt,
             }]
         }
@@ -1823,23 +2901,88 @@ fn submit_composer(model: &mut SessionUiModel) -> Vec<SessionUiAction> {
             if session.lifecycle == SessionLifecycle::Running
                 && session.active_turn_id.is_some()
                 && session.pending.is_none()
-                && model.queued_follow_up.is_none() =>
+                && {
+                    #[cfg(test)]
+                    {
+                        model.queued_follow_up.is_none()
+                    }
+                    #[cfg(not(test))]
+                    {
+                        true
+                    }
+                } =>
         {
             let session_id = session.session_id;
+            let expected_permission_mode = Some(session.permission_mode);
+            let queue_id =
+                matching_uncertain_qid.unwrap_or_else(|| fresh_client_queue_id(submission_id));
+            model.queued_submission = Some((
+                submission_id,
+                QueuedSubmissionTracker::AwaitingReceipt {
+                    queue_id: queue_id.clone(),
+                },
+            ));
             model.status = "Follow-up queued behind the active turn".into();
             vec![SessionUiAction::QueueFollowUp {
                 submission_id,
+                queue_id,
                 session_id,
+                expected_permission_mode,
                 prompt,
             }]
         }
         Some(_) => {
             model.status = "A follow-up is already queued".into();
             model.pending_submission = None;
+            model.queued_submission = None;
+            model.uncertain_queue_retry = prior_uncertain;
             model.composer = prompt;
             Vec::new()
         }
     }
+}
+
+fn dispatch_draft_submission(
+    model: &SessionUiModel,
+    submission_id: u64,
+    prompt: String,
+) -> Vec<SessionUiAction> {
+    match selected_provider_model(model) {
+        Some((provider_name, selected_model))
+            if model.startup.as_ref().is_some_and(|startup| {
+                startup.default_provider != provider_name || startup.default_model != selected_model
+            }) =>
+        {
+            vec![SessionUiAction::StartWithModel {
+                submission_id,
+                prompt,
+                provider_name,
+                model: selected_model,
+            }]
+        }
+        _ => vec![SessionUiAction::Start {
+            submission_id,
+            prompt,
+        }],
+    }
+}
+
+fn matching_uncertain_queue_id(
+    prior_uncertain: Option<&UncertainQueueRetry>,
+    session_id: Option<SessionId>,
+    prompt: &str,
+) -> Option<String> {
+    let sid = session_id?;
+    prior_uncertain
+        .filter(|retry| retry.session_id == sid && retry.prompt == prompt)
+        .map(|retry| retry.queue_id.clone())
+}
+
+fn fresh_client_queue_id(submission_id: u64) -> String {
+    format!(
+        "tui-q-{}-{submission_id}",
+        SystemIdSource::default().next_uuid_v7()
+    )
 }
 
 fn reconcile_pending_submission(model: &mut SessionUiModel) {
@@ -1849,22 +2992,57 @@ fn reconcile_pending_submission(model: &mut SessionUiModel) {
     let Some(session_id) = pending.session_id else {
         return;
     };
-    let durable = model.sessions.iter().any(|session| {
-        session.session_id == session_id
-            && session.transcript.entries.iter().any(|entry| {
-                entry.kind == TranscriptKind::User
-                    && entry.sequence > pending.after_sequence
-                    && is_submission_user_card(entry)
-                    && entry.text == redact_session_text(&pending.prompt)
+    let tracked_queue = model
+        .queued_submission
+        .as_ref()
+        .and_then(|(tracked_id, tracker)| {
+            (*tracked_id == pending.submission_id).then_some(tracker)
+        });
+    let durable = match tracked_queue {
+        Some(
+            QueuedSubmissionTracker::AwaitingReceipt { .. }
+            | QueuedSubmissionTracker::ReconcilingPriorQueue { .. }
+            | QueuedSubmissionTracker::Tracked {
+                dispatched_turn_id: None,
+                ..
+            },
+        ) => false,
+        Some(QueuedSubmissionTracker::Tracked {
+            dispatched_turn_id: Some(turn_id),
+            ..
+        }) => model.sessions.iter().any(|session| {
+            session.session_id == session_id
+                && (session.turns.iter().any(|turn| turn.turn_id == *turn_id)
+                    || session.transcript.entries.iter().any(|entry| {
+                        entry.turn_id == Some(*turn_id)
+                            && entry.kind == TranscriptKind::User
+                            && is_submission_user_card(entry)
+                    }))
+        }),
+        None | Some(QueuedSubmissionTracker::LegacyUntracked) => {
+            model.sessions.iter().any(|session| {
+                session.session_id == session_id
+                    && session.transcript.entries.iter().any(|entry| {
+                        entry.kind == TranscriptKind::User
+                            && entry.sequence > pending.after_sequence
+                            && is_submission_user_card(entry)
+                            && entry.text == redact_session_text(&pending.prompt)
+                    })
             })
-    });
+        }
+    };
     if durable {
         model.pending_submission = None;
-        model.queued_follow_up = None;
+        model.queued_submission = None;
+        #[cfg(test)]
+        {
+            model.queued_follow_up = None;
+        }
         model.submission_error = None;
         model.submission_refresh.composer = false;
+        model.submission_refresh.queue_uncertain = false;
         if model.composer.is_empty()
-            && let Some(draft) = model.deferred_composer_draft.take()
+            && let Some(draft) = model.deferred_composer_text.take()
         {
             model.composer = draft;
         }
@@ -1877,18 +3055,160 @@ fn is_submission_user_card(entry: &TranscriptEntry) -> bool {
 }
 
 fn restore_pending_submission(model: &mut SessionUiModel) {
-    const MESSAGE: &str = "Unable to persist submission. Prompt restored for retry.";
+    restore_composer_submission(model, false);
+}
+
+fn restore_composer_submission(model: &mut SessionUiModel, uncertain_queue: bool) {
     let Some(pending) = model.pending_submission.take() else {
         return;
     };
-    model.queued_follow_up = None;
-    if !model.composer.is_empty() {
-        model.deferred_composer_draft = Some(std::mem::take(&mut model.composer));
+    let tracked_qid = model
+        .queued_submission
+        .take()
+        .and_then(|(_, tracker)| match tracker {
+            QueuedSubmissionTracker::AwaitingReceipt { queue_id }
+            | QueuedSubmissionTracker::ReconcilingPriorQueue { queue_id }
+            | QueuedSubmissionTracker::Tracked { queue_id, .. } => Some(queue_id),
+            QueuedSubmissionTracker::LegacyUntracked => None,
+        });
+    #[cfg(test)]
+    {
+        model.queued_follow_up = None;
     }
-    model.composer = pending.prompt;
-    model.status = MESSAGE.into();
-    model.submission_error = Some(MESSAGE.into());
+    if uncertain_queue {
+        model.uncertain_queue_retry =
+            pending
+                .session_id
+                .zip(tracked_qid)
+                .map(|(session_id, queue_id)| UncertainQueueRetry {
+                    session_id,
+                    prompt: pending.prompt.clone(),
+                    queue_id,
+                });
+    }
+    restore_prompt_to_composer(model, pending.prompt);
+    let detail = model
+        .last_submission_error
+        .take()
+        .map(|err| presentation_text(err.trim(), 200))
+        .filter(|err| !err.is_empty());
+    let message = match (uncertain_queue, detail) {
+        (true, Some(d)) => {
+            format!("Queue delivery uncertain ({d}); verify transcript before resending.")
+        }
+        (true, None) => "Queue delivery uncertain; verify transcript before resending.".into(),
+        (false, Some(d)) => {
+            format!("Unable to persist submission ({d}). Prompt restored for retry.")
+        }
+        (false, None) => "Unable to persist submission. Prompt restored for retry.".into(),
+    };
+    model.status.clone_from(&message);
+    if uncertain_queue {
+        model.command_notice = Some(message.clone());
+    }
+    model.submission_error = Some(message);
     model.submission_refresh.composer = false;
+    model.submission_refresh.queue_uncertain = false;
+}
+
+fn promote_uncertain_retry_to_tracked(
+    model: &mut SessionUiModel,
+    retry: UncertainQueueRetry,
+    dispatched_turn_id: Option<TurnId>,
+) {
+    if model.composer == retry.prompt {
+        model.composer.clear();
+        model.composer_tail_offset = 0;
+        if let Some(draft) = model.deferred_composer_text.take() {
+            model.composer = draft;
+        }
+    }
+    let submission_id = model.next_submission_id;
+    model.next_submission_id = model.next_submission_id.saturating_add(1);
+    let after_sequence = model
+        .sessions
+        .iter()
+        .find(|session| session.session_id == retry.session_id)
+        .and_then(|session| {
+            session
+                .transcript
+                .entries
+                .iter()
+                .map(|entry| entry.sequence)
+                .max()
+        })
+        .unwrap_or(0);
+    model.pending_submission = Some(PendingSubmission {
+        submission_id,
+        prompt: retry.prompt,
+        session_id: Some(retry.session_id),
+        after_sequence,
+    });
+    model.queued_submission = Some((
+        submission_id,
+        QueuedSubmissionTracker::Tracked {
+            queue_id: retry.queue_id,
+            dispatched_turn_id,
+        },
+    ));
+    model.command_notice = None;
+    model.submission_error = None;
+}
+
+fn reconcile_uncertain_queue_retry_status(
+    model: &mut SessionUiModel,
+    status: QueuedFollowUpStatus,
+) -> Vec<SessionUiAction> {
+    match status {
+        QueuedFollowUpStatus::Queued => {
+            if let Some(retry) = model.uncertain_queue_retry.take() {
+                promote_uncertain_retry_to_tracked(model, retry, None);
+            }
+            model.status = "Follow-up queued behind the active turn".into();
+            vec![SessionUiAction::RefreshSnapshots]
+        }
+        QueuedFollowUpStatus::Dispatched { turn_id } => {
+            if let Some(retry) = model.uncertain_queue_retry.take() {
+                promote_uncertain_retry_to_tracked(model, retry, Some(turn_id));
+                reconcile_pending_submission(model);
+            }
+            model.status = "Queued follow-up accepted; synchronizing transcript".into();
+            vec![SessionUiAction::RefreshSnapshots]
+        }
+        QueuedFollowUpStatus::Rejected {
+            actual_permission_mode,
+            ..
+        } => {
+            if let Some(retry) = model.uncertain_queue_retry.take()
+                && model.composer != retry.prompt
+            {
+                restore_prompt_to_composer(model, retry.prompt);
+            }
+            model.submission_error = None;
+            set_notice(
+                model,
+                format!(
+                    "Permission mode changed to {}; queued prompt restored for confirmation",
+                    actual_permission_mode.card_label()
+                ),
+            );
+            Vec::new()
+        }
+        QueuedFollowUpStatus::Discarded => {
+            if let Some(retry) = model.uncertain_queue_retry.take()
+                && model.composer != retry.prompt
+            {
+                restore_prompt_to_composer(model, retry.prompt);
+            }
+            model.submission_error = None;
+            set_notice(
+                model,
+                "Active turn ended before queued follow-up could run; prompt restored",
+            );
+            Vec::new()
+        }
+        QueuedFollowUpStatus::Expired => Vec::new(),
+    }
 }
 
 fn reconcile_pending_input_submission(model: &mut SessionUiModel) {
@@ -1896,19 +3216,60 @@ fn reconcile_pending_input_submission(model: &mut SessionUiModel) {
         return;
     };
     let source_key = format!("{}:input:{}:card", pending.turn_id, pending.request_id);
-    let durable = model.sessions.iter().any(|session| {
-        session.session_id == pending.session_id
-            && session.transcript.entries.iter().any(|entry| {
-                entry.kind == TranscriptKind::User
-                    && entry.sequence > pending.after_sequence
-                    && entry.source_key == source_key
-                    && entry.text == redact_session_text(&pending.value)
-            })
+    let Some(session) = model
+        .sessions
+        .iter()
+        .find(|session| session.session_id == pending.session_id)
+    else {
+        return;
+    };
+    let durable = session.transcript.entries.iter().any(|entry| {
+        entry.kind == TranscriptKind::User
+            && entry.sequence > pending.after_sequence
+            && entry.source_key == source_key
+            && entry.text == redact_session_text(&pending.value)
     });
     if durable {
         model.pending_input_submission = None;
         model.submission_refresh.input = false;
+        model.last_input_submission_error = None;
         model.input.clear();
+        return;
+    }
+    let closed_without_commit = (!session.transcript.has_more)
+        .then(|| {
+            session
+                .turns
+                .iter()
+                .find(|turn| turn.turn_id == pending.turn_id)
+                .filter(|turn| {
+                    matches!(
+                        turn.status,
+                        SessionTurnStatus::Completed
+                            | SessionTurnStatus::Failed
+                            | SessionTurnStatus::Interrupted
+                    )
+                })
+        })
+        .flatten();
+    if let Some(turn) = closed_without_commit {
+        let cancelled = turn.failure_code == Some(latte_core::FailureCode::Cancelled)
+            || turn.status == SessionTurnStatus::Interrupted;
+        model.pending_input_submission = None;
+        model.submission_refresh.input = false;
+        let detail = model
+            .last_input_submission_error
+            .take()
+            .map(|err| presentation_text(err.trim(), 160))
+            .filter(|err| !err.is_empty());
+        let notice = match detail {
+            Some(detail) => format!("Input was not submitted ({detail})."),
+            None if cancelled => {
+                "Input was not submitted: turn cancelled before answer was committed.".into()
+            }
+            None => "Input was not submitted because the input request ended.".into(),
+        };
+        set_notice(model, notice);
     }
 }
 
@@ -1930,19 +3291,142 @@ fn reconcile_pending_model_switch(model: &mut SessionUiModel) {
 }
 
 fn finalize_failed_submissions_after_snapshot(model: &mut SessionUiModel) {
-    if model.submission_refresh.composer && model.pending_submission.is_some() {
-        restore_pending_submission(model);
+    if model.submission_refresh.queue_uncertain && model.pending_submission.is_some() {
+        restore_composer_submission(model, true);
+    } else if model.submission_refresh.composer && model.pending_submission.is_some() {
+        restore_composer_submission(model, false);
     }
     if model.submission_refresh.input
         && let Some(pending) = model.pending_input_submission.take()
     {
-        model.input = pending.value;
-        model.input_target = Some((pending.session_id, pending.request_id));
+        let still_waiting_same_request = model.sessions.iter().any(|session| {
+            session.session_id == pending.session_id
+                && matches!(
+                    session.pending.as_ref(),
+                    Some(SessionPendingRequest::Input {
+                        turn_id,
+                        request_id,
+                        ..
+                    }) if *turn_id == pending.turn_id && request_id == &pending.request_id
+                )
+        });
         model.submission_refresh.input = false;
-        model.status = "Unable to persist input. Input restored for retry.".into();
+        let detail = model
+            .last_input_submission_error
+            .take()
+            .map(|err| presentation_text(err.trim(), 160))
+            .filter(|err| !err.is_empty());
+        if still_waiting_same_request {
+            model.input = pending.value;
+            model.input_tail_offset = 0;
+            model.input_target = Some((pending.session_id, pending.request_id));
+            model.status = match detail {
+                Some(detail) => {
+                    format!("Unable to persist input ({detail}). Input restored for retry.")
+                }
+                None => "Unable to persist input. Input restored for retry.".into(),
+            };
+        } else {
+            let notice = match detail {
+                Some(detail) => format!("Input was not submitted ({detail})."),
+                None => "Input was not submitted because the input request ended.".into(),
+            };
+            set_notice(model, notice);
+        }
     }
 }
 
+fn pending_queued_follow_up_check_actions(model: &SessionUiModel) -> Vec<SessionUiAction> {
+    if let Some(pending) = model.pending_submission.as_ref() {
+        let Some(session_id) = pending.session_id else {
+            return Vec::new();
+        };
+        let Some((
+            tracked_submission_id,
+            QueuedSubmissionTracker::Tracked {
+                queue_id,
+                dispatched_turn_id: None,
+            },
+        )) = model.queued_submission.as_ref()
+        else {
+            return Vec::new();
+        };
+        if *tracked_submission_id != pending.submission_id {
+            return Vec::new();
+        }
+        return vec![SessionUiAction::CheckQueuedFollowUp {
+            session_id,
+            queue_id: queue_id.clone(),
+            include_queued: false,
+        }];
+    }
+    if let Some(retry) = model.uncertain_queue_retry.as_ref()
+        && model
+            .selected_session()
+            .is_some_and(|session| session.session_id == retry.session_id)
+    {
+        return vec![SessionUiAction::CheckQueuedFollowUp {
+            session_id: retry.session_id,
+            queue_id: retry.queue_id.clone(),
+            include_queued: true,
+        }];
+    }
+    Vec::new()
+}
+
+fn apply_session_permission_mode(
+    session: &mut SessionSnapshot,
+    mode: latte_core::PermissionMode,
+    version: u64,
+) -> (latte_core::PermissionMode, u64) {
+    if version >= session.permission_mode_version {
+        session.permission_mode = mode;
+        session.permission_mode_version = version;
+    }
+    (session.permission_mode, session.permission_mode_version)
+}
+
+fn restore_prompt_to_composer(model: &mut SessionUiModel, prompt: String) {
+    if !model.composer.is_empty() {
+        model.deferred_composer_text = Some(std::mem::take(&mut model.composer));
+    }
+    model.composer = prompt;
+    model.composer_tail_offset = 0;
+}
+
+fn restore_queued_submission_with_notice(model: &mut SessionUiModel, notice: impl Into<String>) {
+    restore_pending_submission(model);
+    model.submission_error = None;
+    set_notice(model, notice);
+}
+
+fn restore_stranded_legacy_queued_submission(model: &mut SessionUiModel) {
+    let Some(pending) = model.pending_submission.as_ref() else {
+        return;
+    };
+    let Some(sid) = pending.session_id else {
+        return;
+    };
+    let Some((id, QueuedSubmissionTracker::LegacyUntracked)) = model.queued_submission.as_ref()
+    else {
+        return;
+    };
+    if *id == pending.submission_id
+        && model.sessions.iter().any(|s| {
+            s.session_id == sid
+                && s.active_turn_id.is_none()
+                && s.pending.is_none()
+                && s.lifecycle != SessionLifecycle::Ready
+        })
+    {
+        restore_queued_submission_with_notice(
+            model,
+            "Active turn ended before queued follow-up could run; prompt restored",
+        );
+    }
+}
+
+#[cfg(test)]
 fn restore_stranded_follow_up(model: &mut SessionUiModel) {
     let stranded = model.queued_follow_up.is_some()
         && model.pending_submission.is_some()
@@ -2115,10 +3599,17 @@ struct ActionResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct PermissionDiffLine {
+    text: String,
+    color: Color,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PermissionPresentation {
     operation: String,
     target: String,
     scope: String,
+    diff_lines: Vec<PermissionDiffLine>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2126,6 +3617,7 @@ enum PresentationItem {
     Message {
         kind: TranscriptKind,
         text: String,
+        failure_code: Option<FailureCode>,
     },
     Completion {
         text: String,
@@ -2169,6 +3661,9 @@ fn project_transcript(session: &SessionSnapshot) -> Vec<TurnPresentation> {
     groups
         .into_iter()
         .map(|(turn_id, entries)| {
+            let turn_failure_code = turn_id
+                .and_then(|id| session.turns.iter().find(|turn| turn.turn_id == id))
+                .and_then(|turn| turn.failure_code);
             let heading = turn_heading(session, turn_id);
             let mut items = Vec::new();
             for entry in entries {
@@ -2266,20 +3761,35 @@ fn project_transcript(session: &SessionSnapshot) -> Vec<TurnPresentation> {
                         } else {
                             items.push(PresentationItem::Message {
                                 kind: TranscriptKind::System,
-                                text: presentation_text(&entry.text, 2 * 1024),
+                                text: presentation_text(
+                                    &entry.text,
+                                    latte_core::SESSION_TEXT_CAP_BYTES,
+                                ),
+                                failure_code: None,
                             });
                         }
                     }
                     TranscriptKind::Completion => {
                         items.push(PresentationItem::Completion {
-                            text: presentation_text(&entry.text, 2 * 1024),
+                            text: presentation_text(
+                                &entry.text,
+                                latte_core::SESSION_TEXT_CAP_BYTES,
+                            ),
                             handoff: completion_handoff(entry),
                         });
                     }
                     kind => {
-                        let text = presentation_text(&entry.text, 2 * 1024);
+                        let text =
+                            presentation_text(&entry.text, latte_core::SESSION_TEXT_CAP_BYTES);
                         if !text.is_empty() {
-                            items.push(PresentationItem::Message { kind, text });
+                            let failure_code = (kind == TranscriptKind::Failure)
+                                .then(|| entry_failure_code(entry).or(turn_failure_code))
+                                .flatten();
+                            items.push(PresentationItem::Message {
+                                kind,
+                                text,
+                                failure_code,
+                            });
                         }
                     }
                 }
@@ -2311,7 +3821,7 @@ fn completion_handoff(entry: &TranscriptEntry) -> Option<latte_core::Handoff> {
     serde_json::from_value::<latte_core::Handoff>(value)
         .ok()
         .map(|handoff| latte_core::Handoff {
-            summary: presentation_text(&handoff.summary, 2 * 1024),
+            summary: presentation_text(&handoff.summary, latte_core::SESSION_TEXT_CAP_BYTES),
             files_changed: handoff
                 .files_changed
                 .into_iter()
@@ -2362,6 +3872,11 @@ fn tool_metadata(entry: &TranscriptEntry) -> Vec<(String, String)> {
         if !command.is_empty() {
             metadata.push(("Command".into(), presentation_text(&command, 512)));
         }
+    } else if let Some(shell) = input.get("shell").and_then(serde_json::Value::as_str) {
+        let command = presentation_text(shell, 512);
+        if !command.is_empty() {
+            metadata.push(("Shell".into(), command));
+        }
     }
     metadata
 }
@@ -2382,9 +3897,25 @@ fn presentation_text(value: &str, cap: usize) -> String {
     output
 }
 
+fn entry_failure_code(entry: &TranscriptEntry) -> Option<FailureCode> {
+    let payload = entry.payload.as_ref()?;
+    if let Some(code) = payload
+        .get("code")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<FailureCode>(value).ok())
+    {
+        return Some(code);
+    }
+    match payload.get("status").and_then(serde_json::Value::as_str) {
+        Some("denied") => Some(FailureCode::PermissionDenied),
+        Some("cancelled") => Some(FailureCode::Cancelled),
+        _ => None,
+    }
+}
+
 fn turn_heading(session: &SessionSnapshot, turn_id: Option<TurnId>) -> String {
     let Some(turn_id) = turn_id else {
-        return "Conversation".into();
+        return "Session".into();
     };
     session
         .turns
@@ -2392,8 +3923,50 @@ fn turn_heading(session: &SessionSnapshot, turn_id: Option<TurnId>) -> String {
         .find(|turn| turn.turn_id == turn_id)
         .map_or_else(
             || "Turn activity".into(),
-            |turn| format!("Turn {} · {}", turn.ordinal, turn_status_label(turn.status)),
+            |turn| format!("Turn {} · {}", turn.turn_ordinal, turn_outcome_label(turn)),
         )
+}
+
+const fn turn_outcome_label(turn: &SessionTurnSummary) -> &'static str {
+    match (turn.status, turn.failure_code) {
+        (SessionTurnStatus::Failed, Some(FailureCode::PermissionDenied)) => "Permission denied",
+        (SessionTurnStatus::Failed, Some(FailureCode::Cancelled)) => "Cancelled",
+        (status, _) => turn_status_label(status),
+    }
+}
+
+const fn turn_outcome_color(turn: &SessionTurnSummary) -> Color {
+    match (turn.status, turn.failure_code) {
+        (
+            SessionTurnStatus::Failed,
+            Some(FailureCode::PermissionDenied | FailureCode::Cancelled),
+        ) => AMBER,
+        (status, _) => turn_status_color(status),
+    }
+}
+
+fn session_status_presentation(session: &SessionSnapshot) -> (&'static str, Color) {
+    let latest_turn = session
+        .latest_turn_id
+        .and_then(|id| session.turns.iter().find(|turn| turn.turn_id == id))
+        .or_else(|| session.turns.iter().max_by_key(|turn| turn.turn_ordinal));
+    match (
+        session.lifecycle,
+        latest_turn.map(|turn| (turn.status, turn.failure_code)),
+    ) {
+        (
+            SessionLifecycle::Ready,
+            Some((SessionTurnStatus::Failed, Some(FailureCode::PermissionDenied))),
+        ) => ("Permission denied · ready", AMBER),
+        (SessionLifecycle::Ready, Some((SessionTurnStatus::Failed, _))) => {
+            ("Last turn failed · ready", AMBER)
+        }
+        (
+            SessionLifecycle::Failed,
+            Some((SessionTurnStatus::Failed, Some(FailureCode::Cancelled))),
+        ) => ("Cancelled", AMBER),
+        (lifecycle, _) => (lifecycle_label(lifecycle), lifecycle_color(lifecycle)),
+    }
 }
 
 const fn turn_status_label(status: SessionTurnStatus) -> &'static str {
@@ -2445,7 +4018,9 @@ pub fn render(frame: &mut Frame<'_>, model: &SessionUiModel) {
     let blocking = matches!(
         visual_state,
         VisualState::Permission | VisualState::Reconciliation
-    );
+    ) || model
+        .selected_session()
+        .is_some_and(session_blocks_overlays);
     if !blocking {
         render_slash_suggestions(frame, model, layout);
     }
@@ -2494,6 +4069,7 @@ fn render_slash_suggestions(frame: &mut Frame<'_>, model: &SessionUiModel, layou
     if visible == 0 {
         return;
     }
+    let ctx = command_context(model);
     let selected = model.slash_index.min(suggestions.len().saturating_sub(1));
     let start = selected
         .saturating_add(1)
@@ -2506,10 +4082,11 @@ fn render_slash_suggestions(frame: &mut Frame<'_>, model: &SessionUiModel, layou
         .take(visible)
         .map(|(index, command)| {
             let selected = index == selected;
+            let availability = command_availability(command.id, &ctx);
             let argument = command
                 .argument_hint
                 .map_or_else(String::new, |hint| format!(" {hint}"));
-            Line::from(vec![
+            let mut spans = vec![
                 Span::styled(
                     if selected { "› " } else { "  " },
                     Style::default().fg(LATTE_BRIGHT),
@@ -2517,14 +4094,25 @@ fn render_slash_suggestions(frame: &mut Frame<'_>, model: &SessionUiModel, layou
                 Span::styled(
                     format!("/{}{}  {}", command.name, argument, command.description),
                     Style::default()
-                        .fg(if selected { TEXT } else { TEXT_SOFT })
-                        .add_modifier(if selected {
+                        .fg(match (selected, availability) {
+                            (_, CommandAvailability::Disabled { .. }) => MUTED,
+                            (true, CommandAvailability::Enabled) => TEXT,
+                            (false, CommandAvailability::Enabled) => TEXT_SOFT,
+                        })
+                        .add_modifier(if selected && availability.is_enabled() {
                             Modifier::BOLD
                         } else {
                             Modifier::empty()
                         }),
                 ),
-            ])
+            ];
+            if let CommandAvailability::Disabled { reason } = availability {
+                spans.push(Span::styled(
+                    format!("  ({reason})"),
+                    Style::default().fg(FAINT),
+                ));
+            }
+            Line::from(spans)
         })
         .collect::<Vec<_>>();
     lines.push(Line::from(Span::styled(
@@ -2552,14 +4140,24 @@ fn render_slash_suggestions(frame: &mut Frame<'_>, model: &SessionUiModel, layou
 }
 
 fn render_command_palette(frame: &mut Frame<'_>, model: &SessionUiModel, area: Rect) {
-    let overlay = centered(area, 62, 34);
+    let overlay = centered(area, 86, 52);
     frame.render_widget(Clear, overlay);
+    let ctx = command_context(model);
+    let visible = usize::from(overlay.height.saturating_sub(4)).max(1);
+    let selected_index = model.command_index.min(BUILTINS.len().saturating_sub(1));
+    let start = selected_index
+        .saturating_add(1)
+        .saturating_sub(visible)
+        .min(BUILTINS.len().saturating_sub(visible));
     let lines = BUILTINS
         .iter()
         .enumerate()
+        .skip(start)
+        .take(visible)
         .map(|(index, command)| {
-            let selected = index == model.command_index;
-            Line::from(vec![
+            let selected = index == selected_index;
+            let availability = command_availability(command.id, &ctx);
+            let mut spans = vec![
                 Span::styled(
                     if selected { "› " } else { "  " },
                     Style::default().fg(LATTE_BRIGHT),
@@ -2567,14 +4165,25 @@ fn render_command_palette(frame: &mut Frame<'_>, model: &SessionUiModel, area: R
                 Span::styled(
                     format!("/{:<12} {}", command.name, command.description),
                     Style::default()
-                        .fg(if selected { TEXT } else { TEXT_SOFT })
-                        .add_modifier(if selected {
+                        .fg(match (selected, availability) {
+                            (_, CommandAvailability::Disabled { .. }) => MUTED,
+                            (true, CommandAvailability::Enabled) => TEXT,
+                            (false, CommandAvailability::Enabled) => TEXT_SOFT,
+                        })
+                        .add_modifier(if selected && availability.is_enabled() {
                             Modifier::BOLD
                         } else {
                             Modifier::empty()
                         }),
                 ),
-            ])
+            ];
+            if let CommandAvailability::Disabled { reason } = availability {
+                spans.push(Span::styled(
+                    format!("  ({reason})"),
+                    Style::default().fg(FAINT),
+                ));
+            }
+            Line::from(spans)
         })
         .chain(std::iter::once(Line::from("")))
         .chain(std::iter::once(Line::from(Span::styled(
@@ -2867,13 +4476,17 @@ fn viewport_layout(area: Rect, state: VisualState, model: &SessionUiModel) -> Vi
 }
 
 fn editor_text(model: &SessionUiModel) -> String {
+    editor_text_and_tail(model).0.to_owned()
+}
+
+fn editor_text_and_tail(model: &SessionUiModel) -> (&str, usize) {
     if model
         .selected_session()
         .is_some_and(|session| matches!(session.pending, Some(SessionPendingRequest::Input { .. })))
     {
-        model.input.clone()
+        (&model.input, model.input_tail_offset)
     } else {
-        model.composer.clone()
+        (&model.composer, model.composer_tail_offset)
     }
 }
 
@@ -2962,10 +4575,7 @@ fn render_header(
         VisualState::Reconciliation => ("Reconciliation required", AMBER),
         VisualState::Permission => ("Waiting for approval", AMBER),
         VisualState::Complete => ("Ready", GREEN),
-        VisualState::Active => (
-            lifecycle_label(session.lifecycle),
-            lifecycle_color(session.lifecycle),
-        ),
+        VisualState::Active => session_status_presentation(session),
         VisualState::Idle => unreachable!(),
     };
     let inset = bounded_inset(layout.app.width, layout.tier.compact_inset());
@@ -3411,6 +5021,7 @@ fn render_transcript(
             &mut lines,
             TranscriptKind::User,
             &pending.prompt,
+            None,
             area.width,
         );
     }
@@ -3426,7 +5037,7 @@ fn render_transcript(
             let phase_color = group
                 .turn_id
                 .and_then(|turn_id| session.turns.iter().find(|turn| turn.turn_id == turn_id))
-                .map_or(TEXT_SOFT, |turn| turn_status_color(turn.status));
+                .map_or(TEXT_SOFT, turn_outcome_color);
             let last_action_index = group
                 .items
                 .iter()
@@ -3457,8 +5068,12 @@ fn render_transcript(
                     heading_rendered = true;
                 }
                 match item {
-                    PresentationItem::Message { kind, text } => {
-                        render_message_lines(&mut lines, kind, &text, area.width);
+                    PresentationItem::Message {
+                        kind,
+                        text,
+                        failure_code,
+                    } => {
+                        render_message_lines(&mut lines, kind, &text, failure_code, area.width);
                     }
                     PresentationItem::Completion { text, handoff } => {
                         render_completion_lines(&mut lines, &text, handoff.as_ref(), area.width);
@@ -3696,7 +5311,7 @@ fn render_blocking_card(
                 return;
             };
             let permission = permission_presentation(session, request_id, description);
-            render_permission_card(&mut lines, &permission, area.width);
+            render_permission_card(&mut lines, &permission, area.width, area.height);
             compact_lines.extend([
                 Line::from(Span::styled(
                     format!("! Permission · {}", permission.operation),
@@ -3704,7 +5319,7 @@ fn render_blocking_card(
                 )),
                 Line::from(Span::styled(permission.target, Style::default().fg(TEXT))),
                 Line::from(Span::styled(
-                    "d deny · Ctrl+A allow once",
+                    "y/Ctrl+A allow · a auto · n/d deny",
                     Style::default().fg(AMBER),
                 )),
             ]);
@@ -3713,14 +5328,14 @@ fn render_blocking_card(
             let Some(effect_id) = reconciliation_effect_id(model, session) else {
                 return;
             };
-            render_reconciliation_card(&mut lines, model, session, &effect_id, area.width);
+            render_reconciliation_card(&mut lines, model, session, effect_id.as_str(), area.width);
             compact_lines.extend([
                 Line::from(Span::styled(
                     "! Reconciliation required",
                     Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
                 )),
                 Line::from(Span::styled(
-                    format!("Effect · {}", presentation_text(&effect_id, 160)),
+                    format!("Effect · {}", presentation_text(effect_id.as_str(), 160)),
                     Style::default().fg(TEXT),
                 )),
                 Line::from(Span::styled(
@@ -3761,6 +5376,7 @@ fn render_message_lines(
     lines: &mut Vec<Line<'static>>,
     kind: TranscriptKind,
     text: &str,
+    failure_code: Option<FailureCode>,
     width: u16,
 ) {
     if kind == TranscriptKind::User {
@@ -3799,7 +5415,11 @@ fn render_message_lines(
         TranscriptKind::Assistant => (" • ", TEXT, false),
         TranscriptKind::Permission => (" ! Permission · ", AMBER, false),
         TranscriptKind::Input => (" ? Input · ", AMBER, false),
-        TranscriptKind::Failure => (" ! Failed · ", RED, true),
+        TranscriptKind::Failure => match failure_code {
+            Some(FailureCode::PermissionDenied) => (" ! Permission denied · ", AMBER, true),
+            Some(FailureCode::Cancelled) => (" ! Cancelled · ", AMBER, true),
+            _ => (" ! Failed · ", RED, true),
+        },
         TranscriptKind::System => (" · ", MUTED, false),
         TranscriptKind::CompactSummary => (" ◇ Compacted · ", MUTED, false),
         TranscriptKind::ToolResultElision => (" ◇ Elided tool results · ", MUTED, false),
@@ -3914,6 +5534,7 @@ fn render_permission_card(
     lines: &mut Vec<Line<'static>>,
     permission: &PermissionPresentation,
     width: u16,
+    max_height: u16,
 ) {
     let card_width = width.saturating_sub(2).clamp(20, 76);
     card_top(lines, "Permission required", card_width);
@@ -3942,9 +5563,25 @@ fn render_permission_card(
         card_width,
         TEXT_SOFT,
     );
+    let diff_budget = usize::from(max_height.saturating_sub(11));
+    if diff_budget > 0 && !permission.diff_lines.is_empty() {
+        card_divider(lines, card_width);
+        let shown = permission.diff_lines.len().min(diff_budget);
+        for diff_line in permission.diff_lines.iter().take(shown) {
+            card_row(lines, &diff_line.text, card_width, diff_line.color);
+        }
+        if permission.diff_lines.len() > shown {
+            card_row(
+                lines,
+                &format!("… +{} more lines", permission.diff_lines.len() - shown),
+                card_width,
+                MUTED,
+            );
+        }
+    }
     card_row(
         lines,
-        "[d] Deny  ·  [Ctrl+A] Allow once  ·  Enter does nothing",
+        "[n]/[d] Deny  ·  [y]/[Ctrl+A] Allow once  ·  [a] Auto  ·  Enter does nothing",
         card_width,
         AMBER,
     );
@@ -4042,13 +5679,18 @@ fn card_bottom(lines: &mut Vec<Line<'static>>, width: u16) {
 
 fn render_progress(lines: &mut Vec<Line<'static>>, progress: &SessionTransientProgress) {
     match progress {
-        SessionTransientProgress::AssistantDelta { text, .. } => lines.push(Line::from(vec![
-            Span::styled(" • ", Style::default().fg(CYAN)),
-            Span::styled(
-                presentation_text(text, 2 * 1024),
-                Style::default().fg(TEXT_SOFT),
-            ),
-        ])),
+        SessionTransientProgress::AssistantDelta { text, .. } => {
+            let safe = presentation_text(text, latte_core::SESSION_TEXT_CAP_BYTES);
+            for (idx, row) in safe.split('\n').enumerate() {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if idx == 0 { " • " } else { "   " },
+                        Style::default().fg(CYAN),
+                    ),
+                    Span::styled(row.to_owned(), Style::default().fg(TEXT_SOFT)),
+                ]));
+            }
+        }
         _ => lines.push(Line::from(Span::styled(
             format!("  └─ ◌ {}", progress_text(progress)),
             Style::default().fg(MUTED),
@@ -4155,7 +5797,8 @@ fn render_composer(
         .max(1);
     let prompt_y = area.y.saturating_add(top_rows);
     let content_width = inner.width.saturating_sub(2).max(1);
-    let editor_layout = composer_text_layout(&editor_text(model), content_width);
+    let (raw_editor, tail_offset) = editor_text_and_tail(model);
+    let editor_layout = composer_text_layout_with_cursor(raw_editor, tail_offset, content_width);
     let prompt_rows = if placeholder {
         vec![clip_to_width(&text, usize::from(content_width))]
     } else {
@@ -4201,31 +5844,61 @@ fn render_composer(
             Rect::new(inner.x, footer_y + 1, inner.width, 1),
         );
     } else if footer_rows == 1 && layout.tier == ViewportTier::Narrow {
+        let narrow = if model.command_notice.is_some()
+            && model.connection == ConnectionState::Connected
+            && !matches!(
+                visual_state,
+                VisualState::Permission | VisualState::Reconciliation
+            ) {
+            left
+        } else {
+            right
+        };
         frame.render_widget(
-            Paragraph::new(right).style(Style::default().fg(MUTED)),
+            Paragraph::new(narrow).style(Style::default().fg(MUTED)),
             Rect::new(inner.x, footer_y, inner.width, 1),
         );
     } else if footer_rows == 1 {
-        let right_width = u16::try_from(display_width(&right).min(usize::from(inner.width)))
-            .unwrap_or(inner.width);
-        frame.render_widget(
-            Paragraph::new(left).style(Style::default().fg(TEXT_SOFT)),
-            Rect::new(
-                inner.x,
-                footer_y,
-                inner.width.saturating_sub(right_width),
-                1,
-            ),
-        );
-        frame.render_widget(
-            Paragraph::new(right).style(Style::default().fg(MUTED)),
-            Rect::new(
-                inner.right().saturating_sub(right_width),
-                footer_y,
-                right_width,
-                1,
-            ),
-        );
+        let notice_active = model.command_notice.is_some()
+            && model.ctrl_c_exit_armed_until.is_none()
+            && model.connection == ConnectionState::Connected
+            && !matches!(
+                visual_state,
+                VisualState::Permission | VisualState::Reconciliation
+            );
+        if notice_active
+            && display_width(&left)
+                .saturating_add(2)
+                .saturating_add(display_width(&right))
+                > usize::from(inner.width)
+        {
+            frame.render_widget(
+                Paragraph::new(clip_to_width(&left, usize::from(inner.width)))
+                    .style(Style::default().fg(TEXT_SOFT)),
+                Rect::new(inner.x, footer_y, inner.width, 1),
+            );
+        } else {
+            let right_width = u16::try_from(display_width(&right).min(usize::from(inner.width)))
+                .unwrap_or(inner.width);
+            frame.render_widget(
+                Paragraph::new(left).style(Style::default().fg(TEXT_SOFT)),
+                Rect::new(
+                    inner.x,
+                    footer_y,
+                    inner.width.saturating_sub(right_width),
+                    1,
+                ),
+            );
+            frame.render_widget(
+                Paragraph::new(right).style(Style::default().fg(MUTED)),
+                Rect::new(
+                    inner.right().saturating_sub(right_width),
+                    footer_y,
+                    right_width,
+                    1,
+                ),
+            );
+        }
     }
     let disabled = matches!(
         visual_state,
@@ -4251,14 +5924,30 @@ fn render_composer(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn composer_meta(model: &SessionUiModel, state: VisualState) -> (String, String) {
-    if model.pending_submission.is_some() {
+    if model.pending_submission.is_some()
+        && model.command_notice.as_deref() != Some("Cancelling active turn…")
+    {
+        let label = if model.queued_submission.is_some()
+            && model.status == "Submission accepted; synchronizing transcript"
+        {
+            "Follow-up queued"
+        } else {
+            "Submitting"
+        };
         return (
-            "Submitting".into(),
+            label.into(),
             "Compose next prompt · Shift+Enter newline".into(),
         );
     }
     let Some(session) = model.selected_session() else {
+        if let Some(notice) = model.command_notice.as_deref() {
+            return (
+                presentation_text(notice, 140),
+                "Ctrl+Enter send · Ctrl+P commands".into(),
+            );
+        }
         if selected_provider_model(model).is_none()
             && model
                 .startup
@@ -4276,6 +5965,12 @@ fn composer_meta(model: &SessionUiModel, state: VisualState) -> (String, String)
                 "Enter retry · Shift+Enter newline · Ctrl+P commands".into(),
             );
         }
+        if !model.status.is_empty() && model.status != "Ready" {
+            return (
+                presentation_text(&model.status, 140),
+                "Ctrl+Enter send · Ctrl+P commands".into(),
+            );
+        }
         let left = model.startup.as_ref().map_or_else(String::new, |startup| {
             let selected = selected_provider_model(model).map_or_else(
                 || {
@@ -4290,18 +5985,31 @@ fn composer_meta(model: &SessionUiModel, state: VisualState) -> (String, String)
             format!(
                 "Build · {} · {}",
                 presentation_text(&selected, 80),
-                startup.permission_mode.label()
+                model.permission_mode.label()
             )
         });
         return (left, "Ctrl+Enter send · Ctrl+P commands".into());
     };
     let model_name = presentation_text(&session.binding.model, 80);
-    let left = match state {
-        VisualState::Permission => format!("Attention · {model_name}"),
-        VisualState::Reconciliation => format!("Reconciliation · {model_name}"),
-        VisualState::Complete => format!("Ready for follow-up · {model_name}"),
-        VisualState::Active => format!("{} · {model_name}", lifecycle_label(session.lifecycle)),
-        VisualState::Idle => unreachable!(),
+    let mode_label = model.permission_mode.label();
+    let left = if !matches!(state, VisualState::Permission | VisualState::Reconciliation)
+        && session.pending.is_none()
+        && let Some(notice) = model.command_notice.as_deref()
+    {
+        presentation_text(notice, 140)
+    } else {
+        match state {
+            VisualState::Permission => format!("Attention · {model_name}"),
+            VisualState::Reconciliation => format!("Reconciliation · {model_name}"),
+            VisualState::Complete => format!("Ready for follow-up · {model_name} · {mode_label}"),
+            VisualState::Active => {
+                format!(
+                    "{} · {model_name} · {mode_label}",
+                    session_status_presentation(session).0
+                )
+            }
+            VisualState::Idle => unreachable!(),
+        }
     };
     let right = if model
         .ctrl_c_exit_armed_until
@@ -4317,13 +6025,13 @@ fn composer_meta(model: &SessionUiModel, state: VisualState) -> (String, String)
             "Ctrl+R review · Enter does nothing".into()
         }
     } else if state == VisualState::Permission {
-        "d deny · Ctrl+A allow once · Enter does nothing".into()
+        "y/Ctrl+A allow · a auto · n/d deny · Enter does nothing".into()
     } else if matches!(session.pending, Some(SessionPendingRequest::Input { .. })) {
-        "Enter send · Shift+Enter newline".into()
+        "Enter send · Ctrl+J/Shift+Enter newline".into()
     } else if model.focus == SessionFocus::Navigation {
         "j/k select · Enter expand · Esc composer".into()
     } else {
-        "Enter send · Shift+Enter newline · Ctrl+P commands".into()
+        "Enter send · Shift+Tab mode · Ctrl+P commands".into()
     };
     (left, right)
 }
@@ -4411,12 +6119,30 @@ struct ComposerTextLayout {
 }
 
 fn composer_text_layout(text: &str, width: u16) -> ComposerTextLayout {
+    composer_text_layout_with_cursor(text, 0, width)
+}
+
+fn composer_text_layout_with_cursor(
+    text: &str,
+    tail_offset: usize,
+    width: u16,
+) -> ComposerTextLayout {
     let width = usize::from(width.max(1));
+    let caret_byte = cursor_byte_pos(text, tail_offset);
     let mut rows = Vec::new();
     let mut row = String::new();
     let mut column = 0_usize;
+    let mut caret_pos: Option<(usize, usize)> = None;
 
-    for grapheme in text.graphemes(true) {
+    for (byte_idx, grapheme) in text.grapheme_indices(true) {
+        if byte_idx == caret_byte {
+            let (r, c) = if column >= width {
+                (rows.len() + 1, 0)
+            } else {
+                (rows.len(), column)
+            };
+            caret_pos = Some((r, c));
+        }
         if grapheme == "\n" {
             rows.push(std::mem::take(&mut row));
             column = 0;
@@ -4446,10 +6172,12 @@ fn composer_text_layout(text: &str, width: u16) -> ComposerTextLayout {
         rows.push(String::new());
         column = 0;
     }
+    let (caret_row, caret_column) =
+        caret_pos.unwrap_or_else(|| (rows.len().saturating_sub(1), column));
     ComposerTextLayout {
-        caret_row: rows.len().saturating_sub(1),
-        caret_column: column,
         rows,
+        caret_row,
+        caret_column,
     }
 }
 
@@ -4552,7 +6280,7 @@ const fn connection_label(connection: ConnectionState) -> &'static str {
     }
 }
 
-fn reconciliation_effect_from_snapshot(session: &SessionSnapshot) -> Option<String> {
+fn reconciliation_effect_from_snapshot(session: &SessionSnapshot) -> Option<EffectId> {
     if session.lifecycle != SessionLifecycle::ReconciliationRequired {
         return None;
     }
@@ -4565,15 +6293,11 @@ fn reconciliation_effect_from_snapshot(session: &SessionSnapshot) -> Option<Stri
             return None;
         }
         let effect_id = payload.get("effect_id").and_then(|value| value.as_str())?;
-        if effect_id.is_empty() || effect_id.len() > 512 || effect_id.chars().any(char::is_control)
-        {
-            return None;
-        }
-        Some(effect_id.to_owned())
+        EffectId::new(effect_id).ok()
     })
 }
 
-fn reconciliation_effect_id(model: &SessionUiModel, session: &SessionSnapshot) -> Option<String> {
+fn reconciliation_effect_id(model: &SessionUiModel, session: &SessionSnapshot) -> Option<EffectId> {
     model
         .reconciliation_hint
         .as_ref()
@@ -4601,6 +6325,93 @@ fn permission_context(description: &str) -> String {
     } else {
         output
     }
+}
+
+fn pending_permission_tool_name(session: &SessionSnapshot, request_id: &str) -> Option<String> {
+    session.transcript.entries.iter().rev().find_map(|entry| {
+        if entry.kind != TranscriptKind::ToolCall {
+            return None;
+        }
+        let descriptor = entry.payload.as_ref()?.get("descriptor")?;
+        if descriptor
+            .get("effect_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(request_id)
+        {
+            return None;
+        }
+        descriptor
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    })
+}
+
+fn permission_diff_preview(
+    name: Option<&str>,
+    input: Option<&serde_json::Value>,
+) -> Vec<PermissionDiffLine> {
+    let Some(input) = input else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match name {
+        Some("edit_file") => {
+            if let Some(before) = input
+                .get("before")
+                .or_else(|| input.get("anchor"))
+                .and_then(serde_json::Value::as_str)
+            {
+                for line in before.lines().take(8) {
+                    out.push(PermissionDiffLine {
+                        text: format!("- {}", presentation_text(line, 240)),
+                        color: DIFF_REMOVE,
+                    });
+                }
+            }
+            if let Some(after) = input.get("after").and_then(serde_json::Value::as_str) {
+                for line in after.lines().take(8) {
+                    out.push(PermissionDiffLine {
+                        text: format!("+ {}", presentation_text(line, 240)),
+                        color: DIFF_ADD,
+                    });
+                }
+            }
+        }
+        Some("write_file") => {
+            if let Some(content) = input.get("content").and_then(serde_json::Value::as_str) {
+                for line in content.lines().take(10) {
+                    out.push(PermissionDiffLine {
+                        text: format!("+ {}", presentation_text(line, 240)),
+                        color: DIFF_ADD,
+                    });
+                }
+            }
+        }
+        Some("process") => {
+            if let Some(argv) = input.get("argv").and_then(serde_json::Value::as_array) {
+                let cmd = argv
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(|p| presentation_text(p, 160))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !cmd.is_empty() {
+                    out.push(PermissionDiffLine {
+                        text: format!("$ {}", presentation_text(&cmd, 240)),
+                        color: CYAN,
+                    });
+                }
+            } else if let Some(shell) = input.get("shell").and_then(serde_json::Value::as_str) {
+                out.push(PermissionDiffLine {
+                    text: format!("$ {}", presentation_text(shell, 240)),
+                    color: CYAN,
+                });
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 fn permission_presentation(
@@ -4651,10 +6462,12 @@ fn permission_presentation(
             || "Not exposed by runtime".into(),
             |value| presentation_text(value, 360),
         );
+    let diff_lines = permission_diff_preview(name.as_deref(), input);
     PermissionPresentation {
         operation,
         target,
         scope: permission_context(description),
+        diff_lines,
     }
 }
 
@@ -4664,7 +6477,10 @@ fn progress_text(progress: &SessionTransientProgress) -> String {
             format!("… provider attempt {number}")
         }
         SessionTransientProgress::AssistantDelta { text, .. } => {
-            format!("… {}", presentation_text(text, 2 * 1024))
+            format!(
+                "… {}",
+                presentation_text(text, latte_core::SESSION_TEXT_CAP_BYTES)
+            )
         }
         SessionTransientProgress::ToolProgress { name, detail, .. } => format!(
             "… {}: {}",
@@ -4797,18 +6613,16 @@ fn apply_session_actions(
                 // runtime effect. Consume it in the terminal adapter so a
                 // production command closure cannot accidentally ignore the
                 // recovery path after a broadcast receiver reports Lagged.
-                let next = match model.active_conversation {
-                    Some(ActiveConversation::Session(session_id)) => {
+                let next = match model.active_session {
+                    Some(ActiveSession::Existing(session_id)) => {
                         let snapshot = projection.session(session_id).map_err(TuiError::Action)?;
                         reduce_session_opened(projection, model, snapshot)
                     }
-                    Some(ActiveConversation::NewSessionDraft)
-                        if model.pending_submission.is_none() =>
-                    {
+                    Some(ActiveSession::SessionDraft) if model.pending_submission.is_none() => {
                         let sessions = projection.session_catalog().map_err(TuiError::Action)?;
                         reduce(model, SessionUiInput::SessionCatalog(sessions))
                     }
-                    Some(ActiveConversation::NewSessionDraft) | None => {
+                    Some(ActiveSession::SessionDraft) | None => {
                         let snapshots = projection.snapshots().map_err(TuiError::Action)?;
                         reduce(model, SessionUiInput::Snapshot(snapshots))
                     }
@@ -4823,6 +6637,7 @@ fn apply_session_actions(
     Ok(false)
 }
 
+#[allow(clippy::too_many_lines)]
 fn drain_runtime_updates(
     model: &mut SessionUiModel,
     feedback: &Receiver<SessionUiFeedback>,
@@ -4848,8 +6663,43 @@ fn drain_runtime_updates(
             } => reduce(model, SessionUiInput::SubmissionCompleted { submission_id }),
             SessionUiFeedback::SubmissionResult {
                 submission_id,
-                result: Err(_),
-            } => reduce(model, SessionUiInput::SubmissionError { submission_id }),
+                result: Err(error),
+            } => {
+                model.last_submission_error = Some(redact_session_text(&error));
+                reduce(model, SessionUiInput::SubmissionError { submission_id })
+            }
+            SessionUiFeedback::QueueAccepted {
+                submission_id,
+                queue_id,
+            } => reduce(
+                model,
+                SessionUiInput::QueueAccepted {
+                    submission_id,
+                    queue_id,
+                },
+            ),
+            SessionUiFeedback::QueueUncertain {
+                submission_id,
+                error,
+            } => {
+                model.last_submission_error = Some(redact_session_text(&error));
+                reduce(
+                    model,
+                    SessionUiInput::QueueSubmissionUncertain { submission_id },
+                )
+            }
+            SessionUiFeedback::QueueStatus {
+                session_id,
+                queue_id,
+                status,
+            } => reduce(
+                model,
+                SessionUiInput::QueueStatus {
+                    session_id,
+                    queue_id,
+                    status,
+                },
+            ),
             SessionUiFeedback::InputSubmissionResult {
                 submission_id,
                 result: Ok(_),
@@ -4859,11 +6709,20 @@ fn drain_runtime_updates(
             ),
             SessionUiFeedback::InputSubmissionResult {
                 submission_id,
-                result: Err(_),
-            } => reduce(
-                model,
-                SessionUiInput::InputSubmissionError { submission_id },
-            ),
+                result: Err(error),
+            } => {
+                if model
+                    .pending_input_submission
+                    .as_ref()
+                    .is_some_and(|pending| pending.submission_id == submission_id)
+                {
+                    model.last_input_submission_error = Some(redact_session_text(&error));
+                }
+                reduce(
+                    model,
+                    SessionUiInput::InputSubmissionError { submission_id },
+                )
+            }
             SessionUiFeedback::ModelSwitchResult {
                 switch_id,
                 result: Ok(_),
@@ -4872,12 +6731,45 @@ fn drain_runtime_updates(
                 switch_id,
                 result: Err(error),
             } => reduce(model, SessionUiInput::ModelSwitchError { switch_id, error }),
+            SessionUiFeedback::PermissionModeResult {
+                change_id,
+                session_id,
+                mode,
+                result: Ok(permission_mode_version),
+            } => reduce(
+                model,
+                SessionUiInput::PermissionModeCompleted {
+                    change_id,
+                    session_id,
+                    mode,
+                    permission_mode_version,
+                },
+            ),
+            SessionUiFeedback::PermissionModeResult {
+                change_id,
+                session_id,
+                result: Err(error),
+                ..
+            } => reduce(
+                model,
+                SessionUiInput::PermissionModeError {
+                    change_id,
+                    session_id,
+                    error,
+                },
+            ),
             SessionUiFeedback::Command(Ok(message)) => {
                 reduce(model, SessionUiInput::CommandCompleted(message))
             }
             SessionUiFeedback::Command(Err(error))
             | SessionUiFeedback::SessionManagement(Err(error)) => {
                 reduce(model, SessionUiInput::CommandError(error))
+            }
+            SessionUiFeedback::Compaction(Ok(message)) => {
+                reduce(model, SessionUiInput::CompactionCompleted(message))
+            }
+            SessionUiFeedback::Compaction(Err(error)) => {
+                reduce(model, SessionUiInput::CompactionError(error))
             }
             SessionUiFeedback::SessionManagement(Ok(SessionManagementOutcome::Updated(
                 message,
@@ -5027,11 +6919,13 @@ mod tests {
         let ids = SystemIdSource::default();
         SessionSnapshot {
             session_id: SessionId::from_uuid(ids.next_uuid_v7()),
-            revision: 1,
+            session_revision: 1,
             sequence: 1,
             lifecycle,
+            permission_mode: latte_core::PermissionMode::Ask,
+            permission_mode_version: 0,
             binding: SessionProviderBinding {
-                version: 1,
+                binding_version: 1,
                 provider_name: "p".into(),
                 provider_type: "t".into(),
                 protocol: "p".into(),
@@ -5074,7 +6968,7 @@ mod tests {
         session.turns.push(latte_core::SessionTurnSummary {
             turn_id,
             parent_turn_id: None,
-            ordinal: 0,
+            turn_ordinal: 0,
             status: SessionTurnStatus::Running,
             turn_revision: 1,
             completed_at_ms: None,
@@ -5092,6 +6986,7 @@ mod tests {
             session_id: snapshot.session_id,
             title: title.into(),
             workspace_root: workspace_root.into(),
+            project_key: None,
             parent_session_id: None,
             lifecycle: snapshot.lifecycle,
             provider_name: snapshot.binding.provider_name.clone(),
@@ -5118,10 +7013,7 @@ mod tests {
             ..Default::default()
         };
         assert!(reduce(&mut new, key(KeyCode::Enter, KeyModifiers::NONE)).is_empty());
-        assert_eq!(
-            new.active_conversation,
-            Some(ActiveConversation::NewSessionDraft)
-        );
+        assert_eq!(new.active_session, Some(ActiveSession::SessionDraft));
     }
 
     struct ScriptedProjection {
@@ -5136,8 +7028,77 @@ mod tests {
                 .ok_or_else(|| "no scripted snapshot".into())
         }
 
+        fn session_catalog(&mut self) -> Result<Vec<SessionSummary>, String> {
+            self.snapshots().map(|snapshots| {
+                snapshots
+                    .into_iter()
+                    .map(|snapshot| SessionSummary {
+                        session_id: snapshot.session_id,
+                        title: snapshot
+                            .transcript
+                            .entries
+                            .iter()
+                            .find(|entry| entry.kind == TranscriptKind::User)
+                            .map_or_else(|| "Untitled session".into(), |entry| entry.text.clone()),
+                        workspace_root: String::new(),
+                        project_key: None,
+                        parent_session_id: None,
+                        lifecycle: snapshot.lifecycle,
+                        provider_name: snapshot.binding.provider_name,
+                        model: snapshot.binding.model,
+                        created_at_ms: snapshot
+                            .transcript
+                            .entries
+                            .first()
+                            .map_or(0, |entry| entry.created_at_ms),
+                        updated_at_ms: snapshot
+                            .transcript
+                            .entries
+                            .last()
+                            .map_or(0, |entry| entry.created_at_ms),
+                    })
+                    .collect()
+            })
+        }
+
+        fn session(&mut self, session_id: SessionId) -> Result<SessionSnapshot, String> {
+            self.snapshots()?
+                .into_iter()
+                .find(|snapshot| snapshot.session_id == session_id)
+                .ok_or_else(|| format!("session {session_id} was not found"))
+        }
+
+        fn exact_session_catalog(&mut self, query: &str) -> Result<Vec<SessionSummary>, String> {
+            self.session_catalog().map(|sessions| {
+                sessions
+                    .into_iter()
+                    .filter(|session| {
+                        session.session_id.to_string() == query || session.title == query
+                    })
+                    .collect()
+            })
+        }
+
+        fn search_session_catalog(&mut self, query: &str) -> Result<Vec<SessionSummary>, String> {
+            let query = query.trim().to_lowercase();
+            self.session_catalog().map(|sessions| {
+                sessions
+                    .into_iter()
+                    .filter(|session| {
+                        query.is_empty()
+                            || session.title.to_lowercase().contains(&query)
+                            || session.session_id.to_string().contains(&query)
+                    })
+                    .collect()
+            })
+        }
+
         fn poll(&mut self) -> SessionProjectionPoll {
             self.poll.clone()
+        }
+
+        fn context_usage(&mut self, _session_id: SessionId) -> Result<ContextUsage, String> {
+            Err("context usage projection unavailable".into())
         }
     }
 
@@ -5238,7 +7199,7 @@ mod tests {
             .unwrap()
         );
 
-        model.active_conversation = Some(ActiveConversation::NewSessionDraft);
+        model.active_session = Some(ActiveSession::SessionDraft);
         let mut projection = ScriptedProjection {
             snapshots: VecDeque::from([vec![ready.clone()]]),
             poll: SessionProjectionPoll::Empty,
@@ -5253,7 +7214,7 @@ mod tests {
             .unwrap()
         );
 
-        model.active_conversation = None;
+        model.active_session = None;
         let mut projection = ScriptedProjection {
             snapshots: VecDeque::from([vec![ready]]),
             poll: SessionProjectionPoll::Empty,
@@ -5339,7 +7300,7 @@ mod tests {
             protocol_version: latte_core::SESSION_PROTOCOL_VERSION,
             event_id: SessionEventId::from_uuid(ids.next_uuid_v7()),
             session_id: SessionId::from_uuid(ids.next_uuid_v7()),
-            revision: 2,
+            session_revision: 2,
             sequence: 2,
             event: SessionEvent::LifecycleChanged {
                 lifecycle: SessionLifecycle::Ready,
@@ -5356,7 +7317,7 @@ mod tests {
             protocol_version: latte_core::SESSION_PROTOCOL_VERSION,
             event_id: SessionEventId::from_uuid(ids.next_uuid_v7()),
             session_id,
-            revision: 2,
+            session_revision: 2,
             sequence: 2,
             event: SessionEvent::LifecycleChanged {
                 lifecycle: SessionLifecycle::Ready,
@@ -5369,7 +7330,7 @@ mod tests {
         let run = latte_core::SessionTurnSummary {
             turn_id,
             parent_turn_id: None,
-            ordinal: 1,
+            turn_ordinal: 1,
             status: SessionTurnStatus::Running,
             turn_revision: 1,
             completed_at_ms: None,
@@ -5379,7 +7340,7 @@ mod tests {
             protocol_version: latte_core::SESSION_PROTOCOL_VERSION,
             event_id: SessionEventId::from_uuid(ids.next_uuid_v7()),
             session_id,
-            revision: 3,
+            session_revision: 3,
             sequence: 3,
             event: SessionEvent::TurnLinked { turn: run.clone() },
         };
@@ -5391,17 +7352,17 @@ mod tests {
             protocol_version: latte_core::SESSION_PROTOCOL_VERSION,
             event_id: SessionEventId::from_uuid(ids.next_uuid_v7()),
             session_id,
-            revision: 4,
+            session_revision: 4,
             sequence: 4,
             event: SessionEvent::ReconciliationRequired {
                 turn_id,
-                effect_id: "effect-1".into(),
+                effect_id: EffectId::new("effect-1").unwrap(),
             },
         };
         assert!(reduce(&mut model, SessionUiInput::Event(reconciliation)).is_empty());
         assert_eq!(
             model.reconciliation_hint,
-            Some((session_id, "effect-1".into()))
+            Some((session_id, EffectId::new("effect-1").unwrap()))
         );
     }
 
@@ -5589,7 +7550,7 @@ mod tests {
         );
         assert!(payload_string(&invalid, &["missing"]).is_none());
         assert!(payload_string(&invalid, &["value"]).is_none());
-        assert_eq!(turn_heading(&session, None), "Conversation");
+        assert_eq!(turn_heading(&session, None), "Session");
         assert_eq!(turn_heading(&session, Some(turn_id)), "Turn activity");
     }
 
@@ -5726,7 +7687,9 @@ mod tests {
             Some(serde_json::json!({"status":"unknown","effect_id":"safe-effect"})),
         ));
         assert_eq!(
-            reconciliation_effect_from_snapshot(&safe).as_deref(),
+            reconciliation_effect_from_snapshot(&safe)
+                .as_ref()
+                .map(EffectId::as_str),
             Some("safe-effect")
         );
         safe.transcript.entries.last_mut().unwrap().payload =
@@ -5755,7 +7718,7 @@ mod tests {
         let mut stale = snapshot(SessionLifecycle::Running);
         stale.transcript.entries[0].text = "stale card".into();
         let mut current = stale.clone();
-        current.revision = 2;
+        current.session_revision = 2;
         current.sequence = 2;
         current.lifecycle = SessionLifecycle::Ready;
         current.transcript.entries.push(TranscriptEntry {
@@ -5868,7 +7831,7 @@ mod tests {
         assert!(reduce(&mut model, key(KeyCode::Char('r'), KeyModifiers::CONTROL)).is_empty());
         assert_eq!(
             model.reconciliation_confirmation,
-            Some((session_id, effect_id.into()))
+            Some((session_id, EffectId::new(effect_id).unwrap()))
         );
         let composer_before = model.composer.clone();
         assert!(reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE)).is_empty());
@@ -5877,7 +7840,7 @@ mod tests {
             reduce(&mut model, key(KeyCode::Char('a'), KeyModifiers::CONTROL)),
             vec![SessionUiAction::ReconcileUnknown {
                 session_id,
-                effect_id: effect_id.into(),
+                effect_id: EffectId::new(effect_id).unwrap(),
             }]
         );
     }
@@ -5967,7 +7930,7 @@ mod tests {
             .push(latte_core::SessionTurnSummary {
                 turn_id: failed_turn,
                 parent_turn_id: None,
-                ordinal: 0,
+                turn_ordinal: 0,
                 status: SessionTurnStatus::Failed,
                 turn_revision: 2,
                 completed_at_ms: Some(2),
@@ -6067,7 +8030,7 @@ mod tests {
         let session_id = session.session_id;
         let mut model = SessionUiModel {
             sessions: vec![session],
-            reconciliation_confirmation: Some((session_id, effect_id.into())),
+            reconciliation_confirmation: Some((session_id, EffectId::new(effect_id).unwrap())),
             composer: "kept".into(),
             input: "also kept".into(),
             ..Default::default()
@@ -6086,7 +8049,7 @@ mod tests {
             reduce(&mut model, key(KeyCode::Char('a'), KeyModifiers::CONTROL)),
             vec![SessionUiAction::ReconcileUnknown {
                 session_id,
-                effect_id: effect_id.into(),
+                effect_id: EffectId::new(effect_id).unwrap(),
             }]
         );
         assert!(model.reconciliation_confirmation.is_none());
@@ -6227,7 +8190,7 @@ mod tests {
         restore_pending_submission(&mut model);
         assert_eq!(model.composer, "retry me");
         assert_eq!(
-            model.deferred_composer_draft.as_deref(),
+            model.deferred_composer_text.as_deref(),
             Some("next draft\nsecond line")
         );
 
@@ -6253,7 +8216,7 @@ mod tests {
 
         reduce(&mut model, SessionUiInput::Snapshot(vec![session]));
         assert!(model.pending_submission.is_none());
-        assert!(model.deferred_composer_draft.is_none());
+        assert!(model.deferred_composer_text.is_none());
         assert_eq!(model.composer, "next draft\nsecond line");
     }
 
@@ -6337,7 +8300,7 @@ mod tests {
         reduce(&mut model, SessionUiInput::Snapshot(vec![terminal]));
         assert_eq!(model.composer, "queued once");
         assert!(model.pending_submission.is_none());
-        assert!(session_switch_available(&model));
+        assert!(command_context(&model).session_switch_available());
     }
 
     #[test]
@@ -6470,7 +8433,7 @@ mod tests {
             source_key: "unknown-effect-shift-enter".into(),
             created_at_ms: 2,
         });
-        let session_revision = session.revision;
+        let session_revision = session.session_revision;
         let pending_before = session.pending.clone();
         let mut model = SessionUiModel {
             sessions: vec![session],
@@ -6484,7 +8447,7 @@ mod tests {
         }
         assert_eq!(model.composer, "kept");
         assert_eq!(model.input, "also kept");
-        assert_eq!(model.sessions[0].revision, session_revision);
+        assert_eq!(model.sessions[0].session_revision, session_revision);
         assert_eq!(model.sessions[0].pending, pending_before);
         assert!(model.reconciliation_confirmation.is_none());
     }
@@ -6640,7 +8603,7 @@ mod tests {
         ready.turns.push(latte_core::SessionTurnSummary {
             turn_id,
             parent_turn_id: None,
-            ordinal: 1,
+            turn_ordinal: 1,
             status: latte_core::SessionTurnStatus::Completed,
             turn_revision: 3,
             completed_at_ms: Some(3),
@@ -6692,7 +8655,7 @@ mod tests {
                     protocol_version: latte_core::SESSION_PROTOCOL_VERSION,
                     event_id: SessionEventId::from_uuid(ids.next_uuid_v7()),
                     session_id: ready.session_id,
-                    revision: 2,
+                    session_revision: 2,
                     sequence: 2,
                     event: SessionEvent::TranscriptAppended {
                         entry: entry.clone()
@@ -6709,7 +8672,7 @@ mod tests {
                     protocol_version: latte_core::SESSION_PROTOCOL_VERSION,
                     event_id: SessionEventId::from_uuid(ids.next_uuid_v7()),
                     session_id: ready.session_id,
-                    revision: 4,
+                    session_revision: 4,
                     sequence: 3,
                     event: SessionEvent::LifecycleChanged {
                         lifecycle: SessionLifecycle::Ready,
@@ -6833,10 +8796,7 @@ mod tests {
         assert!(model.command_palette);
         assert!(rendered(&model, 100, 30).contains("Commands"));
         assert!(reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE)).is_empty());
-        assert_eq!(
-            model.active_conversation,
-            Some(ActiveConversation::NewSessionDraft)
-        );
+        assert_eq!(model.active_session, Some(ActiveSession::SessionDraft));
 
         reduce(&mut model, ctrl_p());
         for _ in 0..BUILTINS
@@ -6952,7 +8912,7 @@ mod tests {
         ready.binding.provider_name = "runtime-provider".into();
         ready.binding.model = "runtime-model".into();
         let session_id = ready.session_id;
-        let revision = ready.revision;
+        let revision = ready.session_revision;
         let mut session = SessionUiModel::with_startup(test_startup());
         reduce(&mut session, SessionUiInput::SessionOpened(Box::new(ready)));
         session.composer = "/model".into();
@@ -7087,14 +9047,14 @@ mod tests {
             SessionUiInput::Snapshot(vec![assigned.clone()]),
         );
         assert_eq!(
-            materializing.active_conversation,
-            Some(ActiveConversation::Session(assigned_id))
+            materializing.active_session,
+            Some(ActiveSession::Existing(assigned_id))
         );
         let event = SessionEventEnvelope {
             protocol_version: latte_core::SESSION_PROTOCOL_VERSION,
             event_id: SessionEventId::from_uuid(SystemIdSource::default().next_uuid_v7()),
             session_id: assigned_id,
-            revision: assigned.revision + 1,
+            session_revision: assigned.session_revision + 1,
             sequence: assigned.sequence + 1,
             event: SessionEvent::BindingChanged {
                 provider_name: "other".into(),
@@ -7173,7 +9133,7 @@ mod tests {
         assert!(reduce(&mut model, key(KeyCode::Char('/'), KeyModifiers::NONE)).is_empty());
         let all = rendered(&model, 100, 32);
         assert!(all.contains("Suggestions"));
-        assert!(all.contains("Start a new conversation draft"));
+        assert!(all.contains("Start a new session draft"));
         assert!(all.contains("Find and resume a saved session"));
         assert!(all.contains("↑/↓ select · Enter run · Esc close"));
 
@@ -7240,6 +9200,7 @@ mod tests {
             session_id: existing.session_id,
             title: "Saved session".into(),
             workspace_root: "/workspace".into(),
+            project_key: None,
             parent_session_id: None,
             lifecycle: SessionLifecycle::Ready,
             provider_name: "provider".into(),
@@ -7256,10 +9217,7 @@ mod tests {
             )
             .is_empty()
         );
-        assert_eq!(
-            startup.active_conversation,
-            Some(ActiveConversation::NewSessionDraft)
-        );
+        assert_eq!(startup.active_session, Some(ActiveSession::SessionDraft));
         assert!(startup.sessions.is_empty());
 
         let mut explicit_new = SessionUiModel::with_startup(test_startup());
@@ -7273,8 +9231,8 @@ mod tests {
             .is_empty()
         );
         assert_eq!(
-            explicit_new.active_conversation,
-            Some(ActiveConversation::NewSessionDraft)
+            explicit_new.active_session,
+            Some(ActiveSession::SessionDraft)
         );
     }
 
@@ -7311,6 +9269,7 @@ mod tests {
             session_id: existing.session_id,
             title: "Resume me".into(),
             workspace_root: "/workspace".into(),
+            project_key: None,
             parent_session_id: None,
             lifecycle: SessionLifecycle::Ready,
             provider_name: "p".into(),
@@ -7321,10 +9280,7 @@ mod tests {
 
         model.composer = "/new".into();
         assert!(reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE)).is_empty());
-        assert_eq!(
-            model.active_conversation,
-            Some(ActiveConversation::NewSessionDraft)
-        );
+        assert_eq!(model.active_session, Some(ActiveSession::SessionDraft));
         assert!(model.sessions.is_empty());
 
         model.composer = format!("/resume {}", summary.session_id);
@@ -7355,11 +9311,11 @@ mod tests {
             .is_empty()
         );
         assert_eq!(
-            model.active_conversation,
-            Some(ActiveConversation::Session(existing.session_id))
+            model.active_session,
+            Some(ActiveSession::Existing(existing.session_id))
         );
 
-        model.active_conversation = Some(ActiveConversation::NewSessionDraft);
+        model.active_session = Some(ActiveSession::SessionDraft);
         model.sessions.clear();
         model.composer = "/tmp/file".into();
         assert_eq!(
@@ -7439,7 +9395,7 @@ mod tests {
         let (feedback_tx, feedback_rx) = std::sync::mpsc::channel();
         let (_progress_tx, progress_rx) = std::sync::mpsc::channel();
         let mut model = SessionUiModel {
-            active_conversation: Some(ActiveConversation::Session(current)),
+            active_session: Some(ActiveSession::Existing(current)),
             ..SessionUiModel::default()
         };
 
@@ -7525,8 +9481,8 @@ mod tests {
         );
         assert!(dispatched.is_empty());
         assert_eq!(
-            exact_model.active_conversation,
-            Some(ActiveConversation::Session(saved.session_id))
+            exact_model.active_session,
+            Some(ActiveSession::Existing(saved.session_id))
         );
 
         let mut picker_projection = ScriptedProjection {
@@ -7617,7 +9573,7 @@ mod tests {
             poll: SessionProjectionPoll::Empty,
         };
         let mut draft_model = SessionUiModel {
-            active_conversation: Some(ActiveConversation::NewSessionDraft),
+            active_session: Some(ActiveSession::SessionDraft),
             ..Default::default()
         };
         assert!(
@@ -7665,8 +9621,8 @@ mod tests {
             .is_empty()
         );
         assert_eq!(
-            startup_empty.active_conversation,
-            Some(ActiveConversation::NewSessionDraft)
+            startup_empty.active_session,
+            Some(ActiveSession::SessionDraft)
         );
 
         let mut empty = SessionUiModel::default();
@@ -7751,8 +9707,8 @@ mod tests {
             .is_empty()
         );
         assert_eq!(
-            materializing.active_conversation,
-            Some(ActiveConversation::NewSessionDraft)
+            materializing.active_session,
+            Some(ActiveSession::SessionDraft)
         );
         reduce(
             &mut materializing,
@@ -7762,8 +9718,8 @@ mod tests {
             },
         );
         assert_eq!(
-            materializing.active_conversation,
-            Some(ActiveConversation::Session(first.session_id))
+            materializing.active_session,
+            Some(ActiveSession::Existing(first.session_id))
         );
         assert!(materializing.pending_submission.is_none());
         assert!(
@@ -8116,7 +10072,7 @@ mod tests {
         session.turns.push(latte_core::SessionTurnSummary {
             turn_id,
             parent_turn_id: None,
-            ordinal: 3,
+            turn_ordinal: 3,
             status: SessionTurnStatus::Completed,
             turn_revision: 4,
             completed_at_ms: Some(4),
@@ -8197,7 +10153,7 @@ mod tests {
         session.turns.push(latte_core::SessionTurnSummary {
             turn_id,
             parent_turn_id: None,
-            ordinal: 1,
+            turn_ordinal: 1,
             status: SessionTurnStatus::Running,
             turn_revision: 2,
             completed_at_ms: None,
@@ -8420,7 +10376,7 @@ mod tests {
         complete.turns.push(latte_core::SessionTurnSummary {
             turn_id,
             parent_turn_id: None,
-            ordinal: 1,
+            turn_ordinal: 1,
             status: SessionTurnStatus::Completed,
             turn_revision: 2,
             completed_at_ms: Some(2),
@@ -8807,7 +10763,7 @@ mod tests {
         complete.turns.push(latte_core::SessionTurnSummary {
             turn_id,
             parent_turn_id: None,
-            ordinal: 1,
+            turn_ordinal: 1,
             status: SessionTurnStatus::Completed,
             turn_revision: 2,
             completed_at_ms: Some(2),
@@ -9127,10 +11083,13 @@ mod tests {
     fn snapshot_refresh_invalidates_stale_reconciliation_and_dispatches_one_queued_follow_up() {
         let mut model = SessionUiModel::default();
         let mut ready = snapshot(SessionLifecycle::Ready);
-        ready.revision = 9;
+        ready.session_revision = 9;
         let session_id = ready.session_id;
         model.sessions = vec![snapshot(SessionLifecycle::ReconciliationRequired)];
-        model.reconciliation_confirmation = Some((model.sessions[0].session_id, "stale".into()));
+        model.reconciliation_confirmation = Some((
+            model.sessions[0].session_id,
+            EffectId::new("stale").unwrap(),
+        ));
         model.queued_follow_up = Some("continue from durable state".into());
         model.pending_submission = Some(PendingSubmission {
             submission_id: 41,
@@ -9146,6 +11105,8 @@ mod tests {
                 submission_id: 41,
                 session_id,
                 expected_session_revision: 9,
+                expected_permission_mode: Some(latte_core::PermissionMode::Ask),
+                uncertain_queue_id: None,
                 prompt: "continue from durable state".into(),
             }]
         );
@@ -9163,11 +11124,12 @@ mod tests {
             Some(serde_json::json!({"status":"unknown","effect_id":"effect-current"})),
         ));
         let reconciling_id = reconciling.session_id;
-        model.reconciliation_confirmation = Some((reconciling_id, "effect-current".into()));
+        model.reconciliation_confirmation =
+            Some((reconciling_id, EffectId::new("effect-current").unwrap()));
         assert!(reduce(&mut model, SessionUiInput::Snapshot(vec![reconciling])).is_empty());
         assert_eq!(
             model.reconciliation_confirmation,
-            Some((reconciling_id, "effect-current".into()))
+            Some((reconciling_id, EffectId::new("effect-current").unwrap()))
         );
     }
 
@@ -9218,7 +11180,10 @@ mod tests {
         );
 
         model.connection = ConnectionState::Connected;
-        model.reconciliation_confirmation = Some((model.sessions[0].session_id, "effect".into()));
+        model.reconciliation_confirmation = Some((
+            model.sessions[0].session_id,
+            EffectId::new("effect").unwrap(),
+        ));
         assert!(
             reduce_key_at(
                 &mut model,
@@ -9229,7 +11194,10 @@ mod tests {
         );
         assert!(model.reconciliation_confirmation.is_none());
         assert!(model.status.contains("cancelled"));
-        model.reconciliation_confirmation = Some((model.sessions[0].session_id, "effect".into()));
+        model.reconciliation_confirmation = Some((
+            model.sessions[0].session_id,
+            EffectId::new("effect").unwrap(),
+        ));
         assert!(
             reduce_key_at(
                 &mut model,
@@ -9683,6 +11651,7 @@ mod tests {
             &mut lines,
             TranscriptKind::Completion,
             "completed response wraps",
+            None,
             12,
         );
         let completion = lines_text(&lines);
@@ -9697,7 +11666,7 @@ mod tests {
             (TranscriptKind::ToolCall, " · "),
             (TranscriptKind::ToolResult, " · "),
         ] {
-            render_message_lines(&mut lines, kind, "detail", 40);
+            render_message_lines(&mut lines, kind, "detail", None, 40);
             assert!(lines_text(&lines).contains(expected));
             lines.clear();
         }
@@ -9761,7 +11730,7 @@ mod tests {
         let mut reconciliation = reconciliation_model();
         reconciliation.reconciliation_confirmation = Some((
             reconciliation.sessions[0].session_id,
-            "effect-authoritative-matrix".into(),
+            EffectId::new("effect-authoritative-matrix").unwrap(),
         ));
         assert!(
             composer_meta(&reconciliation, VisualState::Reconciliation)
@@ -9811,7 +11780,7 @@ mod tests {
         let mut reconciliation = reconciliation_model();
         reconciliation.reconciliation_confirmation = Some((
             reconciliation.sessions[0].session_id,
-            "effect-authoritative-matrix".into(),
+            EffectId::new("effect-authoritative-matrix").unwrap(),
         ));
         assert!(rendered(&reconciliation, 120, 40).contains("Ctrl+A confirm failed"));
 
@@ -9922,7 +11891,7 @@ mod tests {
         session.turns.push(latte_core::SessionTurnSummary {
             turn_id,
             parent_turn_id: None,
-            ordinal: 1,
+            turn_ordinal: 1,
             status: SessionTurnStatus::Completed,
             turn_revision: 2,
             completed_at_ms: Some(2),
@@ -9967,7 +11936,7 @@ mod tests {
         session.turns.push(latte_core::SessionTurnSummary {
             turn_id,
             parent_turn_id: None,
-            ordinal: 1,
+            turn_ordinal: 1,
             status,
             turn_revision: 2,
             completed_at_ms: (status == SessionTurnStatus::Completed).then_some(2),
@@ -10002,7 +11971,7 @@ mod tests {
         session.turns.push(latte_core::SessionTurnSummary {
             turn_id,
             parent_turn_id: None,
-            ordinal: 1,
+            turn_ordinal: 1,
             status: if state == ActivityState::Waiting {
                 SessionTurnStatus::WaitingPermission
             } else {
@@ -10090,7 +12059,7 @@ mod tests {
         };
         let mut model = SessionUiModel::with_startup(startup);
 
-        assert!(model.draft_model.is_none());
+        assert!(model.pending_model_selection.is_none());
         assert_eq!(model.status, PROVIDER_SETUP_GUIDANCE);
         assert!(rendered(&model, 100, 32).contains(MODEL_NOT_CONFIGURED));
 
@@ -10118,7 +12087,7 @@ mod tests {
         session.turns.push(latte_core::SessionTurnSummary {
             turn_id,
             parent_turn_id: None,
-            ordinal: 1,
+            turn_ordinal: 1,
             status: SessionTurnStatus::Running,
             turn_revision: 2,
             completed_at_ms: None,
@@ -10422,7 +12391,7 @@ mod tests {
         );
         assert_eq!(
             model.reconciliation_hint,
-            Some((session.session_id, "effect-1".to_owned()))
+            Some((session.session_id, EffectId::new("effect-1").unwrap()))
         );
     }
 
@@ -10597,7 +12566,7 @@ mod tests {
         session.active_turn_id = None;
         let mut model = SessionUiModel {
             sessions: Vec::new(),
-            active_conversation: Some(ActiveConversation::Session(session.session_id)),
+            active_session: Some(ActiveSession::Existing(session.session_id)),
             pending_submission: Some(PendingSubmission {
                 submission_id: 1,
                 prompt: "queued prompt".into(),
@@ -10877,7 +12846,7 @@ mod tests {
         let ready = snapshot(SessionLifecycle::Ready);
         let mut model = SessionUiModel {
             sessions: vec![ready.clone()],
-            active_conversation: Some(ActiveConversation::Session(ready.session_id)),
+            active_session: Some(ActiveSession::Existing(ready.session_id)),
             ..Default::default()
         };
         let mut projection = ScriptedProjection {
@@ -10894,7 +12863,7 @@ mod tests {
 
         // Refresh of a fresh draft without pending work fails.
         let mut model = SessionUiModel {
-            active_conversation: Some(ActiveConversation::NewSessionDraft),
+            active_session: Some(ActiveSession::SessionDraft),
             ..Default::default()
         };
         let mut projection = ScriptedProjection {
@@ -11114,5 +13083,1691 @@ mod tests {
         ));
         let presentation = permission_presentation(&session, "effect-1", "do thing");
         assert_eq!(presentation.operation, "Repository operation");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn compact_and_cancel_slash_and_palette_flows_preserve_drafts_refresh_context_and_never_arm_exit()
+     {
+        let mut draft = SessionUiModel::with_startup(test_startup());
+        draft.composer = "/compact".into();
+        assert!(reduce(&mut draft, key(KeyCode::Enter, KeyModifiers::NONE)).is_empty());
+        assert_eq!(draft.composer, "/compact");
+        assert_eq!(
+            draft.command_notice.as_deref(),
+            Some("This command requires an open saved session")
+        );
+        assert!(rendered(&draft, 100, 30).contains("This command requires an open saved session"));
+
+        draft.composer = "/cancel".into();
+        assert!(reduce(&mut draft, key(KeyCode::Enter, KeyModifiers::NONE)).is_empty());
+        assert_eq!(draft.composer, "/cancel");
+        assert_eq!(
+            draft.command_notice.as_deref(),
+            Some("No active turn to cancel")
+        );
+
+        draft.composer = "/compact extra".into();
+        assert!(reduce(&mut draft, key(KeyCode::Enter, KeyModifiers::NONE)).is_empty());
+        assert_eq!(draft.composer, "/compact extra");
+        assert_eq!(
+            draft.command_notice.as_deref(),
+            Some("/compact does not accept arguments")
+        );
+
+        // Tab completes non-argument vs argument commands cleanly and clears notice.
+        draft.composer = "/co".into();
+        assert!(reduce(&mut draft, key(KeyCode::Tab, KeyModifiers::NONE)).is_empty());
+        assert_eq!(draft.composer, "/compact");
+        assert!(draft.command_notice.is_none());
+        draft.composer = "/ren".into();
+        assert!(reduce(&mut draft, key(KeyCode::Tab, KeyModifiers::NONE)).is_empty());
+        assert_eq!(draft.composer, "/rename ");
+
+        // Ready session: `/compact` dispatches `CompactSession`, locks submission,
+        // and `Compaction` feedback refreshes both snapshot and context meter while
+        // preserving the notice on same-session reload.
+        let ready = snapshot(SessionLifecycle::Ready);
+        let session_id = ready.session_id;
+        let mut model = SessionUiModel::with_startup(test_startup());
+        reduce(
+            &mut model,
+            SessionUiInput::SessionOpened(Box::new(ready.clone())),
+        );
+
+        // Selecting `/rename` (Required argument) from popup or palette completes into composer.
+        model.composer = "/ren".into();
+        assert!(reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE)).is_empty());
+        assert_eq!(model.composer, "/rename ");
+        assert_eq!(
+            model.command_notice.as_deref(),
+            Some("/rename requires an argument")
+        );
+
+        model.composer.clear();
+        model.command_palette = true;
+        model.command_index = 7; // Rename
+        assert!(reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE)).is_empty());
+        assert_eq!(model.composer, "/rename ");
+
+        // Windowed palette scrolls cleanly to Compact (9) and Cancel (10) on 80x24.
+        model.composer.clear();
+        model.command_palette = true;
+        model.command_index = 9;
+        let palette_compact = rendered(&model, 80, 24);
+        assert!(palette_compact.contains("Compact conversation history"));
+        model.command_index = 10;
+        let palette_cancel = rendered(&model, 80, 24);
+        assert!(palette_cancel.contains("Cancel the active turn"));
+        assert!(palette_cancel.contains("No active turn to cancel"));
+        assert!(reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE)).is_empty());
+        assert_eq!(
+            model.command_notice.as_deref(),
+            Some("No active turn to cancel")
+        );
+
+        // Execute `/compact` via composer.
+        model.composer = "/compact".into();
+        assert_eq!(
+            reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE)),
+            vec![SessionUiAction::CompactSession { session_id }]
+        );
+        assert!(model.composer.is_empty());
+        assert_eq!(model.pending_compaction, Some(session_id));
+        assert_eq!(
+            model.command_notice.as_deref(),
+            Some("Compacting conversation history…")
+        );
+
+        // Prompt submission is blocked while compaction is in flight.
+        model.composer = "wait for me".into();
+        assert!(reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE)).is_empty());
+        assert_eq!(model.composer, "wait for me");
+        assert_eq!(
+            model.command_notice.as_deref(),
+            Some("Wait for compaction to finish before submitting")
+        );
+
+        let (feedback_tx, feedback_rx) = std::sync::mpsc::channel();
+        let (_progress_tx, progress_rx) = std::sync::mpsc::channel();
+        feedback_tx
+            .send(SessionUiFeedback::compaction(Ok(
+                "Compacted (light) · session revision 2".into(),
+            )))
+            .unwrap();
+        let (changed, actions) = drain_runtime_updates(&mut model, &feedback_rx, &progress_rx);
+        assert!(changed);
+        assert_eq!(actions, vec![SessionUiAction::RefreshSnapshots]);
+        assert!(model.pending_compaction.is_none());
+        assert_eq!(
+            model.command_notice.as_deref(),
+            Some("Compacted (light) · session revision 2")
+        );
+        // Same-session reload preserves notice; narrow and medium viewports render it.
+        let mut compacted_snapshot = ready.clone();
+        compacted_snapshot.session_revision = 2;
+        reduce(
+            &mut model,
+            SessionUiInput::SessionOpened(Box::new(compacted_snapshot)),
+        );
+        assert_eq!(
+            model.command_notice.as_deref(),
+            Some("Compacted (light) · session revision 2")
+        );
+        assert!(rendered(&model, 80, 24).contains("Compacted (light) · session revision 2"));
+        assert!(rendered(&model, 60, 24).contains("Compacted (light)"));
+
+        // Compaction error path also clears `pending_compaction` and refreshes.
+        model.pending_compaction = Some(session_id);
+        feedback_tx
+            .send(SessionUiFeedback::compaction(Err("conflict".into())))
+            .unwrap();
+        let (_, err_actions) = drain_runtime_updates(&mut model, &feedback_rx, &progress_rx);
+        assert_eq!(err_actions, vec![SessionUiAction::RefreshSnapshots]);
+        assert!(model.pending_compaction.is_none());
+        assert_eq!(
+            model.command_notice.as_deref(),
+            Some("Compaction failed: conflict")
+        );
+
+        // Editing clears `command_notice`.
+        reduce(&mut model, key(KeyCode::Backspace, KeyModifiers::NONE));
+        assert!(model.command_notice.is_none());
+
+        // Running session: `/cancel` works even when a follow-up is queued, and
+        // never arms `ctrl_c_exit_armed_until`.
+        let running = running_snapshot();
+        let running_id = running.session_id;
+        let mut active = SessionUiModel::with_startup(test_startup());
+        reduce(
+            &mut active,
+            SessionUiInput::SessionOpened(Box::new(running)),
+        );
+        active.queued_follow_up = Some("queued".into());
+        active.pending_submission = Some(PendingSubmission {
+            submission_id: 7,
+            prompt: "queued".into(),
+            session_id: Some(running_id),
+            after_sequence: 1,
+        });
+        active.composer = "/cancel".into();
+        assert_eq!(
+            reduce(&mut active, key(KeyCode::Enter, KeyModifiers::NONE)),
+            vec![SessionUiAction::Cancel {
+                session_id: running_id
+            }]
+        );
+        assert!(active.ctrl_c_exit_armed_until.is_none());
+        assert_eq!(
+            active.command_notice.as_deref(),
+            Some("Cancelling active turn…")
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn waiting_input_closes_and_hides_overlays_and_batch4_renders_denied_cancelled_and_failed_ready()
+     {
+        let ids = SystemIdSource::default();
+        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+
+        // WaitingInput suppresses command_palette, help, session_picker, and model_picker.
+        let mut waiting = snapshot(SessionLifecycle::WaitingInput);
+        waiting.active_turn_id = Some(turn_id);
+        waiting.pending = Some(SessionPendingRequest::Input {
+            turn_id,
+            request_id: "req-1".into(),
+            prompt: "enter name".into(),
+            expected_turn_revision: 2,
+        });
+        let mut model = SessionUiModel::with_startup(test_startup());
+        model.active_session = Some(ActiveSession::Existing(waiting.session_id));
+        model.command_palette = true;
+        model.help = true;
+        model.session_picker = true;
+        open_model_picker(&mut model);
+        model.command_palette = true;
+        model.help = true;
+        model.session_picker = true;
+        reduce(&mut model, SessionUiInput::Snapshot(vec![waiting]));
+        assert!(!model.command_palette);
+        assert!(!model.help);
+        assert!(!model.session_picker);
+        assert!(model.model_picker.is_none());
+
+        // PermissionDenied on a Ready session renders distinct header, footer, heading, and card.
+        let mut denied = snapshot(SessionLifecycle::Ready);
+        denied.latest_turn_id = Some(turn_id);
+        denied.turns.push(SessionTurnSummary {
+            turn_id,
+            parent_turn_id: None,
+            turn_ordinal: 1,
+            status: SessionTurnStatus::Failed,
+            turn_revision: 2,
+            completed_at_ms: Some(2),
+            failure_code: Some(FailureCode::PermissionDenied),
+        });
+        denied.transcript.entries.push(transcript_entry(
+            &ids,
+            2,
+            Some(turn_id),
+            TranscriptKind::Failure,
+            "permission denied",
+            Some(serde_json::json!({ "status": "denied" })),
+        ));
+        let denied_model = SessionUiModel {
+            sessions: vec![denied],
+            ..Default::default()
+        };
+        let denied_screen = rendered(&denied_model, 110, 28);
+        assert!(denied_screen.contains("Permission denied · ready"));
+        assert!(denied_screen.contains("Turn 1 · Permission denied"));
+        assert!(denied_screen.contains("! Permission denied · permission denied"));
+
+        // Cancelled turn on a Failed session renders Cancelled across header, footer, heading, and card.
+        let mut cancelled = snapshot(SessionLifecycle::Failed);
+        cancelled.latest_turn_id = Some(turn_id);
+        cancelled.turns.push(SessionTurnSummary {
+            turn_id,
+            parent_turn_id: None,
+            turn_ordinal: 1,
+            status: SessionTurnStatus::Failed,
+            turn_revision: 2,
+            completed_at_ms: Some(2),
+            failure_code: Some(FailureCode::Cancelled),
+        });
+        cancelled.transcript.entries.push(transcript_entry(
+            &ids,
+            2,
+            Some(turn_id),
+            TranscriptKind::Failure,
+            "run cancelled while waiting",
+            Some(serde_json::json!({ "code": "cancelled", "retryability": "terminal" })),
+        ));
+        let cancelled_model = SessionUiModel {
+            sessions: vec![cancelled],
+            ..Default::default()
+        };
+        let cancelled_screen = rendered(&cancelled_model, 110, 28);
+        assert!(cancelled_screen.contains("Cancelled · m"));
+        assert!(cancelled_screen.contains("Turn 1 · Cancelled"));
+        assert!(cancelled_screen.contains("! Cancelled · run cancelled while waiting"));
+
+        // Retryably failed turn on a Ready session renders `Last turn failed · ready` while keeping `! Failed ·`.
+        let mut retryable = snapshot(SessionLifecycle::Ready);
+        retryable.latest_turn_id = Some(turn_id);
+        retryable.turns.push(SessionTurnSummary {
+            turn_id,
+            parent_turn_id: None,
+            turn_ordinal: 1,
+            status: SessionTurnStatus::Failed,
+            turn_revision: 2,
+            completed_at_ms: Some(2),
+            failure_code: Some(FailureCode::RuntimeFailed),
+        });
+        retryable.transcript.entries.push(transcript_entry(
+            &ids,
+            2,
+            Some(turn_id),
+            TranscriptKind::Failure,
+            "provider timeout",
+            Some(serde_json::json!({ "code": "runtime_failed", "retryability": "retryable" })),
+        ));
+        let retryable_model = SessionUiModel {
+            sessions: vec![retryable],
+            ..Default::default()
+        };
+        let retryable_screen = rendered(&retryable_model, 110, 28);
+        assert!(retryable_screen.contains("Last turn failed · ready"));
+        assert!(retryable_screen.contains("! Failed · provider timeout"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cursor_editor_universal_newlines_permission_modes_diff_cards_and_long_messages_work() {
+        let mut model = SessionUiModel::default();
+        // Type "ac", move Left, insert 'b' -> "abc", Home -> '>', Ctrl+E -> '!', Ctrl+W -> deletes word.
+        reduce(&mut model, key(KeyCode::Char('a'), KeyModifiers::NONE));
+        reduce(&mut model, key(KeyCode::Char('c'), KeyModifiers::NONE));
+        reduce(&mut model, key(KeyCode::Left, KeyModifiers::NONE));
+        reduce(&mut model, key(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert_eq!(model.composer, "abc");
+        reduce(&mut model, key(KeyCode::Home, KeyModifiers::NONE));
+        reduce(&mut model, key(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(model.composer, "bc");
+        reduce(&mut model, key(KeyCode::End, KeyModifiers::NONE));
+        // Ctrl+J and Alt+Enter both insert newlines across terminals.
+        reduce(&mut model, key(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        reduce(&mut model, key(KeyCode::Char('x'), KeyModifiers::NONE));
+        reduce(&mut model, key(KeyCode::Enter, KeyModifiers::ALT));
+        reduce(&mut model, key(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert_eq!(model.composer, "bc\nx\ny");
+        // Vertical cursor movement across lines, then Ctrl+U deletes to line start.
+        reduce(&mut model, key(KeyCode::Up, KeyModifiers::NONE));
+        reduce(&mut model, key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(model.composer, "bc\n\ny");
+
+        // Submit records history; Up/Down recalls history and restores draft.
+        let _ = reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE));
+        model.pending_submission = None;
+        reduce(&mut model, key(KeyCode::Char('d'), KeyModifiers::NONE));
+        reduce(&mut model, key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(model.composer, "bc\n\ny");
+        reduce(&mut model, key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(model.composer, "d");
+        reduce(&mut model, key(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(model.composer, "");
+
+        // Shift+Tab cycles permission modes; `/mode full-auto` sets explicitly.
+        assert_eq!(
+            reduce(&mut model, key(KeyCode::BackTab, KeyModifiers::SHIFT)),
+            vec![SessionUiAction::SetPermissionMode {
+                change_id: 1,
+                session_id: None,
+                expected_permission_mode_version: None,
+                mode: latte_core::PermissionMode::AutoEdit,
+            }]
+        );
+        model.composer = "/mode full-auto".into();
+        assert_eq!(
+            reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE)),
+            vec![SessionUiAction::SetPermissionMode {
+                change_id: 2,
+                session_id: None,
+                expected_permission_mode_version: None,
+                mode: latte_core::PermissionMode::FullAuto,
+            }]
+        );
+
+        // Permission card renders unified diff preview and supports `y`, `a`, `n`.
+        let ids = SystemIdSource::default();
+        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+        let mut perm_session = snapshot(SessionLifecycle::WaitingPermission);
+        perm_session.pending = Some(SessionPendingRequest::Permission {
+            turn_id,
+            request_id: "perm-edit-diff".into(),
+            description: "Edit src/lib.rs (replace one match; 6 bytes → 6 bytes)".into(),
+            expected_turn_revision: 2,
+        });
+        perm_session.transcript.entries.push(transcript_entry(
+            &ids,
+            2,
+            Some(turn_id),
+            TranscriptKind::ToolCall,
+            "Edit src/lib.rs",
+            Some(serde_json::json!({
+                "descriptor": {
+                    "effect_id": "perm-edit-diff",
+                    "name": "edit_file",
+                    "input": {
+                        "path": "src/lib.rs",
+                        "before": "old_fn()",
+                        "after": "new_fn()",
+                    }
+                }
+            })),
+        ));
+        let mut perm_model = SessionUiModel {
+            sessions: vec![perm_session.clone()],
+            size: (110, 32),
+            ..Default::default()
+        };
+        let screen = rendered(&perm_model, 110, 32);
+        assert!(screen.contains("- old_fn()"));
+        assert!(screen.contains("+ new_fn()"));
+        reduce(&mut perm_model, SessionUiInput::FrameRendered);
+        assert_eq!(
+            reduce(&mut perm_model, key(KeyCode::Char('a'), KeyModifiers::NONE)),
+            vec![
+                SessionUiAction::SetPermissionMode {
+                    change_id: 1,
+                    session_id: Some(perm_session.session_id),
+                    expected_permission_mode_version: Some(0),
+                    mode: latte_core::PermissionMode::AutoEdit,
+                },
+                SessionUiAction::ResolvePermission {
+                    session_id: perm_session.session_id,
+                    request_id: "perm-edit-diff".into(),
+                    allow: true,
+                },
+            ]
+        );
+        assert_eq!(
+            reduce(&mut perm_model, key(KeyCode::Char('n'), KeyModifiers::NONE)),
+            vec![SessionUiAction::ResolvePermission {
+                session_id: perm_session.session_id,
+                request_id: "perm-edit-diff".into(),
+                allow: false,
+            }]
+        );
+
+        // Long (>2 KiB) assistant message is preserved in full without 2 KiB truncation.
+        let mut long_session = snapshot(SessionLifecycle::Ready);
+        let long_text = format!("{}TAIL_MARKER_4096", "a".repeat(3_500));
+        long_session.transcript.entries.push(transcript_entry(
+            &ids,
+            3,
+            Some(turn_id),
+            TranscriptKind::Assistant,
+            &long_text,
+            None,
+        ));
+        let projected = project_transcript(&long_session);
+        let rendered_items = format!("{projected:?}");
+        assert!(rendered_items.contains("TAIL_MARKER_4096"));
+
+        // SubmissionResult::Err preserves redacted server reason when restored.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (_ptx, prx) = std::sync::mpsc::channel();
+        let mut err_model = SessionUiModel {
+            composer: "Hi".into(),
+            ..Default::default()
+        };
+        let _ = reduce(&mut err_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        tx.send(SessionUiFeedback::submission(
+            1,
+            Err("500 Internal Server Error: workspace failure".into()),
+        ))
+        .unwrap();
+        let (_, actions) = drain_runtime_updates(&mut err_model, &rx, &prx);
+        assert_eq!(actions, vec![SessionUiAction::RefreshSnapshots]);
+        reduce(&mut err_model, SessionUiInput::Snapshot(vec![]));
+        assert!(
+            err_model
+                .submission_error
+                .as_deref()
+                .unwrap()
+                .contains("500 Internal Server Error")
+        );
+
+        // Per-session permission_mode synchronization across session switch + error rollback (#11).
+        let mut sess_a = snapshot(SessionLifecycle::Ready);
+        sess_a.permission_mode = latte_core::PermissionMode::FullAuto;
+        let mut sess_b = snapshot(SessionLifecycle::Ready);
+        sess_b.permission_mode = latte_core::PermissionMode::Ask;
+        let mut mode_model = SessionUiModel::default();
+        reduce(
+            &mut mode_model,
+            SessionUiInput::Snapshot(vec![sess_a.clone(), sess_b.clone()]),
+        );
+        assert_eq!(
+            mode_model.permission_mode,
+            latte_core::PermissionMode::FullAuto
+        );
+
+        // Select session B (Ask) -> status bar reflects Ask!
+        mode_model.selected = 1;
+        sync_selected_permission_mode(&mut mode_model);
+        assert_eq!(mode_model.permission_mode, latte_core::PermissionMode::Ask);
+        assert!(rendered(&mode_model, 110, 28).contains("Ask"));
+
+        // Switch back to session A (FullAuto) -> status bar reflects Full-auto, NOT stale Ask!
+        mode_model.selected = 0;
+        sync_selected_permission_mode(&mut mode_model);
+        assert_eq!(
+            mode_model.permission_mode,
+            latte_core::PermissionMode::FullAuto
+        );
+        assert!(rendered(&mode_model, 110, 28).contains("Full-auto"));
+
+        // Select session B (Ask), press Shift+Tab -> optimistic AutoEdit; server error rolls back to Ask!
+        mode_model.selected = 1;
+        sync_selected_permission_mode(&mut mode_model);
+        let shift_tab_actions = reduce(&mut mode_model, key(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(
+            shift_tab_actions,
+            vec![SessionUiAction::SetPermissionMode {
+                change_id: 1,
+                session_id: Some(sess_b.session_id),
+                expected_permission_mode_version: Some(0),
+                mode: latte_core::PermissionMode::AutoEdit,
+            }]
+        );
+        assert_eq!(
+            mode_model.permission_mode,
+            latte_core::PermissionMode::AutoEdit
+        );
+        tx.send(SessionUiFeedback::permission_mode(
+            1,
+            sess_b.session_id,
+            latte_core::PermissionMode::AutoEdit,
+            Err("permission mode RPC failed".into()),
+        ))
+        .unwrap();
+        let _ = drain_runtime_updates(&mut mode_model, &rx, &prx);
+        assert_eq!(
+            mode_model.permission_mode,
+            latte_core::PermissionMode::Ask,
+            "failed SetPermissionMode must roll back to session's authoritative mode"
+        );
+        assert!(
+            mode_model
+                .command_notice
+                .as_deref()
+                .unwrap()
+                .contains("permission mode RPC failed")
+        );
+
+        // Out-of-order generation guard: rapid Ask -> AutoEdit (id=2, slow fail) -> FullAuto (id=3, fast ok)
+        // must keep FullAuto when stale id=2 fails or completes out of order!
+        let _ = reduce(&mut mode_model, key(KeyCode::BackTab, KeyModifiers::SHIFT)); // id=2 -> AutoEdit
+        let second = reduce(&mut mode_model, key(KeyCode::BackTab, KeyModifiers::SHIFT)); // id=3 -> FullAuto
+        assert_eq!(
+            second,
+            vec![SessionUiAction::SetPermissionMode {
+                change_id: 3,
+                session_id: Some(sess_b.session_id),
+                expected_permission_mode_version: Some(0),
+                mode: latte_core::PermissionMode::FullAuto,
+            }]
+        );
+        // Case 1: stale error (id=2) arrives while id=3 is still in flight -> ignored!
+        tx.send(SessionUiFeedback::permission_mode(
+            2,
+            sess_b.session_id,
+            latte_core::PermissionMode::AutoEdit,
+            Err("stale timeout".into()),
+        ))
+        .unwrap();
+        let (_, stale_in_flight_actions) = drain_runtime_updates(&mut mode_model, &rx, &prx);
+        assert!(stale_in_flight_actions.is_empty());
+        assert_eq!(
+            mode_model.permission_mode,
+            latte_core::PermissionMode::FullAuto
+        );
+        // Case 2: id=3 succeeds -> settles on FullAuto, then late error/completion from id=2 is ignored!
+        tx.send(SessionUiFeedback::permission_mode(
+            3,
+            sess_b.session_id,
+            latte_core::PermissionMode::FullAuto,
+            Ok(1),
+        ))
+        .unwrap();
+        tx.send(SessionUiFeedback::permission_mode(
+            2,
+            sess_b.session_id,
+            latte_core::PermissionMode::AutoEdit,
+            Err("late stale error".into()),
+        ))
+        .unwrap();
+        let _ = drain_runtime_updates(&mut mode_model, &rx, &prx);
+        assert_eq!(
+            mode_model.permission_mode,
+            latte_core::PermissionMode::FullAuto,
+            "stale generation error must never revert UI to Ask while server holds FullAuto"
+        );
+        // Case 3: Ask/FullAuto -> Ask (id=4, ok) -> AutoEdit (id=5, fail): rollback uses id=4's Ask!
+        let _ = reduce(&mut mode_model, key(KeyCode::BackTab, KeyModifiers::SHIFT)); // id=4 -> Ask
+        let _ = reduce(&mut mode_model, key(KeyCode::BackTab, KeyModifiers::SHIFT)); // id=5 -> AutoEdit
+        tx.send(SessionUiFeedback::permission_mode(
+            4,
+            sess_b.session_id,
+            latte_core::PermissionMode::Ask,
+            Ok(2),
+        ))
+        .unwrap();
+        tx.send(SessionUiFeedback::permission_mode(
+            5,
+            sess_b.session_id,
+            latte_core::PermissionMode::AutoEdit,
+            Err("id=5 rejected".into()),
+        ))
+        .unwrap();
+        let _ = drain_runtime_updates(&mut mode_model, &rx, &prx);
+        assert_eq!(
+            mode_model.permission_mode,
+            latte_core::PermissionMode::Ask,
+            "earlier settled generation updates rollback baseline for subsequent failure"
+        );
+
+        // Case 4: Downgrade gating — switching FullAuto -> Ask and immediately pressing Enter
+        // holds the prompt until the server confirms Ask, and aborts + restores on failure!
+        sess_a.permission_mode_version = 7;
+        let mut gate_model = SessionUiModel::default();
+        reduce(
+            &mut gate_model,
+            SessionUiInput::Snapshot(vec![sess_a.clone()]),
+        );
+        gate_model.composer = "/mode ask".into();
+        let downgrade = reduce(&mut gate_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            downgrade,
+            vec![SessionUiAction::SetPermissionMode {
+                change_id: 1,
+                session_id: Some(sess_a.session_id),
+                expected_permission_mode_version: Some(7),
+                mode: latte_core::PermissionMode::Ask,
+            }]
+        );
+        assert!(
+            gate_model
+                .command_notice
+                .as_deref()
+                .unwrap()
+                .contains("Updating permission mode to Ask"),
+            "must not claim mode is already set before server confirmation"
+        );
+        gate_model.composer = "run sensitive task".into();
+        let held = reduce(&mut gate_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            held.is_empty(),
+            "prompt submitted while downgrade is pending must be held until server confirmation"
+        );
+        assert!(gate_model.composer.is_empty());
+
+        // 4a: When the downgrade FAILS, the prompt is NEVER sent and is restored to composer!
+        let mut fail_model = gate_model.clone();
+        let fail_actions = reduce(
+            &mut fail_model,
+            SessionUiInput::PermissionModeError {
+                change_id: 1,
+                session_id: sess_a.session_id,
+                error: "409 stale permission mode update".into(),
+            },
+        );
+        assert_eq!(fail_actions, vec![SessionUiAction::RefreshSnapshots]);
+        assert_eq!(
+            fail_model.permission_mode,
+            latte_core::PermissionMode::FullAuto
+        );
+        assert_eq!(fail_model.composer, "run sensitive task");
+        assert!(fail_model.pending_submission.is_none());
+
+        // 4b: When the downgrade SUCCEEDS, the held prompt dispatches immediately under Ask!
+        let ok_actions = reduce(
+            &mut gate_model,
+            SessionUiInput::PermissionModeCompleted {
+                change_id: 1,
+                session_id: sess_a.session_id,
+                mode: latte_core::PermissionMode::Ask,
+                permission_mode_version: 8,
+            },
+        );
+        assert_eq!(
+            ok_actions,
+            vec![SessionUiAction::FollowUp {
+                submission_id: 1,
+                session_id: sess_a.session_id,
+                expected_session_revision: sess_a.session_revision,
+                expected_permission_mode: Some(latte_core::PermissionMode::Ask),
+                uncertain_queue_id: None,
+                prompt: "run sensitive task".into(),
+            }]
+        );
+
+        // 5: Queued follow-up submitted while Running under Ask is restored for confirmation
+        //    if another client switches the session to FullAuto before the turn finishes!
+        let mut run_sess = running_snapshot();
+        run_sess.permission_mode = latte_core::PermissionMode::Ask;
+        let mut q_model = SessionUiModel::default();
+        reduce(
+            &mut q_model,
+            SessionUiInput::Snapshot(vec![run_sess.clone()]),
+        );
+        q_model.composer = "queued under ask".into();
+        let q_actions = reduce(&mut q_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        let [
+            SessionUiAction::QueueFollowUp {
+                submission_id: 1,
+                ref queue_id,
+                session_id: got_sid,
+                expected_permission_mode: Some(latte_core::PermissionMode::Ask),
+                ref prompt,
+            },
+        ] = q_actions[..]
+        else {
+            panic!("expected QueueFollowUp action: {q_actions:?}");
+        };
+        assert_eq!(got_sid, run_sess.session_id);
+        assert_eq!(prompt, "queued under ask");
+        assert!(queue_id.starts_with("tui-q-"));
+        reduce(
+            &mut q_model,
+            SessionUiInput::QueueAccepted {
+                submission_id: 1,
+                queue_id: Some("q-1".into()),
+            },
+        );
+        reduce(
+            &mut q_model,
+            SessionUiInput::SubmissionCompleted { submission_id: 1 },
+        );
+        assert!(rendered(&q_model, 110, 28).contains("Follow-up queued"));
+        reduce(
+            &mut q_model,
+            SessionUiInput::QueueStatus {
+                session_id: run_sess.session_id,
+                queue_id: "q-1".into(),
+                status: QueuedFollowUpStatus::Rejected {
+                    expected_permission_mode: latte_core::PermissionMode::Ask,
+                    actual_permission_mode: latte_core::PermissionMode::FullAuto,
+                },
+            },
+        );
+        assert_eq!(q_model.composer, "queued under ask");
+        assert!(q_model.pending_submission.is_none());
+        assert_eq!(
+            q_model.command_notice.as_deref(),
+            Some(
+                "Permission mode changed to Full-auto mode; queued prompt restored for confirmation"
+            )
+        );
+
+        // 6: Late permission-mode receipt (`Ask / v1`) arriving AFTER TUI has already
+        //    observed a newer server snapshot (`FullAuto / v2`) settles the local pending
+        //    switch without regressing `session.{permission_mode, permission_mode_version}`
+        //    or dispatching a gated submission under the wrong mode!
+        let mut late_sess = snapshot(SessionLifecycle::Ready);
+        late_sess.permission_mode = latte_core::PermissionMode::AutoEdit;
+        late_sess.permission_mode_version = 0;
+        let mut late_model = SessionUiModel::default();
+        reduce(
+            &mut late_model,
+            SessionUiInput::Snapshot(vec![late_sess.clone()]),
+        );
+        late_model.composer = "/mode ask".into();
+        let ask_actions = reduce(&mut late_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            ask_actions,
+            vec![SessionUiAction::SetPermissionMode {
+                change_id: 1,
+                session_id: Some(late_sess.session_id),
+                expected_permission_mode_version: Some(0),
+                mode: latte_core::PermissionMode::Ask,
+            }]
+        );
+        // Hold a gated prompt expecting `Ask`.
+        late_model.composer = "must stay ask".into();
+        assert!(reduce(&mut late_model, key(KeyCode::Enter, KeyModifiers::NONE)).is_empty());
+
+        // First: SSE snapshot arrives with another client's newer `FullAuto / v2`!
+        let mut newer_snap = late_sess.clone();
+        newer_snap.permission_mode = latte_core::PermissionMode::FullAuto;
+        newer_snap.permission_mode_version = 2;
+        reduce(&mut late_model, SessionUiInput::Snapshot(vec![newer_snap]));
+
+        // Second: our earlier transaction's `Ask / v1` receipt arrives late!
+        tx.send(SessionUiFeedback::permission_mode(
+            1,
+            late_sess.session_id,
+            latte_core::PermissionMode::Ask,
+            Ok(1),
+        ))
+        .unwrap();
+        let (_, late_actions) = drain_runtime_updates(&mut late_model, &rx, &prx);
+        assert!(
+            late_actions.is_empty(),
+            "superseded v1 receipt must not dispatch gated prompt under FullAuto: {late_actions:?}"
+        );
+        assert!(late_model.pending_permission_mode.is_none());
+        assert_eq!(
+            late_model.permission_mode,
+            latte_core::PermissionMode::FullAuto,
+            "late v1 receipt must not regress displayed FullAuto mode"
+        );
+        assert_eq!(
+            late_model.sessions[0].permission_mode,
+            latte_core::PermissionMode::FullAuto
+        );
+        assert_eq!(
+            late_model.sessions[0].permission_mode_version, 2,
+            "late v1 receipt must preserve known v2 session version"
+        );
+        assert_eq!(late_model.composer, "must stay ask");
+        assert!(
+            late_model
+                .command_notice
+                .as_deref()
+                .unwrap()
+                .contains("Full-auto mode; prompt restored for confirmation")
+        );
+        // Subsequent mode switch uses `expected_permission_mode_version: Some(2)`, not `Some(1)`!
+        late_model.composer.clear();
+        let next_switch = reduce(&mut late_model, key(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(
+            next_switch,
+            vec![SessionUiAction::SetPermissionMode {
+                change_id: 2,
+                session_id: Some(late_sess.session_id),
+                expected_permission_mode_version: Some(2),
+                mode: latte_core::PermissionMode::Ask,
+            }]
+        );
+
+        // 7: Per-item `QueueAccepted` + `QueueStatus` restores only the rejected item
+        //    even when the session is still `Running` (tail item B executing) or mode flipped
+        //    `Ask -> FullAuto -> Ask`, and works in both arrival orders (`Accepted -> Rejected`
+        //    and `Rejected -> Accepted`).
+        let mut multi_run = running_snapshot();
+        multi_run.permission_mode = latte_core::PermissionMode::Ask;
+        let mut reject_model = SessionUiModel::default();
+        reduce(
+            &mut reject_model,
+            SessionUiInput::Snapshot(vec![multi_run.clone()]),
+        );
+        reject_model.composer = "item A queued in ask".into();
+        let _ = reduce(&mut reject_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        tx.send(SessionUiFeedback::queue_accepted(
+            1,
+            Some("q-item-a".into()),
+        ))
+        .unwrap();
+        let _ = drain_runtime_updates(&mut reject_model, &rx, &prx);
+        // Snapshot reload while `q-item-a` is still pending triggers a targeted status check.
+        let check_acts = reduce(
+            &mut reject_model,
+            SessionUiInput::Snapshot(vec![multi_run.clone()]),
+        );
+        assert_eq!(
+            check_acts,
+            vec![SessionUiAction::CheckQueuedFollowUp {
+                session_id: multi_run.session_id,
+                queue_id: "q-item-a".into(),
+                include_queued: false,
+            }]
+        );
+        // Unrelated queue_id rejection (e.g. another client's item) does NOT touch item A!
+        tx.send(SessionUiFeedback::queue_status(
+            multi_run.session_id,
+            "q-other-client".into(),
+            QueuedFollowUpStatus::Rejected {
+                expected_permission_mode: latte_core::PermissionMode::Ask,
+                actual_permission_mode: latte_core::PermissionMode::FullAuto,
+            },
+        ))
+        .unwrap();
+        let _ = drain_runtime_updates(&mut reject_model, &rx, &prx);
+        assert!(reject_model.pending_submission.is_some());
+        // Matching `q-item-a` rejection restores item A immediately while B keeps the session Running!
+        tx.send(SessionUiFeedback::queue_status(
+            multi_run.session_id,
+            "q-item-a".into(),
+            QueuedFollowUpStatus::Rejected {
+                expected_permission_mode: latte_core::PermissionMode::Ask,
+                actual_permission_mode: latte_core::PermissionMode::FullAuto,
+            },
+        ))
+        .unwrap();
+        let _ = drain_runtime_updates(&mut reject_model, &rx, &prx);
+        assert!(reject_model.pending_submission.is_none());
+        assert_eq!(reject_model.composer, "item A queued in ask");
+        assert_eq!(
+            reject_model.command_notice.as_deref(),
+            Some(
+                "Permission mode changed to Full-auto mode; queued prompt restored for confirmation"
+            )
+        );
+
+        // Reverse arrival (`QueueStatus` from SSE before HTTP `QueueAccepted` settles):
+        // `QueueAccepted` immediately dispatches `CheckQueuedFollowUp` so the client queries
+        // the server's durable status record and restores the prompt.
+        reject_model.composer = "item A early sse".into();
+        let _ = reduce(&mut reject_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        tx.send(SessionUiFeedback::queue_status(
+            multi_run.session_id,
+            "q-early".into(),
+            QueuedFollowUpStatus::Rejected {
+                expected_permission_mode: latte_core::PermissionMode::Ask,
+                actual_permission_mode: latte_core::PermissionMode::AutoEdit,
+            },
+        ))
+        .unwrap();
+        tx.send(SessionUiFeedback::queue_accepted(2, Some("q-early".into())))
+            .unwrap();
+        let (_, early_check_acts) = drain_runtime_updates(&mut reject_model, &rx, &prx);
+        assert_eq!(
+            early_check_acts,
+            vec![SessionUiAction::CheckQueuedFollowUp {
+                session_id: multi_run.session_id,
+                queue_id: "q-early".into(),
+                include_queued: false,
+            }]
+        );
+        tx.send(SessionUiFeedback::queue_status(
+            multi_run.session_id,
+            "q-early".into(),
+            QueuedFollowUpStatus::Rejected {
+                expected_permission_mode: latte_core::PermissionMode::Ask,
+                actual_permission_mode: latte_core::PermissionMode::AutoEdit,
+            },
+        ))
+        .unwrap();
+        let _ = drain_runtime_updates(&mut reject_model, &rx, &prx);
+        assert!(reject_model.pending_submission.is_none());
+        assert_eq!(reject_model.composer, "item A early sse");
+
+        // 8: Two clients queue identical UTF-8 text; Client A succeeds (`Dispatched { turn_a }`)
+        //    while Client B is later rejected (`Rejected`). B must NOT clear its pending submission
+        //    when A's user card arrives, and ONLY B restores its prompt to the composer!
+        let mut model_a = SessionUiModel::default();
+        let mut model_b = SessionUiModel::default();
+        reduce(
+            &mut model_a,
+            SessionUiInput::Snapshot(vec![multi_run.clone()]),
+        );
+        reduce(
+            &mut model_b,
+            SessionUiInput::Snapshot(vec![multi_run.clone()]),
+        );
+        model_a.composer = "继续".into();
+        model_b.composer = "继续".into();
+        let _ = reduce(&mut model_a, key(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = reduce(&mut model_b, key(KeyCode::Enter, KeyModifiers::NONE));
+        reduce(
+            &mut model_a,
+            SessionUiInput::QueueAccepted {
+                submission_id: 1,
+                queue_id: Some("q-client-a".into()),
+            },
+        );
+        reduce(
+            &mut model_b,
+            SessionUiInput::QueueAccepted {
+                submission_id: 1,
+                queue_id: Some("q-client-b".into()),
+            },
+        );
+        let ids_dup = latte_core::SystemIdSource::default();
+        let turn_a_id = TurnId::from_uuid(ids_dup.next_uuid_v7());
+        let mut snap_after_a = multi_run.clone();
+        snap_after_a.session_revision = snap_after_a.session_revision.saturating_add(1);
+        snap_after_a.active_turn_id = Some(turn_a_id);
+        snap_after_a.latest_turn_id = Some(turn_a_id);
+        snap_after_a.turns.push(SessionTurnSummary {
+            turn_id: turn_a_id,
+            parent_turn_id: multi_run.latest_turn_id,
+            turn_ordinal: 2,
+            status: SessionTurnStatus::Running,
+            turn_revision: 1,
+            completed_at_ms: None,
+            failure_code: None,
+        });
+        snap_after_a.transcript.entries.push(TranscriptEntry {
+            entry_id: latte_core::TranscriptEntryId::from_uuid(ids_dup.next_uuid_v7()),
+            sequence: 99,
+            turn_id: Some(turn_a_id),
+            kind: TranscriptKind::User,
+            text: "继续".into(),
+            payload: None,
+            source_key: format!("follow-up:{turn_a_id}:user"),
+            created_at_ms: 99,
+        });
+        // Both clients observe A's user card in the snapshot: NEITHER clears before `Dispatched`,
+        // and B NEVER mistakes A's turn for B's!
+        let _ = reduce(
+            &mut model_a,
+            SessionUiInput::Snapshot(vec![snap_after_a.clone()]),
+        );
+        let _ = reduce(
+            &mut model_b,
+            SessionUiInput::Snapshot(vec![snap_after_a.clone()]),
+        );
+        assert!(model_b.pending_submission.is_some());
+        // Client A receives `Dispatched { turn_id: turn_a_id }` -> A clears cleanly, composer stays empty.
+        let a_disp_acts = reduce(
+            &mut model_a,
+            SessionUiInput::QueueStatus {
+                session_id: multi_run.session_id,
+                queue_id: "q-client-a".into(),
+                status: QueuedFollowUpStatus::Dispatched { turn_id: turn_a_id },
+            },
+        );
+        assert!(a_disp_acts.is_empty());
+        assert!(model_a.pending_submission.is_none());
+        assert!(model_a.composer.is_empty());
+        // Client B later receives `Rejected` -> B restores the prompt to its composer!
+        reduce(
+            &mut model_b,
+            SessionUiInput::QueueStatus {
+                session_id: multi_run.session_id,
+                queue_id: "q-client-b".into(),
+                status: QueuedFollowUpStatus::Rejected {
+                    expected_permission_mode: latte_core::PermissionMode::Ask,
+                    actual_permission_mode: latte_core::PermissionMode::FullAuto,
+                },
+            },
+        );
+        assert!(model_b.pending_submission.is_none());
+        assert_eq!(model_b.composer, "继续");
+
+        // 9: Cancellation (`Discarded`) and `Expired` both restore the draft and unlock submission!
+        let mut cancel_model = SessionUiModel::with_startup(SessionStartupPresentation {
+            default_provider: "main".into(),
+            default_model: "mock".into(),
+            model_catalog: Vec::new(),
+            workspace_display: "~/workspace".into(),
+            permission_mode: latte_core::PermissionMode::Ask,
+        });
+        reduce(
+            &mut cancel_model,
+            SessionUiInput::SessionOpened(Box::new(multi_run.clone())),
+        );
+        cancel_model.composer = "restore after peer cancel".into();
+        let _ = reduce(&mut cancel_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        reduce(
+            &mut cancel_model,
+            SessionUiInput::QueueAccepted {
+                submission_id: 1,
+                queue_id: Some("q-cancelled".into()),
+            },
+        );
+        let mut interrupted_snap = multi_run.clone();
+        interrupted_snap.lifecycle = SessionLifecycle::Interrupted;
+        interrupted_snap.active_turn_id = None;
+        let _ = reduce(
+            &mut cancel_model,
+            SessionUiInput::Snapshot(vec![interrupted_snap]),
+        );
+        reduce(
+            &mut cancel_model,
+            SessionUiInput::QueueStatus {
+                session_id: multi_run.session_id,
+                queue_id: "q-cancelled".into(),
+                status: QueuedFollowUpStatus::Discarded,
+            },
+        );
+        assert!(cancel_model.pending_submission.is_none());
+        assert_eq!(cancel_model.composer, "restore after peer cancel");
+        // User can switch to a new session draft via Ctrl+P -> New without losing the restored draft,
+        // edit it, and submit!
+        let _ = reduce(
+            &mut cancel_model,
+            key(KeyCode::Char('p'), KeyModifiers::CONTROL),
+        );
+        let _ = reduce(&mut cancel_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(cancel_model.composer, "restore after peer cancel");
+        let _ = reduce(
+            &mut cancel_model,
+            key(KeyCode::Char('!'), KeyModifiers::NONE),
+        );
+        let resubmit_acts = reduce(&mut cancel_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            resubmit_acts,
+            vec![SessionUiAction::Start {
+                submission_id: 2,
+                prompt: "restore after peer cancel!".into(),
+            }]
+        );
+
+        // `Expired` status also restores the draft for user confirmation.
+        let mut exp_model = SessionUiModel::default();
+        reduce(
+            &mut exp_model,
+            SessionUiInput::Snapshot(vec![multi_run.clone()]),
+        );
+        exp_model.composer = "expired draft".into();
+        let _ = reduce(&mut exp_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        reduce(
+            &mut exp_model,
+            SessionUiInput::QueueAccepted {
+                submission_id: 1,
+                queue_id: Some("q-exp".into()),
+            },
+        );
+        reduce(
+            &mut exp_model,
+            SessionUiInput::QueueStatus {
+                session_id: multi_run.session_id,
+                queue_id: "q-exp".into(),
+                status: QueuedFollowUpStatus::Expired,
+            },
+        );
+        assert!(exp_model.pending_submission.is_none());
+        assert_eq!(exp_model.composer, "expired draft");
+
+        // 10: Legacy v1 server (`QueueAccepted { queue_id: None }`) keeps the accepted item
+        //     queued without retry errors while active, clears when durable, and restores on
+        //     terminal interruption.
+        let mut v1_model = SessionUiModel::default();
+        reduce(
+            &mut v1_model,
+            SessionUiInput::Snapshot(vec![multi_run.clone()]),
+        );
+        v1_model.composer = "v1 queued prompt".into();
+        let _ = reduce(&mut v1_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        let v1_acts = reduce(
+            &mut v1_model,
+            SessionUiInput::QueueAccepted {
+                submission_id: 1,
+                queue_id: None,
+            },
+        );
+        assert!(v1_acts.is_empty());
+        reduce(
+            &mut v1_model,
+            SessionUiInput::SubmissionCompleted { submission_id: 1 },
+        );
+        // Snapshot while still Running does NOT trigger retry error or restore prompt!
+        let v1_snap_acts = reduce(
+            &mut v1_model,
+            SessionUiInput::Snapshot(vec![multi_run.clone()]),
+        );
+        assert!(v1_snap_acts.is_empty());
+        assert!(v1_model.pending_submission.is_some());
+        assert!(v1_model.composer.is_empty());
+        assert!(v1_model.submission_error.is_none());
+        // Terminal interruption on legacy v1 server restores the stranded prompt.
+        let mut v1_interrupted = multi_run.clone();
+        v1_interrupted.lifecycle = SessionLifecycle::Interrupted;
+        v1_interrupted.active_turn_id = None;
+        let _ = reduce(
+            &mut v1_model,
+            SessionUiInput::Snapshot(vec![v1_interrupted]),
+        );
+        assert!(v1_model.pending_submission.is_none());
+        assert_eq!(v1_model.composer, "v1 queued prompt");
+
+        // 11: Ambiguous queue transport failure (`QueueUncertain`) restores the prompt with an
+        //     explicit uncertainty notice (never claiming persistence failed), reuses the exact
+        //     client-minted `queue_id` on retry, and reconciles cleanly if `CheckQueuedFollowUp`
+        //     later confirms `Queued`, `Dispatched`, `Rejected`, or `Discarded`.
+        let mut unc_model = SessionUiModel::default();
+        reduce(
+            &mut unc_model,
+            SessionUiInput::Snapshot(vec![multi_run.clone()]),
+        );
+        unc_model.composer = "lost 202 follow-up".into();
+        let first_acts = reduce(&mut unc_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        let first_qid = match &first_acts[..] {
+            [SessionUiAction::QueueFollowUp { queue_id, .. }] => queue_id.clone(),
+            other => panic!("expected QueueFollowUp: {other:?}"),
+        };
+        tx.send(SessionUiFeedback::queue_uncertain(
+            1,
+            "connection reset before 202".into(),
+        ))
+        .unwrap();
+        let (_, unc_refresh_acts) = drain_runtime_updates(&mut unc_model, &rx, &prx);
+        assert_eq!(unc_refresh_acts, vec![SessionUiAction::RefreshSnapshots]);
+        let unc_check_acts = reduce(
+            &mut unc_model,
+            SessionUiInput::Snapshot(vec![multi_run.clone()]),
+        );
+        assert_eq!(
+            unc_check_acts,
+            vec![SessionUiAction::CheckQueuedFollowUp {
+                session_id: multi_run.session_id,
+                queue_id: first_qid.clone(),
+                include_queued: true,
+            }]
+        );
+        assert!(unc_model.pending_submission.is_none());
+        assert_eq!(unc_model.composer, "lost 202 follow-up");
+        let err_banner = unc_model.submission_error.as_deref().unwrap();
+        assert!(
+            err_banner.contains("Queue delivery uncertain")
+                && err_banner.contains("verify transcript before resending"),
+            "unexpected banner: {err_banner}"
+        );
+        assert!(
+            !err_banner.contains("Unable to persist submission"),
+            "must not falsely claim persistence failed: {err_banner}"
+        );
+        // `Expired` keeps the uncertain retry `queue_id` intact so a user retry still deduplicates.
+        assert!(
+            reduce(
+                &mut unc_model,
+                SessionUiInput::QueueStatus {
+                    session_id: multi_run.session_id,
+                    queue_id: first_qid.clone(),
+                    status: QueuedFollowUpStatus::Expired,
+                },
+            )
+            .is_empty()
+        );
+        // Pressing Enter while still Running reuses `first_qid` verbatim!
+        let retry_acts = reduce(&mut unc_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            retry_acts,
+            vec![SessionUiAction::QueueFollowUp {
+                submission_id: 2,
+                queue_id: first_qid.clone(),
+                session_id: multi_run.session_id,
+                expected_permission_mode: Some(latte_core::PermissionMode::Ask),
+                prompt: "lost 202 follow-up".into(),
+            }]
+        );
+        // Also cover background `QueueStatus` arriving while the uncertain draft is in composer:
+        // (a) `Queued` promotes back to tracked pending submission so subsequent `Discarded` or
+        //     `Rejected` still restores the user's original prompt;
+        // (b) `Dispatched` clears draft and reconciles against `dispatched_turn_id`;
+        // (c) `Discarded` while composer was cleared (e.g. `/cancel`) still restores prompt.
+        tx.send(SessionUiFeedback::queue_uncertain(2, "timeout".into()))
+            .unwrap();
+        let _ = drain_runtime_updates(&mut unc_model, &rx, &prx);
+        let _ = reduce(
+            &mut unc_model,
+            SessionUiInput::Snapshot(vec![multi_run.clone()]),
+        );
+        assert!(unc_model.pending_submission.is_none());
+        let mut unc_queued = unc_model.clone();
+        assert_eq!(
+            reduce(
+                &mut unc_queued,
+                SessionUiInput::QueueStatus {
+                    session_id: multi_run.session_id,
+                    queue_id: first_qid.clone(),
+                    status: QueuedFollowUpStatus::Queued,
+                },
+            ),
+            vec![SessionUiAction::RefreshSnapshots]
+        );
+        assert!(unc_queued.composer.is_empty());
+        assert!(unc_queued.submission_error.is_none());
+        assert!(
+            unc_queued.pending_submission.is_some(),
+            "Queued status must restore tracked pending_submission until terminal settlement"
+        );
+        let mut unc_queued_rejected = unc_queued.clone();
+        reduce(
+            &mut unc_queued_rejected,
+            SessionUiInput::QueueStatus {
+                session_id: multi_run.session_id,
+                queue_id: first_qid.clone(),
+                status: QueuedFollowUpStatus::Rejected {
+                    expected_permission_mode: latte_core::PermissionMode::Ask,
+                    actual_permission_mode: latte_core::PermissionMode::FullAuto,
+                },
+            },
+        );
+        assert!(unc_queued_rejected.pending_submission.is_none());
+        assert_eq!(unc_queued_rejected.composer, "lost 202 follow-up");
+        // User confirmation after rejection allocates a fresh queue_id!
+        let fresh_after_rej = reduce(
+            &mut unc_queued_rejected,
+            key(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        match &fresh_after_rej[..] {
+            [SessionUiAction::QueueFollowUp { queue_id, .. }] => {
+                assert_ne!(queue_id, &first_qid);
+            }
+            other => panic!("expected fresh QueueFollowUp: {other:?}"),
+        }
+        reduce(
+            &mut unc_queued,
+            SessionUiInput::QueueStatus {
+                session_id: multi_run.session_id,
+                queue_id: first_qid.clone(),
+                status: QueuedFollowUpStatus::Discarded,
+            },
+        );
+        assert!(unc_queued.pending_submission.is_none());
+        assert_eq!(unc_queued.composer, "lost 202 follow-up");
+        assert_eq!(
+            unc_queued.command_notice.as_deref(),
+            Some("Active turn ended before queued follow-up could run; prompt restored")
+        );
+
+        let mut unc_cleared_disc = unc_model.clone();
+        unc_cleared_disc.composer.clear();
+        let _ = reduce(
+            &mut unc_cleared_disc,
+            SessionUiInput::QueueStatus {
+                session_id: multi_run.session_id,
+                queue_id: first_qid.clone(),
+                status: QueuedFollowUpStatus::Discarded,
+            },
+        );
+        assert_eq!(unc_cleared_disc.composer, "lost 202 follow-up");
+
+        // Finding #1 regression: session transitions to `Ready`, user retries while status probe
+        // fails AGAIN (`QueueUncertain`), then another client starts a turn (`Running`) ->
+        // next Enter MUST still reuse `first_qid` rather than minting a duplicate ID!
+        let mut ready_then_running_model = unc_model.clone();
+        let mut ready_same_sess = multi_run.clone();
+        ready_same_sess.lifecycle = SessionLifecycle::Ready;
+        ready_same_sess.active_turn_id = None;
+        let _ = reduce(
+            &mut ready_then_running_model,
+            SessionUiInput::Snapshot(vec![ready_same_sess.clone()]),
+        );
+        let ready_retry_acts = reduce(
+            &mut ready_then_running_model,
+            key(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(
+            ready_retry_acts,
+            vec![SessionUiAction::FollowUp {
+                submission_id: 3,
+                session_id: ready_same_sess.session_id,
+                expected_session_revision: ready_same_sess.session_revision,
+                expected_permission_mode: Some(latte_core::PermissionMode::Ask),
+                uncertain_queue_id: Some(first_qid.clone()),
+                prompt: "lost 202 follow-up".into(),
+            }]
+        );
+        // Probe fails again on the Ready retry -> `QueueUncertain` preserves `first_qid`!
+        tx.send(SessionUiFeedback::queue_uncertain(
+            3,
+            "probe still down".into(),
+        ))
+        .unwrap();
+        let _ = drain_runtime_updates(&mut ready_then_running_model, &rx, &prx);
+        let _ = reduce(
+            &mut ready_then_running_model,
+            SessionUiInput::Snapshot(vec![ready_same_sess.clone()]),
+        );
+        assert_eq!(ready_then_running_model.composer, "lost 202 follow-up");
+        // Another client starts a new turn -> session transitions back to `Running`.
+        let _ = reduce(
+            &mut ready_then_running_model,
+            SessionUiInput::Snapshot(vec![multi_run.clone()]),
+        );
+        let running_again_acts = reduce(
+            &mut ready_then_running_model,
+            key(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(
+            running_again_acts,
+            vec![SessionUiAction::QueueFollowUp {
+                submission_id: 4,
+                queue_id: first_qid.clone(),
+                session_id: multi_run.session_id,
+                expected_permission_mode: Some(latte_core::PermissionMode::Ask),
+                prompt: "lost 202 follow-up".into(),
+            }]
+        );
+        // Also verify Ready retry where prior queue_id settled as Discarded and FollowUp ran fresh:
+        let mut ready_fresh_fu = unc_model.clone();
+        let _ = reduce(
+            &mut ready_fresh_fu,
+            SessionUiInput::Snapshot(vec![ready_same_sess.clone()]),
+        );
+        let _ = reduce(&mut ready_fresh_fu, key(KeyCode::Enter, KeyModifiers::NONE));
+        let mut ready_with_fresh_user = ready_same_sess.clone();
+        ready_with_fresh_user
+            .transcript
+            .entries
+            .push(TranscriptEntry {
+                entry_id: latte_core::TranscriptEntryId::from_uuid(ids_dup.next_uuid_v7()),
+                sequence: 500,
+                turn_id: Some(TurnId::from_uuid(ids_dup.next_uuid_v7())),
+                kind: TranscriptKind::User,
+                text: "lost 202 follow-up".into(),
+                payload: None,
+                source_key: "follow-up:500:user".into(),
+                created_at_ms: 500,
+            });
+        let _ = reduce(
+            &mut ready_fresh_fu,
+            SessionUiInput::Snapshot(vec![ready_with_fresh_user]),
+        );
+        reduce(
+            &mut ready_fresh_fu,
+            SessionUiInput::SubmissionCompleted { submission_id: 3 },
+        );
+        assert!(ready_fresh_fu.pending_submission.is_none());
+
+        let disp_turn_id = TurnId::from_uuid(ids_dup.next_uuid_v7());
+        let disp_acts = reduce(
+            &mut unc_model,
+            SessionUiInput::QueueStatus {
+                session_id: multi_run.session_id,
+                queue_id: first_qid.clone(),
+                status: QueuedFollowUpStatus::Dispatched {
+                    turn_id: disp_turn_id,
+                },
+            },
+        );
+        assert_eq!(disp_acts, vec![SessionUiAction::RefreshSnapshots]);
+        assert!(unc_model.composer.is_empty());
+        assert!(unc_model.submission_error.is_none());
+
+        // Also cover `FollowUp` on a `Ready` session recovering an already-dispatched uncertain queue_id
+        // via `QueueAccepted` + `QueueStatus(Dispatched)` when `queued_submission` started as `None`.
+        let mut ready_recover = snapshot(SessionLifecycle::Ready);
+        ready_recover.turns.push(SessionTurnSummary {
+            turn_id: disp_turn_id,
+            parent_turn_id: None,
+            turn_ordinal: 2,
+            status: SessionTurnStatus::Completed,
+            turn_revision: 2,
+            completed_at_ms: Some(200),
+            failure_code: None,
+        });
+        let mut ready_unc_model = SessionUiModel::default();
+        reduce(
+            &mut ready_unc_model,
+            SessionUiInput::Snapshot(vec![ready_recover.clone()]),
+        );
+        ready_unc_model.composer = "lost 202 follow-up".into();
+        let fu_acts = reduce(
+            &mut ready_unc_model,
+            key(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(matches!(fu_acts[..], [SessionUiAction::FollowUp { .. }]));
+        reduce(
+            &mut ready_unc_model,
+            SessionUiInput::QueueAccepted {
+                submission_id: 1,
+                queue_id: Some(first_qid.clone()),
+            },
+        );
+        assert!(
+            reduce(
+                &mut ready_unc_model,
+                SessionUiInput::QueueStatus {
+                    session_id: ready_recover.session_id,
+                    queue_id: first_qid,
+                    status: QueuedFollowUpStatus::Dispatched {
+                        turn_id: disp_turn_id,
+                    },
+                },
+            )
+            .is_empty()
+        );
+        assert!(ready_unc_model.pending_submission.is_none());
+
+        // 12: Semantic compaction (`has_more == false`, original raw `User` entry replaced by
+        //     `CompactSummary`, while `session.turns` retains `dispatched_turn_id`) confirms the
+        //     dispatched queued submission and unlocks the composer for the next prompt!
+        let mut compact_model = SessionUiModel::default();
+        reduce(
+            &mut compact_model,
+            SessionUiInput::Snapshot(vec![multi_run.clone()]),
+        );
+        compact_model.composer = "summarized queued prompt".into();
+        let compact_q_acts = reduce(&mut compact_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        let compact_qid = match &compact_q_acts[..] {
+            [SessionUiAction::QueueFollowUp { queue_id, .. }] => queue_id.clone(),
+            other => panic!("expected QueueFollowUp: {other:?}"),
+        };
+        reduce(
+            &mut compact_model,
+            SessionUiInput::QueueAccepted {
+                submission_id: 1,
+                queue_id: Some(compact_qid.clone()),
+            },
+        );
+        let compacted_turn_id = TurnId::from_uuid(ids_dup.next_uuid_v7());
+        let mut compacted_snap = multi_run.clone();
+        compacted_snap.lifecycle = SessionLifecycle::Ready;
+        compacted_snap.active_turn_id = None;
+        compacted_snap.latest_turn_id = Some(compacted_turn_id);
+        compacted_snap.session_revision = compacted_snap.session_revision.saturating_add(5);
+        compacted_snap.transcript.has_more = false;
+        compacted_snap.transcript.entries = vec![TranscriptEntry {
+            entry_id: latte_core::TranscriptEntryId::from_uuid(ids_dup.next_uuid_v7()),
+            sequence: 120,
+            turn_id: Some(compacted_turn_id),
+            kind: TranscriptKind::CompactSummary,
+            text: "Compacted earlier turns including summarized queued prompt.".into(),
+            payload: Some(serde_json::json!({ "summarized_through_sequence": 119 })),
+            source_key: format!("{compacted_turn_id}:compact-summary:1"),
+            created_at_ms: 120,
+        }];
+        compacted_snap.turns.push(SessionTurnSummary {
+            turn_id: compacted_turn_id,
+            parent_turn_id: multi_run.latest_turn_id,
+            turn_ordinal: 2,
+            status: SessionTurnStatus::Completed,
+            turn_revision: 3,
+            completed_at_ms: Some(125),
+            failure_code: None,
+        });
+        let _ = reduce(
+            &mut compact_model,
+            SessionUiInput::QueueStatus {
+                session_id: multi_run.session_id,
+                queue_id: compact_qid,
+                status: QueuedFollowUpStatus::Dispatched {
+                    turn_id: compacted_turn_id,
+                },
+            },
+        );
+        let _ = reduce(
+            &mut compact_model,
+            SessionUiInput::Snapshot(vec![compacted_snap.clone()]),
+        );
+        assert!(
+            compact_model.pending_submission.is_none(),
+            "compacted snapshot retaining turn_id in session.turns must confirm dispatched turn even when has_more is false"
+        );
+        compact_model.composer = "next submission after compaction".into();
+        let next_after_compact =
+            reduce(&mut compact_model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            next_after_compact,
+            vec![SessionUiAction::FollowUp {
+                submission_id: 2,
+                session_id: compacted_snap.session_id,
+                expected_session_revision: compacted_snap.session_revision,
+                expected_permission_mode: Some(compacted_snap.permission_mode),
+                uncertain_queue_id: None,
+                prompt: "next submission after compaction".into(),
+            }]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cancelled_input_submission_clears_pending_state_and_allows_answering_second_session() {
+        let mut session_a = running_snapshot();
+        let turn_a = session_a.active_turn_id.unwrap();
+        session_a.lifecycle = SessionLifecycle::WaitingInput;
+        session_a.pending = Some(SessionPendingRequest::Input {
+            turn_id: turn_a,
+            request_id: "req-a".into(),
+            prompt: "First question?".into(),
+            expected_turn_revision: 1,
+        });
+
+        let mut session_b = running_snapshot();
+        let turn_b = session_b.active_turn_id.unwrap();
+        session_b.lifecycle = SessionLifecycle::WaitingInput;
+        session_b.pending = Some(SessionPendingRequest::Input {
+            turn_id: turn_b,
+            request_id: "req-b".into(),
+            prompt: "Second question?".into(),
+            expected_turn_revision: 1,
+        });
+
+        let (feedback_tx, feedback_rx) = std::sync::mpsc::channel();
+        let (_progress_tx, progress_rx) = std::sync::mpsc::channel();
+        let mut model = SessionUiModel::default();
+        reduce(
+            &mut model,
+            SessionUiInput::Snapshot(vec![session_a.clone(), session_b.clone()]),
+        );
+        reduce(
+            &mut model,
+            SessionUiInput::SessionOpened(Box::new(session_a.clone())),
+        );
+        for ch in "first answer".chars() {
+            reduce(&mut model, key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let first_actions = reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            first_actions,
+            vec![SessionUiAction::ProvideInput {
+                submission_id: 1,
+                session_id: session_a.session_id,
+                request_id: "req-a".into(),
+                value: "first answer".into(),
+            }]
+        );
+        assert!(model.pending_input_submission.is_some());
+
+        // Path 1: 409 conflict arrives from `POST /input`, triggering snapshot reload.
+        feedback_tx
+            .send(SessionUiFeedback::input_submission(
+                1,
+                Err("turn cancelled before input was committed".into()),
+            ))
+            .unwrap();
+        let (_, err_actions) = drain_runtime_updates(&mut model, &feedback_rx, &progress_rx);
+        assert_eq!(err_actions, vec![SessionUiAction::RefreshSnapshots]);
+
+        let mut cancelled_a = session_a.clone();
+        cancelled_a.session_revision += 1;
+        cancelled_a.lifecycle = SessionLifecycle::Failed;
+        cancelled_a.active_turn_id = None;
+        cancelled_a.pending = None;
+        cancelled_a.turns[0].status = SessionTurnStatus::Failed;
+        cancelled_a.turns[0].failure_code = Some(latte_core::FailureCode::Cancelled);
+
+        reduce(
+            &mut model,
+            SessionUiInput::SessionOpened(Box::new(cancelled_a.clone())),
+        );
+        assert!(model.pending_input_submission.is_none());
+        assert!(model.input.is_empty());
+        assert!(
+            model.status.contains("Input was not submitted")
+                && model
+                    .status
+                    .contains("turn cancelled before input was committed"),
+            "unexpected status: {}",
+            model.status
+        );
+        assert_eq!(model.command_notice.as_deref(), Some(model.status.as_str()));
+
+        // Switch to `session_b` in the SAME TUI model and answer its input request!
+        reduce(
+            &mut model,
+            SessionUiInput::SessionOpened(Box::new(session_b.clone())),
+        );
+        for ch in "second answer".chars() {
+            reduce(&mut model, key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let second_actions = reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            second_actions,
+            vec![SessionUiAction::ProvideInput {
+                submission_id: 2,
+                session_id: session_b.session_id,
+                request_id: "req-b".into(),
+                value: "second answer".into(),
+            }]
+        );
+
+        // Path 2: SSE snapshot arrives BEFORE `InputSubmissionError` (no error detail yet),
+        // followed by a paged (`has_more == true`) closed-request error path.
+        let mut cancelled_b = session_b.clone();
+        cancelled_b.session_revision += 1;
+        cancelled_b.lifecycle = SessionLifecycle::Failed;
+        cancelled_b.active_turn_id = None;
+        cancelled_b.pending = None;
+        cancelled_b.turns[0].status = SessionTurnStatus::Failed;
+        cancelled_b.turns[0].failure_code = Some(latte_core::FailureCode::Cancelled);
+        reduce(
+            &mut model,
+            SessionUiInput::Snapshot(vec![cancelled_a, cancelled_b]),
+        );
+        assert!(model.pending_input_submission.is_none());
+        assert!(
+            model
+                .status
+                .contains("turn cancelled before answer was committed")
+        );
+        // Late `InputSubmissionResult` after snapshot already cleared `pending_input_submission` is ignored.
+        feedback_tx
+            .send(SessionUiFeedback::input_submission(
+                2,
+                Err("late 409".into()),
+            ))
+            .unwrap();
+        let (_, late_actions) = drain_runtime_updates(&mut model, &feedback_rx, &progress_rx);
+        assert!(late_actions.is_empty());
+        assert!(model.last_input_submission_error.is_none());
+
+        // Path 3: Paged transcript (`has_more == true`) where input request ended before retry refresh.
+        let mut session_c = running_snapshot();
+        let turn_c = session_c.active_turn_id.unwrap();
+        session_c.lifecycle = SessionLifecycle::WaitingInput;
+        session_c.transcript.has_more = true;
+        session_c.pending = Some(SessionPendingRequest::Input {
+            turn_id: turn_c,
+            request_id: "req-c".into(),
+            prompt: "Third?".into(),
+            expected_turn_revision: 1,
+        });
+        reduce(
+            &mut model,
+            SessionUiInput::SessionOpened(Box::new(session_c.clone())),
+        );
+        reduce(&mut model, key(KeyCode::Char('z'), KeyModifiers::NONE));
+        let _ = reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE));
+        feedback_tx
+            .send(SessionUiFeedback::input_submission(
+                3,
+                Err("request closed".into()),
+            ))
+            .unwrap();
+        let _ = drain_runtime_updates(&mut model, &feedback_rx, &progress_rx);
+        session_c.lifecycle = SessionLifecycle::Failed;
+        session_c.pending = None;
+        session_c.turns[0].status = SessionTurnStatus::Failed;
+        reduce(
+            &mut model,
+            SessionUiInput::SessionOpened(Box::new(session_c)),
+        );
+        assert!(model.pending_input_submission.is_none());
+        assert!(model.input.is_empty());
+        assert!(
+            model
+                .status
+                .contains("Input was not submitted (request closed).")
+        );
     }
 }

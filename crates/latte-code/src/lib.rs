@@ -22,20 +22,22 @@ const STORAGE_HOME_ENV: &str = "LATTE_CODE_HOME";
 const DEFAULT_CONFIG: &str = r#"{
   version: 1,
   session: {
-    max_request_bytes: 524288,
-    max_input_bytes: 393216,
-    reserved_output_bytes: 131072,
-    context_cap_bytes: 65536,
+    max_request_bytes: 2097152,
+    max_input_bytes: 1572864,
+    reserved_output_bytes: 262144,
+    context_cap_bytes: 131072,
+    provider_timeout_ms: 120000,
+    compaction: {
+      enabled: true,
+      mode: "elide_then_summarize",
+      max_summary_source_bytes: 524288,
+      reuse_prefix: true,
+    },
   },
   database: { path: ".latte/latte-code.db" },
-  verification: {
-    argv: ["cargo", "test", "--workspace"],
-    cwd: ".",
-    timeout_ms: 120000,
-  },
   providers: {},
 }"#;
-const HELP: &str = "Latte Code agent\n\nUsage:\n  latte-code tui\n  latte-code [--json] run [--focus <path>] [--server url] [--token token] <prompt>\n  latte-code [--json] resume <session-id> <prompt> [--server url] [--token token]\n  latte-code [--json] show <session-id> [--server url] [--token token]\n  latte-code [--json] list [--server url] [--token token]\n  latte-code [--json] serve [--port <port>]\n  latte-code [--json] --help\n\nLatte Code merges built-in application defaults, $HOME/.latte/latte-code.jsonc, then workspace .latte/latte-code.jsonc; later values win. Configure the global default_model and at least one Provider model explicitly. Durable state lives in $LATTE_CODE_HOME/state.db, defaulting to $HOME/.latte/latte-code/state.db. database.path remains parseable for migration compatibility but does not redirect user history. Provider credentials may be literal strings or environment references in those files. run/list/show/resume are session commands served over HTTP+SSE: by default the server is embedded in this process (random loopback port, token kept in memory); --server connects to a standalone server, reading its token from $LATTE_CODE_HOME/server.token or --token. serve starts the local HTTP server on 127.0.0.1 (default port 4096, or an ephemeral port with --port 0); its Bearer token is written to $LATTE_CODE_HOME/server.token with owner-only permissions.";
+const HELP: &str = "Latte Code agent\n\nUsage:\n  latte-code [tui] [--auto | --permission-mode <ask|auto-edit|full-auto>]\n  latte-code [--json] run [--auto | --permission-mode <ask|auto-edit|full-auto>] [--focus <path>] [--server url] [--token token] <prompt>\n  latte-code [--json] resume <session-id> [--auto | --permission-mode <ask|auto-edit|full-auto>] <prompt> [--server url] [--token token]\n  latte-code [--json] show <session-id> [--server url] [--token token]\n  latte-code [--json] context <session-id> [--server url] [--token token]\n  latte-code [--json] compact <session-id> [--server url] [--token token]\n  latte-code [--json] list [--server url] [--token token]\n  latte-code [--json] serve [--port <port>]\n  latte-code [--json] --help\n\nLatte Code merges built-in application defaults, $HOME/.latte/latte-code.jsonc, then workspace .latte/latte-code.jsonc; later values win. Configure the global default_model and at least one Provider model explicitly. Durable state lives in $LATTE_CODE_HOME/state.db, defaulting to $HOME/.latte/latte-code/state.db. database.path remains parseable for migration compatibility but does not redirect user history. Provider credentials may be literal strings or environment references in those files. run/list/show/resume are session commands served over HTTP+SSE: by default the server is embedded in this process (random loopback port, token kept in memory); --server connects to a standalone server, reading its token from $LATTE_CODE_HOME/server.token or --token. serve starts the local HTTP server on 127.0.0.1 (default port 4096, or an ephemeral port with --port 0); its Bearer token is written to $LATTE_CODE_HOME/server.token with owner-only permissions.";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,7 +48,8 @@ pub struct AppConfig {
     pub providers: serde_json::Value,
     #[serde(default)]
     pub database: DatabaseConfig,
-    pub verification: VerificationConfig,
+    #[serde(default)]
+    pub verification: Option<VerificationConfig>,
     #[serde(default)]
     pub session: SessionConfig,
 }
@@ -107,6 +110,9 @@ pub struct SessionCompactionConfig {
     /// newest-first, so tool-call/result pairs are never split. `0` means
     /// "use the profile default" (20).
     pub retain_ratio: u8,
+    /// Reuse the live conversation prefix (`[system, tools, <repository-context>, turns…]`)
+    /// when issuing bounded compaction summary requests so provider KV cache hits.
+    pub reuse_prefix: Option<bool>,
 }
 
 /// Config-layer name for the summarization-only strategy.
@@ -193,6 +199,7 @@ impl AppConfig {
     /// Returns an actionable, secret-safe message when a present layer cannot
     /// be read or when the merged result is invalid. Missing optional files are
     /// ignored.
+    #[cfg(test)]
     pub fn load(root: &Path) -> Result<(Self, ProviderRegistry), String> {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         Self::load_with_home(root, home.as_deref())
@@ -249,7 +256,9 @@ impl AppConfig {
 
         let config: Self = serde_json::from_value(merged.clone())
             .map_err(|error| format!("invalid merged configuration: {error}"))?;
-        if config.verification.argv.is_empty() {
+        if let Some(verification) = &config.verification
+            && verification.argv.is_empty()
+        {
             return Err("verification.argv must not be empty".into());
         }
         SessionHistoryPolicy {
@@ -272,15 +281,16 @@ impl AppConfig {
         let registry = ProviderRegistry::parse_jsonc(&merged_text).map_err(|e| e.to_string())?;
         Ok((config, registry))
     }
-    fn plan(&self) -> VerificationPlan {
-        VerificationPlan {
-            argv: self.verification.argv.clone(),
-            cwd: self.verification.cwd.clone(),
-            timeout_ms: self.verification.timeout_ms,
+    fn plan(&self) -> Option<VerificationPlan> {
+        let verification = self.verification.as_ref()?;
+        Some(VerificationPlan {
+            argv: verification.argv.clone(),
+            cwd: verification.cwd.clone(),
+            timeout_ms: verification.timeout_ms,
             grace_ms: 250,
             stdout_cap: 16 * 1024,
             stderr_cap: 16 * 1024,
-        }
+        })
     }
     fn legacy_database_path(&self, root: &Path) -> PathBuf {
         let path = Path::new(&self.database.path);
@@ -341,6 +351,18 @@ fn read_optional_config(path: &Path) -> Result<Option<Value>, String> {
             "invalid JSONC {}: top-level configuration must be an object",
             path.display()
         ));
+    }
+    if let Some(object) = overlay.as_object_mut() {
+        // Editor `$schema` hints are always allowed and stripped before merge.
+        object.remove("$schema");
+        for deprecated in ["default_provider", "approval_policy", "permissions"] {
+            if object.remove(deprecated).is_some() {
+                eprintln!(
+                    "warning: {} contains deprecated v0 field `{deprecated}`; ignoring it (use `default_model: \"<provider>/<model>\"` instead)",
+                    path.display()
+                );
+            }
+        }
     }
     normalize_legacy_thread_block(&mut overlay, path)?;
     Ok(Some(overlay))
@@ -545,6 +567,19 @@ fn merge_value_at(base: &mut Value, overlay: Value, path: &mut Vec<String>) {
                     base.insert(key, value);
                     continue;
                 }
+                // An explicit `session.compaction` block that omits `mode`
+                // selects the documented `"summarize"` default rather than
+                // inheriting the built-in `"elide_then_summarize"` mode.
+                if key == "compaction"
+                    && path.len() == 1
+                    && path[0] == "session"
+                    && value
+                        .as_object()
+                        .is_some_and(|obj| !obj.contains_key("mode"))
+                    && let Some(Value::Object(existing_compaction)) = base.get_mut(&key)
+                {
+                    existing_compaction.remove("mode");
+                }
                 if let Some(existing) = base.get_mut(&key) {
                     path.push(key);
                     merge_value_at(existing, value, path);
@@ -669,10 +704,6 @@ impl latte_tui::session::SessionProjectionClient for HttpProjectionClient {
                 Err(error) => Err(error),
             };
         }
-        // Otherwise, look up by exact title on the server. The exact-title
-        // endpoint uses the engine's exact-title index rather than a capped
-        // substring search, so older matches are not truncated by pagination
-        // (the old in-process exact-title contract).
         self.block_on(
             self.handle
                 .find_sessions_by_exact_title(&self.workspace_id, query),
@@ -716,20 +747,40 @@ impl latte_tui::session::SessionProjectionClient for HttpProjectionClient {
 /// The task reconnects automatically on stream end or read error (§8.1:
 /// resync → reconnect → resync). Session change events go to `event_tx`;
 /// progress events go to `progress_tx`.
+#[cfg(test)]
 fn spawn_sse_bridge(
-    mut client: server_client::ServerClient,
+    client: server_client::ServerClient,
     workspace_id: String,
     event_tx: std::sync::mpsc::Sender<ProjectionEvent>,
     progress_tx: std::sync::mpsc::Sender<latte_core::SessionTransientProgress>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_sse_bridge_with_feedback(client, workspace_id, event_tx, progress_tx, None)
+}
+
+fn spawn_sse_bridge_with_feedback(
+    mut client: server_client::ServerClient,
+    workspace_id: String,
+    event_tx: std::sync::mpsc::Sender<ProjectionEvent>,
+    progress_tx: std::sync::mpsc::Sender<latte_core::SessionTransientProgress>,
+    feedback_tx: Option<std::sync::mpsc::Sender<latte_tui::session::SessionUiFeedback>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut first = true;
+        let mut retry_ms = 250_u64;
         loop {
-            // Open the SSE stream for this workspace.
+            // Open the SSE stream for this workspace. On transient connection
+            // failure, notify the TUI (`Closed`) and retry with bounded
+            // exponential backoff instead of exiting permanently.
             if client.open_events(&workspace_id).await.is_err() {
-                let _ = event_tx.send(ProjectionEvent::Closed);
-                return;
+                if event_tx.send(ProjectionEvent::Closed).is_err() {
+                    return; // TUI dropped the receiver
+                }
+                first = false;
+                tokio::time::sleep(std::time::Duration::from_millis(retry_ms)).await;
+                retry_ms = retry_ms.saturating_mul(2).min(2_000);
+                continue;
             }
+            retry_ms = 250;
             // On reconnect, refresh once the new subscription is live. The
             // pre-reconnect refresh (below) races the disconnect: events that
             // land after it but before resubscription are lost from the
@@ -757,6 +808,26 @@ fn spawn_sse_bridge(
                             let _ = progress_tx.send(progress);
                         }
                     }
+                    Ok(Some(server_client::StreamEvent::QueueStatus {
+                        session_id,
+                        queue_id,
+                        status,
+                    })) => {
+                        if let Some(feedback) = &feedback_tx
+                            && let Ok(parsed_session_id) =
+                                server_client::parse_session_id(&session_id)
+                        {
+                            let _ =
+                                feedback.send(latte_tui::session::SessionUiFeedback::queue_status(
+                                    parsed_session_id,
+                                    queue_id,
+                                    status,
+                                ));
+                        }
+                        if event_tx.send(ProjectionEvent::SessionChanged).is_err() {
+                            return; // TUI dropped the receiver
+                        }
+                    }
                     // Stream ended or read error: signal the TUI to refresh
                     // before reconnecting so it doesn't stay stale (§8.1:
                     // resync → reconnect → resync).
@@ -780,6 +851,28 @@ pub async fn run_cli() -> i32 {
     execute().await
 }
 
+fn parse_tui_args(args: &[String]) -> Result<latte_core::PermissionMode, String> {
+    let mut mode = latte_core::PermissionMode::Ask;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--auto" => mode = latte_core::PermissionMode::FullAuto,
+            "--permission-mode" => {
+                let Some(raw) = iter.next() else {
+                    return Err("--permission-mode requires a value".to_string());
+                };
+                mode = latte_core::PermissionMode::parse_mode(raw).map_err(|_| {
+                    format!(
+                        "invalid --permission-mode `{raw}`: expected ask, auto-edit, or full-auto"
+                    )
+                })?;
+            }
+            other => return Err(format!("unexpected tui argument: {other}")),
+        }
+    }
+    Ok(mode)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn execute() -> i32 {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -791,8 +884,15 @@ async fn execute() -> i32 {
         && !json
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal();
-    if implicit_tui || matches!(args.as_slice(), [command] if command == "tui") {
+    if implicit_tui {
         return execute_tui().await;
+    }
+    if !json && matches!(args.first().map(String::as_str), Some("tui")) {
+        let mode = match parse_tui_args(&args[1..]) {
+            Ok(mode) => mode,
+            Err(message) => return emit_error(false, "usage", "usage", &message, EXIT_USAGE, true),
+        };
+        return execute_tui_with_mode(mode).await;
     }
     if matches!(args.first().map(String::as_str), Some("serve")) {
         return execute_serve(&args[1..], json).await;
@@ -874,11 +974,18 @@ async fn execute_session_command(json: bool, args: &[String]) -> i32 {
             return EXIT_INTERRUPTED;
         }
     };
-    let outcome =
-        execute_session_command_inner(&mut client, parsed.command, &root, json, async move {
+    let permission_mode = parsed.permission_mode;
+    let outcome = execute_session_command_inner_with_mode(
+        &mut client,
+        parsed.command,
+        permission_mode,
+        &root,
+        json,
+        async move {
             let _ = cancel_rx.await;
-        })
-        .await;
+        },
+    )
+    .await;
     // Close the client (dropping any open SSE stream) before stopping the
     // embedded server so graceful shutdown does not wait on it.
     drop(client);
@@ -891,6 +998,7 @@ async fn execute_session_command(json: bool, args: &[String]) -> i32 {
     }
 }
 
+#[cfg(test)]
 async fn execute_session_command_inner(
     client: &mut server_client::ServerClient,
     command: server_client::SessionCommand,
@@ -898,23 +1006,42 @@ async fn execute_session_command_inner(
     json: bool,
     cancel: impl std::future::Future<Output = ()>,
 ) -> Result<i32, server_client::ClientError> {
+    execute_session_command_inner_with_mode(client, command, None, root, json, cancel).await
+}
+
+async fn execute_session_command_inner_with_mode(
+    client: &mut server_client::ServerClient,
+    command: server_client::SessionCommand,
+    permission_mode: Option<latte_core::PermissionMode>,
+    root: &Path,
+    json: bool,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<i32, server_client::ClientError> {
     use server_client::SessionServer;
+    let mut last_ended_with_newline = true;
     let mut progress = |text: &str| {
+        if !text.is_empty() {
+            last_ended_with_newline = text.ends_with('\n');
+        }
         eprint!("{text}");
         let _ = std::io::stderr().flush();
     };
     let mut cancel = std::pin::pin!(cancel);
     match command {
         server_client::SessionCommand::Run { prompt, focus } => {
-            let result = server_client::run_session(
+            let result = server_client::run_session_with_mode(
                 client,
                 root,
                 &prompt,
                 focus.as_deref(),
+                permission_mode,
                 &mut progress,
                 cancel,
             )
             .await?;
+            if !last_ended_with_newline {
+                eprintln!();
+            }
             if json {
                 println!("{}", server_client::run_envelope(&result));
             } else if let Some(snapshot) = result.snapshot() {
@@ -923,15 +1050,19 @@ async fn execute_session_command_inner(
             Ok(result.exit_code())
         }
         server_client::SessionCommand::Resume { session_id, prompt } => {
-            let result = server_client::resume_session(
+            let result = server_client::resume_session_with_mode(
                 client,
                 root,
                 &session_id,
                 &prompt,
+                permission_mode,
                 &mut progress,
                 cancel,
             )
             .await?;
+            if !last_ended_with_newline {
+                eprintln!();
+            }
             if json {
                 println!("{}", server_client::run_envelope(&result));
             } else if let Some(snapshot) = result.snapshot() {
@@ -1055,7 +1186,12 @@ struct TuiSetup {
 
 /// Resolves config, server connection, and runtime state for the TUI.
 /// Separated from [`execute_tui`] so the setup paths are testable without a TTY.
+#[cfg(test)]
 async fn tui_setup() -> Result<TuiSetup, i32> {
+    tui_setup_for_mode(latte_core::PermissionMode::Ask).await
+}
+
+async fn tui_setup_for_mode(permission_mode: latte_core::PermissionMode) -> Result<TuiSetup, i32> {
     let root = match std::env::current_dir() {
         Ok(root) => discover_workspace_root(&root),
         Err(error) => {
@@ -1070,13 +1206,22 @@ async fn tui_setup() -> Result<TuiSetup, i32> {
             return Err(EXIT_USAGE);
         }
     };
-    tui_setup_with(&root, &storage_home).await
+    tui_setup_with_mode(&root, &storage_home, permission_mode).await
 }
 
 /// Core setup logic with injected paths (unit-testable without a TTY or a
 /// process-wide working directory).
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 async fn tui_setup_with(root: &Path, storage_home: &Path) -> Result<TuiSetup, i32> {
+    tui_setup_with_mode(root, storage_home, latte_core::PermissionMode::Ask).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn tui_setup_with_mode(
+    root: &Path,
+    storage_home: &Path,
+    permission_mode: latte_core::PermissionMode,
+) -> Result<TuiSetup, i32> {
     // Connect to the embedded server (the server is the single engine host).
     let (client, embedded) = match server_client::connect(None, None, root, storage_home).await {
         Ok(connected) => connected,
@@ -1150,21 +1295,27 @@ async fn tui_setup_with(root: &Path, storage_home: &Path) -> Result<TuiSetup, i3
             })
             .collect(),
         workspace_display: workspace_display_path(root),
-        permission_mode: latte_tui::session::SessionPermissionMode::Ask,
+        permission_mode,
     };
     // Spawn the SSE bridge: background task → mpsc channels for the sync TUI.
     let (event_tx, event_rx) = std::sync::mpsc::channel::<ProjectionEvent>();
     let (progress_tx, progress_rx) =
         std::sync::mpsc::channel::<latte_core::SessionTransientProgress>();
-    let sse_task = spawn_sse_bridge(client, workspace_id.clone(), event_tx, progress_tx);
+    let (feedback_tx, feedback_rx) =
+        std::sync::mpsc::channel::<latte_tui::session::SessionUiFeedback>();
+    let sse_task = spawn_sse_bridge_with_feedback(
+        client,
+        workspace_id.clone(),
+        event_tx,
+        progress_tx,
+        Some(feedback_tx.clone()),
+    );
     let projection = HttpProjectionClient {
         handle: server_handle.clone(),
         workspace_id: workspace_id.clone(),
         event_rx,
         runtime: tokio::runtime::Handle::current(),
     };
-    let (feedback_tx, feedback_rx) =
-        std::sync::mpsc::channel::<latte_tui::session::SessionUiFeedback>();
     Ok(TuiSetup {
         projection,
         startup_binding,
@@ -1184,13 +1335,17 @@ async fn tui_setup_with(root: &Path, storage_home: &Path) -> Result<TuiSetup, i3
 /// submits v2 conversation requests over HTTP+SSE (the server is the single
 /// engine host; there is no in-process engine in the TUI path).
 async fn execute_tui() -> i32 {
+    execute_tui_with_mode(latte_core::PermissionMode::Ask).await
+}
+
+async fn execute_tui_with_mode(permission_mode: latte_core::PermissionMode) -> i32 {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         eprintln!(
             "interactive TUI requires a TTY; use --json list/show/run/resume for non-interactive use"
         );
         return EXIT_USAGE;
     }
-    let setup = match tui_setup().await {
+    let setup = match tui_setup_for_mode(permission_mode).await {
         Ok(setup) => setup,
         Err(code) => return code,
     };
@@ -1214,6 +1369,8 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
         sse_task,
         ..
     } = setup;
+    let current_permission_mode =
+        std::sync::Arc::new(std::sync::Mutex::new(startup.permission_mode));
     // Resolve a provider+model pair to a binding from the cached catalog.
     let resolve_binding = |provider_name: &str, model: &str| -> Option<Value> {
         bindings
@@ -1230,6 +1387,57 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
             })
             .and_then(|entry| entry.get("binding").cloned())
     };
+    let perm_mode_enqueued =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            SessionId,
+            u64,
+        >::new()));
+    let (perm_settled_tx, perm_settled_rx) =
+        tokio::sync::watch::channel(std::collections::HashMap::<SessionId, u64>::new());
+    let (perm_mode_tx, mut perm_mode_rx) = tokio::sync::mpsc::unbounded_channel::<(
+        u64,
+        SessionId,
+        Option<u64>,
+        latte_core::PermissionMode,
+    )>();
+    let perm_worker_handle = server_handle.clone();
+    let perm_worker_feedback = feedback_tx.clone();
+    let perm_mode_worker = tokio::spawn(async move {
+        let mut chain = std::collections::HashMap::<SessionId, (u64, u64)>::new();
+        let mut settled = std::collections::HashMap::<SessionId, u64>::new();
+        while let Some((change_id, session_id, expected_version, mode)) = perm_mode_rx.recv().await
+        {
+            let effective_expected =
+                expected_version.map(|client_base| match chain.get(&session_id).copied() {
+                    Some((prev_base, server_head)) if prev_base == client_base => server_head,
+                    _ => client_base,
+                });
+            let result = perm_worker_handle
+                .set_permission_mode_versioned(&session_id, mode, effective_expected)
+                .await
+                .map_err(|error| error.to_string());
+            match (&result, expected_version) {
+                (Ok((confirmed_mode, new_version)), Some(client_base))
+                    if *confirmed_mode == mode =>
+                {
+                    chain.insert(session_id, (client_base, *new_version));
+                }
+                _ => {
+                    chain.remove(&session_id);
+                }
+            }
+            settled.insert(session_id, change_id);
+            let _ = perm_settled_tx.send(settled.clone());
+            let (ack_mode, ack_result) = match result {
+                Ok((confirmed_mode, new_version)) => (confirmed_mode, Ok(new_version)),
+                Err(error) => (mode, Err(error)),
+            };
+            let _ =
+                perm_worker_feedback.send(latte_tui::session::SessionUiFeedback::permission_mode(
+                    change_id, session_id, ack_mode, ack_result,
+                ));
+        }
+    });
     let result = latte_tui::session::run_with_feedback_and_progress(
         &mut projection,
         startup,
@@ -1288,6 +1496,9 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                     let handle = server_handle.clone();
                     let feedback = feedback_tx.clone();
                     let ws = workspace_id.clone();
+                    let mode = *current_permission_mode
+                        .lock()
+                        .expect("permission mode lock");
                     let session_id =
                         SessionId::from_uuid(latte_core::SystemIdSource::default().next_uuid_v7());
                     let command_id = latte_core::SessionCommandId::from_uuid(
@@ -1298,7 +1509,14 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                         serde_json::to_value(&binding).map_err(|error| error.to_string())?;
                     tokio::spawn(async move {
                         let result = handle
-                            .create_session(&ws, session_id, command_id, &prompt, &binding_value)
+                            .create_session_with_mode(
+                                &ws,
+                                session_id,
+                                command_id,
+                                &prompt,
+                                &binding_value,
+                                Some(mode),
+                            )
                             .await
                             .map(|_| "conversation completed".into())
                             .map_err(|error| error.to_string());
@@ -1321,6 +1539,9 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                     let handle = server_handle.clone();
                     let feedback = feedback_tx.clone();
                     let ws = workspace_id.clone();
+                    let perm_mode = *current_permission_mode
+                        .lock()
+                        .expect("permission mode lock");
                     let session_id =
                         SessionId::from_uuid(latte_core::SystemIdSource::default().next_uuid_v7());
                     let command_id = latte_core::SessionCommandId::from_uuid(
@@ -1329,7 +1550,14 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                     let _ = feedback.send(SessionUiFeedback::assigned(submission_id, session_id));
                     tokio::spawn(async move {
                         let result = handle
-                            .create_session(&ws, session_id, command_id, &prompt, &binding_value)
+                            .create_session_with_mode(
+                                &ws,
+                                session_id,
+                                command_id,
+                                &prompt,
+                                &binding_value,
+                                Some(perm_mode),
+                            )
                             .await
                             .map(|_| "conversation completed".into())
                             .map_err(|error| error.to_string());
@@ -1340,39 +1568,50 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                     submission_id,
                     session_id,
                     expected_session_revision,
+                    expected_permission_mode,
+                    uncertain_queue_id,
                     prompt,
                 } => {
-                    let handle = server_handle.clone();
-                    let feedback = feedback_tx.clone();
-                    tokio::spawn(async move {
-                        // One stable command identity per follow-up turn: a
-                        // retry of this submission replays instead of
-                        // appending a duplicate turn.
-                        let command_id =
-                            latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7());
-                        let result = handle
-                            .follow_up(&session_id, &command_id, expected_session_revision, &prompt)
-                            .await
-                            .map(|()| "follow-up completed".into())
-                            .map_err(|error| error.to_string());
-                        let _ = feedback.send(SessionUiFeedback::submission(submission_id, result));
-                    });
+                    spawn_tui_follow_up_action(
+                        server_handle.clone(),
+                        feedback_tx.clone(),
+                        submission_id,
+                        session_id,
+                        expected_session_revision,
+                        expected_permission_mode,
+                        uncertain_queue_id,
+                        prompt,
+                    );
                 }
                 SessionUiAction::QueueFollowUp {
                     submission_id,
+                    queue_id,
                     session_id,
+                    expected_permission_mode,
                     prompt,
                 } => {
-                    let handle = server_handle.clone();
-                    let feedback = feedback_tx.clone();
-                    tokio::spawn(async move {
-                        let result = handle
-                            .queue_follow_up(&session_id, &prompt)
-                            .await
-                            .map(|position| format!("follow-up queued at position {position}"))
-                            .map_err(|error| error.to_string());
-                        let _ = feedback.send(SessionUiFeedback::submission(submission_id, result));
-                    });
+                    spawn_tui_queue_follow_up_action(
+                        server_handle.clone(),
+                        feedback_tx.clone(),
+                        submission_id,
+                        queue_id,
+                        session_id,
+                        expected_permission_mode,
+                        prompt,
+                    );
+                }
+                SessionUiAction::CheckQueuedFollowUp {
+                    session_id,
+                    queue_id,
+                    include_queued,
+                } => {
+                    spawn_tui_check_queued_follow_up_action(
+                        server_handle.clone(),
+                        feedback_tx.clone(),
+                        session_id,
+                        queue_id,
+                        include_queued,
+                    );
                 }
                 SessionUiAction::Cancel { session_id } => {
                     let handle = server_handle.clone();
@@ -1388,7 +1627,7 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                                     })
                                     .map_or(0, |run| run.turn_revision);
                                 handle
-                                    .cancel(&session_id, snapshot.revision, turn_revision)
+                                    .cancel(&session_id, snapshot.session_revision, turn_revision)
                                     .await
                                     .map(|()| "interruption requested".into())
                                     .map_err(|error| error.to_string())
@@ -1419,7 +1658,7 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                                 handle
                                     .provide_input(
                                         &session_id,
-                                        snapshot.revision,
+                                        snapshot.session_revision,
                                         turn_revision,
                                         &request_id,
                                         &value,
@@ -1441,7 +1680,21 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                 } => {
                     let handle = server_handle.clone();
                     let feedback = feedback_tx.clone();
+                    let required_change = perm_mode_enqueued
+                        .lock()
+                        .expect("perm mode enqueued lock")
+                        .get(&session_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let mut settled_rx = perm_settled_rx.clone();
                     tokio::spawn(async move {
+                        if required_change > 0 {
+                            let _ = settled_rx
+                                .wait_for(|map| {
+                                    map.get(&session_id).copied().unwrap_or(0) >= required_change
+                                })
+                                .await;
+                        }
                         let snapshot = handle.snapshot(&session_id).await;
                         let result = match snapshot {
                             Ok(snapshot) => {
@@ -1454,7 +1707,7 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                                 handle
                                     .resolve_permission(
                                         &session_id,
-                                        snapshot.revision,
+                                        snapshot.session_revision,
                                         turn_revision,
                                         &request_id,
                                         allow,
@@ -1482,12 +1735,19 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                     let feedback = feedback_tx.clone();
                     tokio::spawn(async move {
                         let result = handle
-                            .reconcile_effect(&session_id, &effect_id)
+                            .reconcile_effect(&session_id, effect_id.as_str())
                             .await
                             .map(|()| "unknown effect acknowledged; child aborted".into())
                             .map_err(|error| error.to_string());
                         let _ = feedback.send(SessionUiFeedback::command(result));
                     });
+                }
+                SessionUiAction::CompactSession { session_id } => {
+                    spawn_tui_compact_action(
+                        server_handle.clone(),
+                        feedback_tx.clone(),
+                        session_id,
+                    );
                 }
                 SessionUiAction::SwitchModel {
                     switch_id,
@@ -1514,6 +1774,29 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                         let _ = feedback.send(SessionUiFeedback::model_switch(switch_id, result));
                     });
                 }
+                SessionUiAction::SetPermissionMode {
+                    change_id,
+                    session_id,
+                    expected_permission_mode_version,
+                    mode,
+                } => {
+                    if let Some(session_id) = session_id {
+                        perm_mode_enqueued
+                            .lock()
+                            .expect("perm mode enqueued lock")
+                            .insert(session_id, change_id);
+                        let _ = perm_mode_tx.send((
+                            change_id,
+                            session_id,
+                            expected_permission_mode_version,
+                            mode,
+                        ));
+                    } else {
+                        *current_permission_mode
+                            .lock()
+                            .expect("permission mode lock") = mode;
+                    }
+                }
                 SessionUiAction::RefreshSnapshots
                 | SessionUiAction::ShowSessions { .. }
                 | SessionUiAction::SearchSessions { .. }
@@ -1528,6 +1811,12 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
         &feedback_rx,
         &progress_rx,
     );
+    // Drain any queued permission-mode updates before tearing down the server.
+    tokio::task::block_in_place(|| {
+        let _ = tokio::runtime::Handle::current().block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), perm_mode_worker).await
+        });
+    });
     // Abort the SSE bridge task first so its connection does not block
     // the embedded server's graceful shutdown.
     sse_task.abort();
@@ -1550,6 +1839,178 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
             }
         }
     }
+}
+
+fn spawn_tui_compact_action(
+    handle: server_client::ServerHandle,
+    feedback: std::sync::mpsc::Sender<latte_tui::session::SessionUiFeedback>,
+    session_id: SessionId,
+) {
+    tokio::spawn(async move {
+        let result = handle
+            .compact_session(&session_id)
+            .await
+            .map(|outcome| server_client::render_compact(&outcome))
+            .map_err(|error| error.to_string());
+        let _ = feedback.send(latte_tui::session::SessionUiFeedback::compaction(result));
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_tui_follow_up_action(
+    handle: server_client::ServerHandle,
+    feedback: std::sync::mpsc::Sender<latte_tui::session::SessionUiFeedback>,
+    submission_id: u64,
+    session_id: SessionId,
+    expected_session_revision: u64,
+    expected_permission_mode: Option<latte_core::PermissionMode>,
+    uncertain_queue_id: Option<String>,
+    prompt: String,
+) {
+    tokio::spawn(async move {
+        if let Some(qid) = uncertain_queue_id {
+            match handle.queued_follow_up_status(&session_id, &qid).await {
+                Ok(
+                    status @ (latte_core::QueuedFollowUpStatus::Queued
+                    | latte_core::QueuedFollowUpStatus::Dispatched { .. }),
+                ) => {
+                    let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_accepted(
+                        submission_id,
+                        Some(qid.clone()),
+                    ));
+                    let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_status(
+                        session_id, qid, status,
+                    ));
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) if error.is_certified_rejection() => {}
+                Err(error) => {
+                    let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_uncertain(
+                        submission_id,
+                        error.to_string(),
+                    ));
+                    return;
+                }
+            }
+        }
+        // One stable command identity per follow-up turn: a retry of this
+        // submission replays instead of appending a duplicate turn.
+        let command_id = latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7());
+        let result = handle
+            .follow_up(
+                &session_id,
+                &command_id,
+                expected_session_revision,
+                &prompt,
+                expected_permission_mode,
+            )
+            .await
+            .map(|()| "follow-up completed".into())
+            .map_err(|error| error.to_string());
+        let _ = feedback.send(latte_tui::session::SessionUiFeedback::submission(
+            submission_id,
+            result,
+        ));
+    });
+}
+
+fn spawn_tui_queue_follow_up_action(
+    handle: server_client::ServerHandle,
+    feedback: std::sync::mpsc::Sender<latte_tui::session::SessionUiFeedback>,
+    submission_id: u64,
+    queue_id: String,
+    session_id: SessionId,
+    expected_permission_mode: Option<latte_core::PermissionMode>,
+    prompt: String,
+) {
+    tokio::spawn(async move {
+        match handle
+            .queue_follow_up_with_id(
+                &session_id,
+                Some(&queue_id),
+                &prompt,
+                expected_permission_mode,
+            )
+            .await
+        {
+            Ok((accepted_id, position)) => {
+                let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_accepted(
+                    submission_id,
+                    accepted_id.clone(),
+                ));
+                let _ = feedback.send(latte_tui::session::SessionUiFeedback::submission(
+                    submission_id,
+                    Ok(format!("follow-up queued at position {position}")),
+                ));
+                if position == 0
+                    && let Some(qid) = accepted_id
+                    && let Ok(status) = handle.queued_follow_up_status(&session_id, &qid).await
+                    && !matches!(status, latte_core::QueuedFollowUpStatus::Queued)
+                {
+                    let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_status(
+                        session_id, qid, status,
+                    ));
+                }
+            }
+            Err(error) => {
+                if !matches!(
+                    error,
+                    server_client::ClientError::Usage(_)
+                        | server_client::ClientError::NotFound(_)
+                        | server_client::ClientError::Unauthorized(_)
+                ) && let Ok(status) =
+                    handle.queued_follow_up_status(&session_id, &queue_id).await
+                    && !matches!(status, latte_core::QueuedFollowUpStatus::Expired)
+                {
+                    let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_accepted(
+                        submission_id,
+                        Some(queue_id.clone()),
+                    ));
+                    let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_status(
+                        session_id, queue_id, status,
+                    ));
+                    return;
+                }
+                if !error.is_certified_rejection()
+                    || matches!(error, server_client::ClientError::IdempotencyMismatch(_))
+                {
+                    let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_uncertain(
+                        submission_id,
+                        error.to_string(),
+                    ));
+                } else {
+                    let _ = feedback.send(latte_tui::session::SessionUiFeedback::submission(
+                        submission_id,
+                        Err(error.to_string()),
+                    ));
+                }
+            }
+        }
+    });
+}
+
+fn spawn_tui_check_queued_follow_up_action(
+    handle: server_client::ServerHandle,
+    feedback: std::sync::mpsc::Sender<latte_tui::session::SessionUiFeedback>,
+    session_id: SessionId,
+    queue_id: String,
+    include_queued: bool,
+) {
+    tokio::spawn(async move {
+        if let Ok(status) = handle.queued_follow_up_status(&session_id, &queue_id).await {
+            let forward = if include_queued {
+                !matches!(status, latte_core::QueuedFollowUpStatus::Expired)
+            } else {
+                !matches!(status, latte_core::QueuedFollowUpStatus::Queued)
+            };
+            if forward {
+                let _ = feedback.send(latte_tui::session::SessionUiFeedback::queue_status(
+                    session_id, queue_id, status,
+                ));
+            }
+        }
+    });
 }
 
 /// Default local server port when `--port` is not supplied.
@@ -1738,16 +2199,29 @@ fn prepare_server_with_home(
                 .workspace_root(workspace_root)
                 .database_path(&builder_db)
                 .conversation_root(&builder_conv)
+                .require_verification(config.verification.is_some())
                 .build()
                 .map_err(|error| error.to_string())?;
-            // Import any v1 legacy workspace database once, the same way the
-            // in-process TUI path does, so server-driven sessions see history.
-            engine
-                .import_legacy_workspace_database(
-                    config.legacy_database_path(workspace_root),
-                    wall_time_ms(),
-                )
-                .map_err(|error| format!("legacy import: {error}"))?;
+            // Import any v1 (schema 9..=12) legacy workspace database once.
+            // Pre-v9 (schema 0..=8) or post-v12 `.latte/latte-code.db` files
+            // left in local checkouts do not hold `threads_v2` tables and must
+            // be skipped with a warning rather than bricking the workspace,
+            // while corrupt non-SQLite files continue to fail closed.
+            match engine.import_legacy_workspace_database(
+                config.legacy_database_path(workspace_root),
+                wall_time_ms(),
+            ) {
+                Ok(_) => {}
+                Err(latte_engine::StorageError::InvalidData(message))
+                    if message.contains("cannot be imported; expected 9 through 12") =>
+                {
+                    eprintln!(
+                        "warning: skipping incompatible legacy workspace database at {}: {message}",
+                        config.legacy_database_path(workspace_root).display()
+                    );
+                }
+                Err(error) => return Err(format!("legacy import: {error}")),
+            }
             let factory_engine = engine.clone();
             let factory_registry = registry.clone();
             let factory: latte_headless::session::SessionProviderFactory =
@@ -1784,6 +2258,9 @@ fn prepare_server_with_home(
             if config.session.compaction.retain_ratio != 0 {
                 base_policy.compaction.retain_ratio = config.session.compaction.retain_ratio;
             }
+            if let Some(reuse_prefix) = config.session.compaction.reuse_prefix {
+                base_policy.compaction.reuse_prefix = reuse_prefix;
+            }
             let profile_catalog = std::sync::Arc::new(
                 latte_headless::profile::ProfileCatalog::new(
                     base_policy,
@@ -1797,8 +2274,11 @@ fn prepare_server_with_home(
                 config.session_policy(),
                 factory,
             )
-            .with_profile_catalog(profile_catalog)
-            .with_verification(config.plan());
+            .with_profile_catalog(profile_catalog);
+            let runtime = match config.plan() {
+                Some(plan) => runtime.with_verification(plan),
+                None => runtime,
+            };
             let runtime = match server_lease_ttl_ms() {
                 Some(ttl_ms) => runtime.with_lease_ttl_ms(ttl_ms),
                 None => runtime,
@@ -1979,14 +2459,14 @@ mod tests {
             default_model: "primary/test".into(),
             providers: json!({}),
             database: DatabaseConfig::default(),
-            verification: VerificationConfig {
+            verification: Some(VerificationConfig {
                 argv: vec!["cargo".into(), "test".into()],
                 cwd: "checks".into(),
                 timeout_ms: 42,
-            },
+            }),
             session: sessions,
         };
-        let plan = config.plan();
+        let plan = config.plan().expect("configured verification plan");
         assert_eq!(plan.argv, ["cargo", "test"]);
         assert_eq!(plan.cwd, "checks");
         assert_eq!(plan.timeout_ms, 42);
@@ -1996,6 +2476,11 @@ mod tests {
         let derived = config.session_policy();
         assert_eq!(derived.max_request_bytes, policy.max_request_bytes);
         assert_eq!(derived.context_cap_bytes, policy.context_cap_bytes);
+        let no_verify = AppConfig {
+            verification: None,
+            ..config
+        };
+        assert!(no_verify.plan().is_none());
     }
 
     #[test]
@@ -2032,11 +2517,11 @@ mod tests {
             database: DatabaseConfig {
                 path: configured.display().to_string(),
             },
-            verification: VerificationConfig {
+            verification: Some(VerificationConfig {
                 argv: vec!["true".into()],
                 cwd: ".".into(),
                 timeout_ms: 1,
-            },
+            }),
             session: SessionConfig::default(),
         };
         assert_eq!(config.database.path, configured.display().to_string());
@@ -2129,6 +2614,7 @@ mod tests {
             max_summary_source_bytes: 1024,
             trigger_ratio: 90,
             retain_ratio: 20,
+            reuse_prefix: None,
         };
         assert!(valid().validate().is_ok());
         let mut bad_trigger = valid();
@@ -2365,8 +2851,9 @@ mod tests {
             "verification": { "argv": ["true"] }
         }))
         .unwrap();
-        assert_eq!(config.verification.cwd, dot());
-        assert_eq!(config.verification.timeout_ms, verify_timeout());
+        let verification = config.verification.expect("configured verification");
+        assert_eq!(verification.cwd, dot());
+        assert_eq!(verification.timeout_ms, verify_timeout());
         assert_eq!(config.database.path, ".latte/latte-code.db");
 
         emit_data("completed", &json!({"kind":"contract-probe"}));
@@ -2456,11 +2943,11 @@ mod tests {
             database: DatabaseConfig {
                 path: ".latte/latte-code.db".into(),
             },
-            verification: VerificationConfig {
+            verification: Some(VerificationConfig {
                 argv: vec!["true".into()],
                 cwd: ".".into(),
                 timeout_ms: 1000,
-            },
+            }),
             session: SessionConfig::default(),
         };
         assert_eq!(
@@ -2632,7 +3119,7 @@ mod tests {
         .unwrap();
         let (config, _registry) =
             AppConfig::load_with_home(root.path(), Some(home.path())).unwrap();
-        assert_eq!(config.verification.argv, ["echo", "home"]);
+        assert_eq!(config.verification.unwrap().argv, ["echo", "home"]);
     }
 
     #[test]
@@ -2644,8 +3131,10 @@ mod tests {
         std::fs::write(
             home.path().join(".latte/latte-code.jsonc"),
             r#"{
+                "$schema": "https://latte.dev/schema/latte-code.json",
+                default_provider: "legacy-ignored",
                 database: { path: "user.db" },
-                verification: { timeout_ms: 9000 },
+                verification: { argv: ["true"], timeout_ms: 9000 },
                 default_model: "primary/user-model",
                 providers: { primary: {
                     type: "openai-chat",
@@ -2670,9 +3159,20 @@ mod tests {
         let binding = registry.session_binding_for_default(&[]).unwrap();
 
         assert_eq!(config.database.path, "workspace.db");
-        assert_eq!(config.verification.timeout_ms, 9000);
+        assert_eq!(config.verification.unwrap().timeout_ms, 9000);
         assert_eq!(binding.model, "workspace-model");
         assert_eq!(registry.model_catalog().len(), 1);
+        assert_eq!(
+            super::parse_tui_args(&["--auto".to_string()]).unwrap(),
+            latte_core::PermissionMode::FullAuto
+        );
+        assert_eq!(
+            super::parse_tui_args(&["--permission-mode".to_string(), "auto-edit".to_string()])
+                .unwrap(),
+            latte_core::PermissionMode::AutoEdit
+        );
+        assert!(super::parse_tui_args(&["--permission-mode".to_string()]).is_err());
+        assert!(super::parse_tui_args(&["--bogus".to_string()]).is_err());
     }
 
     #[test]
@@ -2808,7 +3308,13 @@ mod tests {
         // The runtime builder produces a durable engine for the workspace, so
         // the global database materializes under the storage home.
         let workspace = state.workspaces.get_or_create(root.path()).await.unwrap();
-        assert!(workspace.list_sessions().unwrap().is_empty());
+        assert!(
+            workspace
+                .list_sessions_paged(None, 50)
+                .unwrap()
+                .items
+                .is_empty()
+        );
         assert!(storage_home.join("state.db").is_file());
 
         // The durable session locator resolves nothing for an unknown session.
@@ -2823,6 +3329,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::too_many_lines)]
     async fn workspace_engine_supports_full_session_lifecycle() {
         // Exercises the engine session operations (create/list/rename/fork/
         // snapshot/search) through the server's workspace runtime, covering
@@ -2875,14 +3382,18 @@ mod tests {
         assert_eq!(snapshot.session_id, session_id);
 
         // List sessions.
-        let sessions = workspace.list_sessions().expect("list_sessions");
+        let sessions = workspace
+            .list_sessions_paged(None, 50)
+            .expect("list_sessions")
+            .items;
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id, session_id);
 
         // Search sessions.
         let results = workspace
-            .search_sessions("hello", 10)
-            .expect("search_sessions");
+            .search_sessions_paged("hello", None, 10)
+            .expect("search_sessions")
+            .items;
         assert!(!results.is_empty());
 
         // List session summaries (metadata-only, different from full snapshots).
@@ -2892,20 +3403,31 @@ mod tests {
             .into_owned();
         let summaries = workspace
             .engine
-            .list_session_summaries_for_workspace(&workspace_root, 200)
-            .expect("list_sessions_for_workspace");
+            .list_sessions_for_workspace_paged(&workspace_root, None, 200)
+            .expect("list_sessions_for_workspace")
+            .items;
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].session_id, session_id);
 
         // Find by exact title.
         let exact = workspace
             .engine
-            .find_sessions_by_exact_title_for_workspace(&workspace_root, "hello world", 200)
-            .expect("find_sessions_by_exact_title_for_workspace");
+            .find_sessions_by_exact_title_for_workspace_paged(
+                &workspace_root,
+                "hello world",
+                None,
+                200,
+            )
+            .expect("find_sessions_by_exact_title_for_workspace")
+            .items;
         assert_eq!(exact.len(), 1);
 
-        // List all sessions (not workspace-filtered) with conversation enrichment.
-        let all_sessions = workspace.engine.list_sessions().expect("list_sessions");
+        // List workspace sessions with conversation enrichment.
+        let all_sessions = workspace
+            .engine
+            .list_sessions_for_workspace_paged(&workspace_root, None, 200)
+            .expect("list_sessions")
+            .items;
         assert!(!all_sessions.is_empty());
 
         // Get session metadata.
@@ -2939,7 +3461,10 @@ mod tests {
         assert_eq!(forked.session_id, fork_id);
 
         // List now shows both sessions.
-        let sessions = workspace.list_sessions().expect("list_sessions after fork");
+        let sessions = workspace
+            .list_sessions_paged(None, 50)
+            .expect("list_sessions after fork")
+            .items;
         assert_eq!(sessions.len(), 2);
     }
 
@@ -3215,7 +3740,7 @@ mod tests {
         // failure rather than a startup error.
         let session_id = SessionId::from_uuid(SystemIdSource::default().next_uuid_v7());
         let binding = SessionProviderBinding {
-            version: 1,
+            binding_version: 1,
             provider_name: "missing".into(),
             provider_type: "openai-chat".into(),
             protocol: "chat".into(),
@@ -3227,11 +3752,22 @@ mod tests {
             data_scope_id: "workspace".into(),
             credential_generation: 1,
         };
-        let snapshot = workspace
+        let (accept_tx, _accept_rx) = tokio::sync::oneshot::channel();
+        let snapshot = match workspace
             .runtime
-            .start(session_id, "hello".into(), binding, None)
+            .start_accepted(
+                session_id,
+                latte_core::SessionCommandId::from_uuid(SystemIdSource::default().next_uuid_v7()),
+                "hello".into(),
+                binding,
+                None,
+                accept_tx,
+            )
             .await
-            .unwrap();
+            .unwrap()
+        {
+            latte_core::CreateOutcome::Created(s) | latte_core::CreateOutcome::Replayed(s) => s,
+        };
         assert_eq!(
             snapshot.lifecycle,
             SessionLifecycle::Ready,
@@ -3422,10 +3958,17 @@ mod tests {
             emit_client_error(true, &ClientError::Conflict("x".into())),
             1
         );
-        assert_eq!(emit_client_error(true, &ClientError::Failed("x".into())), 1);
+        assert_eq!(
+            emit_client_error(true, &ClientError::IdempotencyMismatch("x".into())),
+            1
+        );
+        assert_eq!(
+            emit_client_error(true, &ClientError::Unclassified("x".into())),
+            1
+        );
         // Non-JSON branch.
         assert_eq!(
-            emit_client_error(false, &ClientError::Failed("x".into())),
+            emit_client_error(false, &ClientError::Unclassified("x".into())),
             1
         );
     }
@@ -3678,14 +4221,19 @@ mod tests {
             "--token".to_string(),
             "dummy".to_string(),
         ];
-        let code =
-            temp_env::with_vars([("LATTE_CODE_HOME", Some(temp.path().as_os_str()))], || {
+        let code = temp_env::with_vars(
+            [
+                ("HOME", Some(temp.path().as_os_str())),
+                ("LATTE_CODE_HOME", Some(temp.path().as_os_str())),
+            ],
+            || {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap();
                 rt.block_on(super::execute_session_command(false, &args))
-            });
+            },
+        );
         assert_eq!(code, 71); // EXIT_SERVER_UNREACHABLE
     }
 
@@ -3762,14 +4310,19 @@ mod tests {
             "--json".to_string(),
             "--unknown-flag".to_string(),
         ];
-        let code =
-            temp_env::with_vars([("LATTE_CODE_HOME", Some(temp.path().as_os_str()))], || {
+        let code = temp_env::with_vars(
+            [
+                ("HOME", Some(temp.path().as_os_str())),
+                ("LATTE_CODE_HOME", Some(temp.path().as_os_str())),
+            ],
+            || {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap();
                 rt.block_on(super::execute_session_command(false, &args))
-            });
+            },
+        );
         assert_eq!(code, 2); // EXIT_USAGE
     }
 
@@ -3994,7 +4547,7 @@ mod tests {
         let (mut projection, _tx) = http_projection_client(&url, "ws-1");
         let snapshot = projection.session(session_id).unwrap();
         assert_eq!(snapshot.session_id, session_id);
-        assert_eq!(snapshot.revision, 1);
+        assert_eq!(snapshot.session_revision, 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4930,6 +5483,67 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sse_bridge_forwards_queue_status_feedback() {
+        use axum::response::sse::{Event, Sse};
+        use futures::stream;
+
+        async fn events() -> Sse<impl stream::Stream<Item = Result<Event, std::convert::Infallible>>>
+        {
+            let stream = stream::iter(vec![Ok(Event::default().event("queue_status").data(
+                r#"{"session_id":"01900000-0000-7000-8000-000000000001","queue_id":"q-99","status":{"status":"rejected","expected_permission_mode":"ask","actual_permission_mode":"full_auto"}}"#,
+            ))]);
+            Sse::new(stream)
+        }
+        let sid = "01900000-0000-7000-8000-000000000001";
+
+        let app =
+            axum::Router::new().route("/v1/workspaces/ws-1/events", axum::routing::get(events));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://127.0.0.1:{port}");
+
+        let client = crate::server_client::ServerClient::new(url, "token".into());
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<super::ProjectionEvent>();
+        let (progress_tx, _progress_rx) =
+            std::sync::mpsc::channel::<latte_core::SessionTransientProgress>();
+        let (feedback_tx, feedback_rx) =
+            std::sync::mpsc::channel::<latte_tui::session::SessionUiFeedback>();
+        let bridge = super::spawn_sse_bridge_with_feedback(
+            client,
+            "ws-1".into(),
+            event_tx,
+            progress_tx,
+            Some(feedback_tx),
+        );
+
+        let fb = feedback_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected QueueStatus feedback");
+        assert_eq!(
+            fb,
+            latte_tui::session::SessionUiFeedback::queue_status(
+                crate::server_client::parse_session_id(sid).unwrap(),
+                "q-99".into(),
+                latte_core::QueuedFollowUpStatus::Rejected {
+                    expected_permission_mode: latte_core::PermissionMode::Ask,
+                    actual_permission_mode: latte_core::PermissionMode::FullAuto,
+                },
+            )
+        );
+        let ev = event_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected SessionChanged wakeup");
+        assert!(matches!(ev, super::ProjectionEvent::SessionChanged));
+        bridge.abort();
+        server.abort();
+    }
+
     // ------------------------------------------------------------------
     // execute_session_command_inner edge cases
     // ------------------------------------------------------------------
@@ -5214,6 +5828,462 @@ mod tests {
                     });
                 })
             },
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spawn_tui_compact_action_delivers_compaction_feedback_for_ok_and_error() {
+        let session_id = SessionId::from_uuid(
+            uuid::Uuid::parse_str("01900000-0000-7000-8000-000000000001").unwrap(),
+        );
+        let turn_id = "01900000-0000-7000-8000-000000000002";
+        let ok_body = format!(
+            r#"{{"snapshot":{},"state":{{"nothing_to_compact":{{"reason":"nothing_to_compress"}}}}}}"#,
+            projection_snapshot_body(&session_id.to_string(), &projection_user_entry("hi", 1))
+        );
+        let _ = turn_id;
+        let (ok_url, _ok_server) = start_session_mock_server(move |method, path| {
+            if method == "POST" && path.ends_with("/compact") {
+                (200, "application/json".into(), ok_body.clone())
+            } else {
+                (
+                    404,
+                    "application/json".into(),
+                    r#"{"error":{"type":"not_found","message":"missing"}}"#.into(),
+                )
+            }
+        });
+        let ok_client = crate::server_client::ServerClient::new(ok_url, "token".into());
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::spawn_tui_compact_action(ok_client.handle(), tx, session_id);
+        let feedback = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            feedback,
+            latte_tui::session::SessionUiFeedback::Compaction(Ok(message))
+                if message.contains("nothing to compact")
+        ));
+
+        let (err_url, _err_server) = start_session_mock_server(|_method, _path| {
+            (
+                409,
+                "application/json".into(),
+                r#"{"error":{"type":"conflict","message":"session is busy"}}"#.into(),
+            )
+        });
+        let err_client = crate::server_client::ServerClient::new(err_url, "token".into());
+        let (err_tx, err_rx) = std::sync::mpsc::channel();
+        super::spawn_tui_compact_action(err_client.handle(), err_tx, session_id);
+        let err_feedback = err_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            err_feedback,
+            latte_tui::session::SessionUiFeedback::Compaction(Err(message))
+                if message.contains("session is busy")
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::too_many_lines)]
+    async fn spawn_tui_queue_follow_up_and_status_actions_cover_v2_and_legacy_v1_contract() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use latte_tui::session::{SessionUiFeedback, SessionUiInput, SessionUiModel, reduce};
+
+        let session_id = SessionId::from_uuid(
+            uuid::Uuid::parse_str("01900000-0000-7000-8000-000000000021").unwrap(),
+        );
+        let active_turn_id = latte_core::TurnId::from_uuid(
+            uuid::Uuid::parse_str("01900000-0000-7000-8000-000000000022").unwrap(),
+        );
+        let dispatched_turn_id = latte_core::TurnId::from_uuid(
+            uuid::Uuid::parse_str("01900000-0000-7000-8000-000000000023").unwrap(),
+        );
+        let mut running_snapshot: latte_core::SessionSnapshot = serde_json::from_str(
+            &projection_snapshot_body(&session_id.to_string(), &projection_user_entry("init", 1)),
+        )
+        .unwrap();
+        running_snapshot.lifecycle = latte_core::SessionLifecycle::Running;
+        running_snapshot.active_turn_id = Some(active_turn_id);
+        running_snapshot.latest_turn_id = Some(active_turn_id);
+        running_snapshot.turns = vec![latte_core::SessionTurnSummary {
+            turn_id: active_turn_id,
+            parent_turn_id: None,
+            turn_ordinal: 1,
+            status: latte_core::SessionTurnStatus::Running,
+            turn_revision: 1,
+            completed_at_ms: None,
+            failure_code: None,
+        }];
+
+        // 1. Legacy v1 server returns `202 {"position":1}` without `queue_id`:
+        //    TUI accepts the queued prompt without retry error or restoring composer text.
+        let (v1_url, _v1_server) = start_session_mock_server(|method, path| {
+            if method == "POST" && path.ends_with("/queue") {
+                (202, "application/json".into(), r#"{"position":1}"#.into())
+            } else {
+                (404, "application/json".into(), "{}".into())
+            }
+        });
+        let v1_client = crate::server_client::ServerClient::new(v1_url, "token".into());
+        let mut v1_model = SessionUiModel::default();
+        reduce(
+            &mut v1_model,
+            SessionUiInput::Snapshot(vec![running_snapshot.clone()]),
+        );
+        v1_model.composer = "legacy v1 follow-up".into();
+        let _ = reduce(
+            &mut v1_model,
+            SessionUiInput::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        );
+        let (v1_tx, v1_rx) = std::sync::mpsc::channel();
+        super::spawn_tui_queue_follow_up_action(
+            v1_client.handle(),
+            v1_tx,
+            1,
+            "tui-q-v1-1".into(),
+            session_id,
+            Some(latte_core::PermissionMode::Ask),
+            "legacy v1 follow-up".into(),
+        );
+        let fb1 = v1_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let fb2 = v1_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(fb1, SessionUiFeedback::queue_accepted(1, None));
+        assert!(matches!(
+            fb2,
+            SessionUiFeedback::SubmissionResult {
+                submission_id: 1,
+                result: Ok(_)
+            }
+        ));
+        reduce(
+            &mut v1_model,
+            SessionUiInput::QueueAccepted {
+                submission_id: 1,
+                queue_id: None,
+            },
+        );
+        reduce(
+            &mut v1_model,
+            SessionUiInput::SubmissionCompleted { submission_id: 1 },
+        );
+        reduce(
+            &mut v1_model,
+            SessionUiInput::Snapshot(vec![running_snapshot.clone()]),
+        );
+        assert!(v1_model.submission_error.is_none());
+        assert!(v1_model.composer.is_empty());
+        assert!(v1_model.pending_submission.is_some());
+
+        // 2. v2 queue receipt + status polling (`Queued` suppressed, `Dispatched` & `Discarded` forwarded) + error path.
+        let disp_tid = dispatched_turn_id;
+        let (v2_url, _v2_server) = start_session_mock_server(move |method, path| {
+            if method == "POST" && path.ends_with("/queue") {
+                (
+                    202,
+                    "application/json".into(),
+                    r#"{"queue_id":"q-v2","position":1}"#.into(),
+                )
+            } else if method == "GET" && path.ends_with("/queue/q-queued") {
+                (
+                    200,
+                    "application/json".into(),
+                    r#"{"queue_id":"q-queued","status":"queued"}"#.into(),
+                )
+            } else if method == "GET" && path.ends_with("/queue/q-disp") {
+                (
+                    200,
+                    "application/json".into(),
+                    format!(
+                        r#"{{"queue_id":"q-disp","status":"dispatched","turn_id":"{disp_tid}"}}"#
+                    ),
+                )
+            } else if method == "GET" && path.ends_with("/queue/q-disc") {
+                (
+                    200,
+                    "application/json".into(),
+                    r#"{"queue_id":"q-disc","status":"discarded"}"#.into(),
+                )
+            } else {
+                (
+                    409,
+                    "application/json".into(),
+                    r#"{"error":{"type":"conflict","message":"permission mode changed"}}"#.into(),
+                )
+            }
+        });
+        let v2_client = crate::server_client::ServerClient::new(v2_url, "token".into());
+        let (v2_tx, v2_rx) = std::sync::mpsc::channel();
+        super::spawn_tui_queue_follow_up_action(
+            v2_client.handle(),
+            v2_tx.clone(),
+            2,
+            "q-v2".into(),
+            session_id,
+            Some(latte_core::PermissionMode::Ask),
+            "v2 follow-up".into(),
+        );
+        assert_eq!(
+            v2_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_accepted(2, Some("q-v2".into()))
+        );
+        assert!(matches!(
+            v2_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::SubmissionResult {
+                submission_id: 2,
+                result: Ok(_)
+            }
+        ));
+
+        super::spawn_tui_check_queued_follow_up_action(
+            v2_client.handle(),
+            v2_tx.clone(),
+            session_id,
+            "q-queued".into(),
+            false,
+        );
+        super::spawn_tui_check_queued_follow_up_action(
+            v2_client.handle(),
+            v2_tx.clone(),
+            session_id,
+            "q-queued".into(),
+            true,
+        );
+        assert_eq!(
+            v2_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_status(
+                session_id,
+                "q-queued".into(),
+                latte_core::QueuedFollowUpStatus::Queued,
+            )
+        );
+        super::spawn_tui_check_queued_follow_up_action(
+            v2_client.handle(),
+            v2_tx.clone(),
+            session_id,
+            "q-disp".into(),
+            false,
+        );
+        assert_eq!(
+            v2_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_status(
+                session_id,
+                "q-disp".into(),
+                latte_core::QueuedFollowUpStatus::Dispatched {
+                    turn_id: dispatched_turn_id,
+                },
+            )
+        );
+        super::spawn_tui_check_queued_follow_up_action(
+            v2_client.handle(),
+            v2_tx,
+            session_id,
+            "q-disc".into(),
+            false,
+        );
+        assert_eq!(
+            v2_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_status(
+                session_id,
+                "q-disc".into(),
+                latte_core::QueuedFollowUpStatus::Discarded,
+            )
+        );
+
+        let (conflict_url, _conflict_server) = start_session_mock_server(|method, path| {
+            if method == "GET" && path.ends_with("/queue/q-conflict") {
+                (
+                    200,
+                    "application/json".into(),
+                    r#"{"queue_id":"q-conflict","status":"expired"}"#.into(),
+                )
+            } else if method == "GET" && path.ends_with("/queue/q-settled-disc") {
+                (
+                    200,
+                    "application/json".into(),
+                    r#"{"queue_id":"q-settled-disc","status":"discarded"}"#.into(),
+                )
+            } else {
+                (
+                    409,
+                    "application/json".into(),
+                    r#"{"error":{"type":"conflict","message":"mode mismatch"}}"#.into(),
+                )
+            }
+        });
+        let conflict_client = crate::server_client::ServerClient::new(conflict_url, "token".into());
+        let (c_tx, c_rx) = std::sync::mpsc::channel();
+        super::spawn_tui_queue_follow_up_action(
+            conflict_client.handle(),
+            c_tx.clone(),
+            3,
+            "q-conflict".into(),
+            session_id,
+            Some(latte_core::PermissionMode::Ask),
+            "conflict".into(),
+        );
+        assert!(matches!(
+            c_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::SubmissionResult { submission_id: 3, result: Err(err) }
+                if err.contains("mode mismatch")
+        ));
+        super::spawn_tui_queue_follow_up_action(
+            conflict_client.handle(),
+            c_tx,
+            30,
+            "q-settled-disc".into(),
+            session_id,
+            Some(latte_core::PermissionMode::Ask),
+            "settled discarded".into(),
+        );
+        assert_eq!(
+            c_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_accepted(30, Some("q-settled-disc".into()))
+        );
+        assert_eq!(
+            c_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_status(
+                session_id,
+                "q-settled-disc".into(),
+                latte_core::QueuedFollowUpStatus::Discarded,
+            )
+        );
+
+        // 3. Lost HTTP 202 recovery:
+        //    (a) POST /queue returns 502 after server accepted, immediate GET /queue/{id} recovers `Dispatched`;
+        //    (b) Both POST /queue and GET /queue/{id} fail -> emits `QueueUncertain`;
+        //    (c) Subsequent `spawn_tui_follow_up_action` with `uncertain_queue_id` checks `GET /queue/{id}`:
+        //        - when probe fails again -> emits `QueueUncertain` without calling `POST /follow-up`;
+        //        - when probe recovers `Dispatched` -> reconciles without calling `POST /follow-up`!
+        let follow_up_posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let follow_up_posts_srv = std::sync::Arc::clone(&follow_up_posts);
+        let probe_available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let probe_available_srv = std::sync::Arc::clone(&probe_available);
+        let (lost_url, _lost_server) = start_session_mock_server(move |method, path| {
+            if method == "POST" && path.ends_with("/queue") {
+                (
+                    502,
+                    "application/json".into(),
+                    r#"{"error":{"type":"bad_gateway","message":"lost 202"}}"#.into(),
+                )
+            } else if method == "GET" && path.contains("/queue/q-lost-") {
+                if probe_available_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                    (
+                        200,
+                        "application/json".into(),
+                        format!(
+                            r#"{{"queue_id":"{}","status":"dispatched","turn_id":"{disp_tid}"}}"#,
+                            path.rsplit('/').next().unwrap_or_default()
+                        ),
+                    )
+                } else {
+                    (
+                        503,
+                        "application/json".into(),
+                        r#"{"error":{"type":"unavailable","message":"probe down"}}"#.into(),
+                    )
+                }
+            } else if method == "POST" && path.ends_with("/follow-up") {
+                follow_up_posts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (
+                    202,
+                    "application/json".into(),
+                    r#"{"accepted_revision":3,"workspace_id":"ws"}"#.into(),
+                )
+            } else {
+                (404, "application/json".into(), "{}".into())
+            }
+        });
+        let lost_client = crate::server_client::ServerClient::new(lost_url, "token".into());
+        let (l_tx, l_rx) = std::sync::mpsc::channel();
+        // (a) Immediate probe succeeds -> recovers `QueueAccepted` + `QueueStatus(Dispatched)`.
+        super::spawn_tui_queue_follow_up_action(
+            lost_client.handle(),
+            l_tx.clone(),
+            4,
+            "q-lost-1".into(),
+            session_id,
+            Some(latte_core::PermissionMode::Ask),
+            "recover immediately".into(),
+        );
+        assert_eq!(
+            l_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_accepted(4, Some("q-lost-1".into()))
+        );
+        assert_eq!(
+            l_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_status(
+                session_id,
+                "q-lost-1".into(),
+                latte_core::QueuedFollowUpStatus::Dispatched {
+                    turn_id: dispatched_turn_id,
+                },
+            )
+        );
+        // (b) Both POST /queue and probe fail -> emits `QueueUncertain`.
+        probe_available.store(false, std::sync::atomic::Ordering::SeqCst);
+        super::spawn_tui_queue_follow_up_action(
+            lost_client.handle(),
+            l_tx.clone(),
+            5,
+            "q-lost-2".into(),
+            session_id,
+            Some(latte_core::PermissionMode::Ask),
+            "retry when ready".into(),
+        );
+        assert!(matches!(
+            l_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::QueueUncertain {
+                submission_id: 5,
+                ..
+            }
+        ));
+        // Ready retry while probe is STILL down -> emits `QueueUncertain` and never calls `/follow-up`.
+        super::spawn_tui_follow_up_action(
+            lost_client.handle(),
+            l_tx.clone(),
+            6,
+            session_id,
+            2,
+            Some(latte_core::PermissionMode::Ask),
+            Some("q-lost-2".into()),
+            "retry when ready".into(),
+        );
+        assert!(matches!(
+            l_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::QueueUncertain {
+                submission_id: 6,
+                ..
+            }
+        ));
+        // (c) Probe recovers -> `spawn_tui_follow_up_action` reconciles `q-lost-2`
+        //     without posting a duplicate `/follow-up` request!
+        probe_available.store(true, std::sync::atomic::Ordering::SeqCst);
+        super::spawn_tui_follow_up_action(
+            lost_client.handle(),
+            l_tx,
+            7,
+            session_id,
+            2,
+            Some(latte_core::PermissionMode::Ask),
+            Some("q-lost-2".into()),
+            "retry when ready".into(),
+        );
+        assert_eq!(
+            l_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_accepted(7, Some("q-lost-2".into()))
+        );
+        assert_eq!(
+            l_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionUiFeedback::queue_status(
+                session_id,
+                "q-lost-2".into(),
+                latte_core::QueuedFollowUpStatus::Dispatched {
+                    turn_id: dispatched_turn_id,
+                },
+            )
+        );
+        assert_eq!(
+            follow_up_posts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "must not start a second turn when uncertain queue_id already dispatched"
         );
     }
 }

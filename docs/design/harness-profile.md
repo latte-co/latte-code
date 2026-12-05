@@ -1,89 +1,66 @@
-# Harness Profile 抽象设计（v1 薄切片）
+# Harness Profile Design (v1 Thin Slice)
 
-状态：**v1 已实现**（类型 + 解析管道 + loop 接线 + 权限天花板，#18）；
-上下文分层与压缩策略的架构见 [Context 架构](context-design.md)；
-**批次 2 部分实现**（#19 后续切片）：compaction 本体（摘要 turn 替代静默丢弃、
-失败降级审计、JSONL 持久化、`session.compaction.enabled` 配置面）已落地；
-主动水位（`trigger_ratio`/`retain_ratio`）与确定性省略层
-（`session.compaction.mode:"elide_then_summarize"`，先骨架化旧 tool result、
-不足再摘要）已落地，并承接 provider context-overflow 的每 turn 一次强制恢复
-（见 context-design.md §4/§4.6）；idle-only 手动 `/compact`（HTTP + CLI，
-水位以下强制、明确空态、409 非空闲）已落地（§4.7）；预算可见性 TUI 状态栏
-（头部第二行 meter：填充百分比、估算 token、omitted/compaction due 提示）已落地
-（context-design.md §4.5）；
-未实现：binding 快照三字段（schema 迁移）、
-config `profiles` 覆盖段、`ToolPresentation`/`StopSemantics`。
-日期：2026-09-12
-范围：定义 `HarnessProfile` 的概念位置、核心类型、解析管道、约束边界与首个消费者
-（context compaction）的集成点。工具呈现与 stop 语义是 v2 扩展方向，v1 不含。
+Status: **v1.1 implemented** (types + resolution pipeline + loop wiring + permission ceiling + built-in `anthropic-messages` profile + `ToolPresentationStyle` tool-surface mapping + `reuse_prefix` hot-prefix compaction);
+for the context layering and compaction architecture, see [Context Architecture](context-design.md);
+**Batch 2 implemented** (#19 follow-up slice): core compaction (summary turn replacing silent discard, fallback failure audit, JSONL persistence, `session.compaction.enabled` configuration surface) has landed;
+proactive watermarks (`trigger_ratio`/`retain_ratio`) and the deterministic elision tier
+(`session.compaction.mode:"elide_then_summarize"`, skeletonizing old tool results first and
+summarizing only when still insufficient) have landed, and also back the once-per-turn forced recovery
+on provider context-overflow (see context-design.md §4/§4.6); idle-only manual `/compact` (HTTP + CLI,
+forced below the watermark, explicit no-op state, 409 when non-idle) has landed (§4.7); the budget-visibility
+TUI status bar (second header line meter: fill percentage, estimated tokens, omitted/compaction-due indicator)
+has landed (context-design.md §4.5); `ToolPresentationStyle` (`canonical` / `claude_code` bidirectional tool presentation mapping) and `reuse_prefix` hot-prefix summarization have landed;
+not yet implemented: three binding snapshot fields (schema migration),
+config `profiles` override section, `StopSemantics`.
+Date: 2026-09-12
+Scope: Defines the conceptual position, core types, resolution pipeline, constraint boundaries, and integration points for the first consumer (context compaction) of `HarnessProfile`. Tool presentation and stop semantics are v2 extension directions and are not included in v1.
 
-调查范围：`crates/` 全部 crate 中与模型行为相关的硬编码点、provider 配置结构、
-session 存储与 binding 持久化链路。所有结论附 `file:line` 证据（基于 `3fd8521`）。
+Investigation scope: All model-behavior hardcoding sites across every crate in `crates/`, provider configuration structures, and `Session` storage and binding persistence chains. Every conclusion cites `file:line` evidence (based on `3fd8521`).
 
 ---
 
-## 1. 问题陈述
+## 1. Problem Statement
 
-同一个 agent loop 对不同模型的"共事方式"目前散落三处，互相脱节：
+How a single agent loop collaborates with different models is currently scattered across three disconnected places:
 
-1. **预算一刀切。** `SessionHistoryPolicy` 是全局单例语义：二进制层从 config 的
-   `session` 段构造一份策略，所有模型共用（`crates/latte-code/src/lib.rs:78`、
-   `:149`、`:182-183`；`latte-code.config.example.jsonc` 的 `session` 段无模型维度）。
-2. **每模型配置与运行时断连。** registry 已支持按模型声明
-   `context_window` / `max_tokens` / `reasoning_effort`
-   （`crates/latte-headless/src/registry.rs:130-140`），但这些值只参与配置校验
-   （拒绝 `context_window == 0` 等，`registry.rs:750-755`），从未进入请求预算或
-   loop 行为。
-3. **system prompt 单一硬编码。** `system_prompt()` 是与模型无关的唯一模板
-   （`crates/latte-headless/src/session.rs:2281`）。
+1. **One-size-fits-all budgets.** `SessionHistoryPolicy` has global singleton semantics: the binary layer constructs a single policy from the `session` section of config, shared across all models (`crates/latte-code/src/lib.rs:78`, `:149`, `:182-183`; the `session` section of `latte-code.config.example.jsonc` has no model dimension).
+2. **Per-model configuration disconnected from runtime.** The registry already supports declaring `context_window` / `max_tokens` / `reasoning_effort` per model (`crates/latte-headless/src/registry.rs:130-140`), but those values only participate in configuration validation (rejecting `context_window == 0`, etc., `registry.rs:750-755`) and never feed into request budgets or loop behavior.
+3. **Single hardcoded system prompt.** `system_prompt()` is a single model-agnostic template (`crates/latte-headless/src/session.rs:2281`).
 
-直接后果：context 构建是 newest-first 的字节窗口，装不下的旧 segment **静默丢弃、
-无摘要**（`session.rs:1236-1252`；单条 turn 自身超限才 fail-closed 报错
-`session.rs:1242-1245`）。模型丢失早期决策与工具结果而不自知，这是任务质量问题，
-先于硬失败暴露。
+Direct consequence: context construction uses a newest-first byte window, and older segments that do not fit are **silently discarded without summarization** (`session.rs:1236-1252`; it fails closed with an error only when an individual `Turn` exceeds the limit on its own, `session.rs:1242-1245`). The model loses early decisions and tool results without knowing it -- a task-quality problem that surfaces before hard failures.
 
-compaction 要落地，上述参数必须按 binding 解析——这就是 Harness Profile 要解决的
-问题。
+For compaction to land, the parameters above must resolve per binding -- that is the problem `HarnessProfile` solves.
 
-## 2. 规范模型：两个正交维度，在 binding 汇合
+## 2. Canonical Model: Two Orthogonal Axes Converging at the Binding
 
 ```
 binding (provider_name + model)
-   ├── 协议维 → Provider adapter：怎么连、怎么编解码（HTTP/SSE/tool-call 线格式）
-   └── 模型维 → HarnessProfile：怎么跟这个模型共事（context/prompt/语义）
+   ├── Protocol axis -> Provider adapter: how to connect and encode/decode (HTTP/SSE/tool-call wire format)
+   └── Model axis    -> HarnessProfile: how to collaborate with this model (context/prompt/semantics)
               ↓
-   Session Runner 各持一份，组合运行
+   Session Runner holds one of each and composes them at runtime
 ```
 
-- Provider 是 N:M 关系的一侧：一个 provider（如 openai-chat）可服务多个模型，
-  各需不同 profile；同一模型可经多个 provider（官方 API / 网关 / 本地 vLLM）到达，
-  profile 可复用。
-- **禁止的耦合**：profile 不得成为 Provider trait 的字段或方法（一个 provider 服务
-  多模型时无法返回单一 profile，且 profile 需要独立版本化持久化）；profile 也不得
-  反向构造 provider。
-- 真正的组合发生在 Session 侧：Runner 持有 `(Provider 实例, Profile 快照, Engine
-  handle)`，生命周期归 Session。
-- 既有汇合点：`SessionProviderBinding`（`crates/latte-core/src/session.rs:115-127`）。
-  TUI model picker 切换 binding 时 provider 与 profile 一起重解析，在不可变 child
-  边界生效，复用现有 `BindingChanged` 事件（`session.rs:408`）链路。
+- Provider is one side of an N:M relationship: a single provider (such as `openai-chat`) can serve multiple models that each require a different profile; the same model can be reached through multiple providers (official API / gateway / local vLLM) while reusing the same profile.
+- **Forbidden coupling**: a profile must not become a field or method on the `Provider` trait (a provider serving multiple models cannot return a single profile, and profiles require independent versioned persistence); nor may a profile construct a provider in reverse.
+- Actual composition happens on the `Session` side: the Runner holds `(Provider instance, Profile snapshot, Engine handle)`, whose lifecycle belongs to the `Session`.
+- Existing convergence point: `SessionProviderBinding` (`crates/latte-core/src/session.rs:115-127`). When the TUI model picker switches bindings, both provider and profile are re-resolved together and take effect at the immutable child boundary, reusing the existing `BindingChanged` event (`session.rs:408`) pipeline.
 
-## 3. 核心类型
+## 3. Core Types
 
-**决策：Profile 是数据，不是行为。** plain struct + resolve 函数，不做带虚方法的
-trait 对象。理由：数据可整体快照进 session 记录、可版本化迁移、可作为契约测试的
-fixture；行为对象三者皆难。这与仓库"typed state、显式错误"的既有风格一致。
+**Decision: Profile is data, not behavior.** Plain structs + a resolve function, not trait objects with virtual methods. Rationale: plain data can be snapshotted wholesale into `Session` records, migrated across versions, and used as contract-test fixtures; behavioral objects make all three difficult. This matches the repository's established style of typed state and explicit errors.
 
 ```rust
-/// crates/latte-core/src/profile.rs（新；与 SessionProviderBinding 同层）
+/// crates/latte-core/src/profile.rs (new; same layer as SessionProviderBinding)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HarnessProfile {
-    /// 稳定标识，如 "generic-openai-chat"。随快照持久化。
+    /// Stable identifier, e.g. "generic-openai-chat". Persisted with snapshots.
     pub profile_id: String,
-    /// 结构化版本号。major 变更 = 语义不兼容，需要显式迁移。
+    /// Structured version number. A major bump = incompatible semantics requiring explicit migration.
     pub version: ProfileVersion,
-    /// v1 实现维度。
+    /// v1 implemented dimension.
     pub context: ContextPolicy,
-    /// v1 实现维度。
+    /// v1 implemented dimension.
     pub prompts: SystemPromptSpec,
 }
 
@@ -91,222 +68,162 @@ pub struct ProfileVersion { pub major: u32, pub minor: u32 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextPolicy {
-    // 吸收 SessionHistoryPolicy 全部字段（session.rs:96-116），语义不变：
+    // Absorbs all fields of SessionHistoryPolicy (session.rs:96-116) with unchanged semantics:
     pub max_request_bytes: usize,
     pub max_input_bytes: usize,
     pub reserved_output_bytes: usize,
     pub context_cap_bytes: usize,
     pub max_tool_rounds: Option<u32>,
     pub provider_timeout_ms: u64,
-    // 新增：compaction 配置（策略选择器 + 参数，见 context-design.md §3.3）
+    // Added: compaction configuration (strategy selector + parameters; see context-design.md §3.3)
     pub compaction: CompactionPolicy,
-    // 新增：token 估算参数（见 §3.1 字节/token 取舍）
+    // Added: token estimation parameters (see §3.1 byte vs. token trade-off)
     pub token_estimate: TokenEstimateParams,
 }
 
 pub struct CompactionPolicy {
     pub strategy: CompactionStrategy,
-    /// 主动触发阈值：估算用量占请求预算的比例（1..=100，默认 90）。
+    /// Proactive trigger threshold: estimated usage as a percentage of request budget (1..=100, default 90).
     pub trigger_ratio: u8,
-    /// 压缩后逐字保留的近期后缀占请求预算的比例（1..=80，默认 20，
-    /// 按整段累加，见 context-design.md §4）。
+    /// Recent suffix retained verbatim after compaction as a percentage of request budget (1..=80, default 20,
+    /// accumulated by whole segments; see context-design.md §4).
     pub retain_ratio: u8,
-    /// 摘要请求使用的 prompt 槽（见 SystemPromptSpec）。
+    /// Prompt slot used for summarization requests (see SystemPromptSpec).
     pub summary_prompt_id: String,
-    /// 单次摘要最多覆盖的历史范围（字节），防摘要请求自身超限。
+    /// Maximum historical span (in bytes) covered by a single summarization pass, preventing the summary request itself from overflowing.
     pub max_summary_source_bytes: usize,
 }
 
 pub struct SystemPromptSpec {
-    /// prompt 槽位集合。v1 两个槽：
-    ///   "agent.system"   —— 主 system prompt（稳定头）
-    ///   "agent.summarize" —— compaction 摘要指令
-    /// 槽位内容 = 内置模板 + 每模型覆盖（config 提供）。
+    /// Set of prompt slots. Two slots in v1:
+    ///   "agent.system"    -- primary system prompt (stable header)
+    ///   "agent.summarize" -- compaction summarization instruction
+    /// Slot content = built-in template + per-model override (supplied via config).
     ///
-    /// "agent.system" 中的 `{repository_context}` 注入点恒以空串渲染：
-    /// 工作区快照（AGENTS.md / 根清单）改走非持久的 `<repository-context>`
-    /// 尾部 user 消息，保证同一 binding 的 system 头跨 turn、跨进程逐字节
-    /// 稳定（前缀缓存契约见 context-design.md §4.8）。
+    /// The `{repository_context}` injection point in "agent.system" always renders as an empty string:
+    /// workspace snapshots (AGENTS.md / root manifest) instead travel as a non-persistent `<repository-context>`
+    /// trailing user message, guaranteeing that the system header for the same binding remains byte-for-byte
+    /// stable across turns and across processes (see prefix-cache contract in context-design.md §4.8).
     pub slots: BTreeMap<String, String>,
 }
 ```
 
-`ToolPresentation`（工具 schema 呈现/命名规则）与 `StopSemantics`（stop reason 到
-完成/继续的映射）是 v2 扩展方向：v1 的 `HarnessProfile` **不含**这两个字段，
-等第二个真实消费者（多 provider 时期）出现时再以新字段加入（minor 版本演进），
-避免投机设计与死字段。
+`ToolPresentation` (tool schema presentation/naming rules) and `StopSemantics` (mapping stop reasons to completion/continuation) are v2 extension directions: v1 `HarnessProfile` **does not contain** those two fields. They will be added as new fields (minor version evolution) once a second real consumer emerges in the multi-provider era, avoiding speculative design and dead fields.
 
-### 3.1 字节预算与 token 估算的取舍
+### 3.1 Trade-off Between Byte Budgets and Token Estimation
 
-现状预算是**字节**精确的（`wire_bytes`，`session.rs:1241`），可确定性执行
-fail-closed。精确 token 计数需要 per-model tokenizer，依赖重且引入不确定性。
-v1 决策：
+Current budgets are **byte-exact** (`wire_bytes`, `session.rs:1241`), enabling deterministic `fail-closed` enforcement. Exact token counting requires per-model tokenizers, which carry heavy dependencies and introduce non-determinism. v1 decision:
 
-- **字节预算保持权威**：所有硬边界（拒绝、截断）仍按字节执行，行为可复现。
-- **token 估算用于决策与展示**：`TokenEstimateParams`（如 bytes-per-token 系数，
-  按 profile 声明）驱动 compaction 触发判断与"预算余量"可见性。估算值不进入
-  fail-closed 判定。
+- **Byte budgets remain authoritative**: all hard boundaries (rejection, truncation) continue to execute in bytes for reproducible behavior.
+- **Token estimation drives decisions and display**: `TokenEstimateParams` (such as a bytes-per-token coefficient declared per profile) drives compaction trigger evaluation and "remaining budget" visibility. Estimated values never enter `fail-closed` gates.
 
-这满足 roadmap"可解释 token 预算"的第一步（可见、可解释），把"精确 tokenization"
-留给确实需要的后续版本。
+This satisfies the first step of the roadmap's "explainable token budgets" (visible and explainable) while deferring exact tokenization to a future version that genuinely requires it.
 
-## 4. 解析管道
+## 4. Resolution Pipeline
 
 ```rust
-/// crates/latte-headless/src/profile.rs（已实现）
+/// crates/latte-headless/src/profile.rs (implemented)
 impl ProfileCatalog {
     pub fn resolve(&self, binding: &SessionProviderBinding)
         -> Result<ResolvedProfile, ProfileError>;
 }
 ```
 
-### 4.1 来源与优先级
+### 4.1 Sources and Precedence
 
-解析输入是 `SessionProviderBinding`，来源三层，后者覆盖前者，逐字段合并：
+Resolution takes `SessionProviderBinding` and merges three layers field by field, with later layers overriding earlier ones:
 
-1. **内置 catalog**（代码内常量表）。v1 只有一条：`generic-openai-chat`——
-   即当前 `SessionHistoryPolicy::default()` + 现行 `system_prompt()` 的值原样搬家，
-   保证行为零变化迁移。
-2. **应用 config 的 `session` 段**（`ProfileCatalog` 构造时传入的 base）。
-   覆盖规则（`layer_budget`）：base 中**等于历史默认值**的字段不覆盖内置——
-   继续跟随内置 profile 的值；只有用户显式改动的字段才覆盖内置。这样内置
-   profile 的预算是"活"的：未来调整内置预算时，未做覆盖的配置自动跟随，
-   而不是被 config 默认值静默替代（后者会让内置层沦为死代码，v2 的
-   per-profile 预算也会被全局一刀切吞掉）。
-   已知边界：把字段**显式设成默认值**的用户同样会跟随未来内置变化；区分
-   两者需要 config 层按字段记录"是否显式设置"，v1 不做，留待 `profiles`
-   覆盖段（第 3 层）一并解决。
-3. **provider config 的 model options**。`context_window` 映射为
-   `context_cap_bytes` 的收紧上限（token × bytes_per_token，只紧不松；
-   推导系数属于内置 profile 的职责）。
+1. **Built-in catalog** (in-code constant table). v1 has a single entry: `generic-openai-chat` -- moving the values of `SessionHistoryPolicy::default()` and the existing `system_prompt()` verbatim to guarantee zero-behavior-change migration.
+2. **Application config `session` section** (passed as the base when constructing `ProfileCatalog`). Override rule (`layer_budget`): fields in the base that **equal historical defaults** do not override the built-in -- they continue tracking the built-in profile's values; only fields explicitly modified by the user override the built-in. This keeps built-in profile budgets "live": when built-in budgets are tuned in the future, uncustomized configs automatically follow instead of being silently masked by config defaults (which would turn the built-in layer into dead code and swallow v2 per-profile budgets under a global blanket override).
+   Known boundary: users who **explicitly set a field to its default value** will also follow future built-in changes; distinguishing the two requires tracking per-field explicit presence in the config layer, which v1 omits and defers to the `profiles` override section (Layer 3).
+3. **Provider config model options**. `context_window` maps to a tightening upper bound on `context_cap_bytes` (`tokens * bytes_per_token`, tightening only, never loosening; the derivation coefficient belongs to the built-in profile).
 
-config 顶层可选 `profiles` 段（按 `(provider, model)` 或 `profile_id` 覆盖
-ContextPolicy / prompt 槽位，`deny_unknown_fields`）属于 v2；届时按字段
-presence 语义取代第 2 层的"等于默认值"启发式。
+An optional top-level `profiles` config section (overriding `ContextPolicy` / prompt slots by `(provider, model)` or `profile_id`, with `deny_unknown_fields`) belongs to v2, at which point field-presence semantics will replace Layer 2's "equals default" heuristic.
 
-**两套合并口径并存**：预算字段用"config 等于历史默认值则跟随 builtin"，
-compaction 用"config 策略非 Off 则整体取 config、否则取 builtin"。后者避免
-builtin 层死代码且 config 激活即生效；前者保证未触碰字段跟随 builtin 演进。
-新增字段时二选一并在此处记录口径。另：`CompactionPolicy.trigger_ratio` 与
-`retain_ratio` 的配置面是 `session.compaction.trigger_ratio` /
-`retain_ratio`（0 = 跟随 profile 默认）；`summary_prompt_id` 仍是 profile
-内部值，`validate()` 对非 Off 策略统一校验——v1 默认值安全。
+**Two merge rules coexist**: budget fields use "follow builtin when config equals historical default", whereas compaction uses "take config wholesale when config strategy is non-Off, otherwise take builtin". The latter prevents dead code in the builtin layer while making config activation take effect immediately; the former ensures untouched fields evolve alongside builtins. Any newly added field must pick one of these two rules and document it here. In addition, the configuration surface for `CompactionPolicy.trigger_ratio` and `retain_ratio` is `session.compaction.trigger_ratio` / `retain_ratio` (`0` = follow profile default); `summary_prompt_id` remains profile-internal, and `validate()` uniformly validates non-`Off` strategies -- v1 defaults are safe.
 
-### 4.2 fail-closed 与已持久化 binding 的兼容
+### 4.2 Fail-Closed Behavior and Compatibility with Persisted Bindings
 
-- 已知 `provider_type`（v1：`openai-chat`、`embedded`、`test`）总能解析到内置
-  profile——**fail-closed 不等于把现有配置挡在门外**，迁移负担为零。
-  白名单同时是**升级兼容边界**：binding 原样落库（含 `provider_type`，
-  `SessionProviderBinding::validate()` 不约束取值），历史上任何 release 可能
-  持久化过的取值都必须继续可解析，否则老 session 升级后无法恢复。`test`
-  就是为此保留的夹具类型；新增 provider adapter 时必须同步扩展白名单并
-  带升级回归测试。
-- 未知 `provider_type`（未来 adapter）且用户未显式提供 profile：解析报错，session
-  创建被拒绝。绝不静默套用 `generic-openai-chat`。
-- 用户覆盖值必须通过 `ContextPolicy` 的 `validate()`，不合法即拒绝，无部分生效。
+- Known `provider_type` values (v1: `openai-chat`, `embedded`, `test`) always resolve to a built-in profile -- **`fail-closed` does not mean locking out existing configurations**, keeping migration burden at zero.
+  The allowlist is simultaneously an **upgrade-compatibility boundary**: bindings are persisted verbatim (including `provider_type`, whose values `SessionProviderBinding::validate()` does not constrain), so every value any historical release could have persisted must remain resolvable, or older sessions cannot resume after an upgrade. `test` is retained as a fixture type specifically for this reason; adding a new provider adapter must extend this allowlist in lockstep and include upgrade regression tests.
+- Unknown `provider_type` (future adapter) without an explicit user-supplied profile: resolution fails with an error and `Session` creation is rejected. `generic-openai-chat` is never applied silently.
+- User overrides must pass `ContextPolicy::validate()`; invalid overrides are rejected outright with no partial application.
 
-### 4.3 解析时机
+### 4.3 Resolution Timing
 
-binding 选定或切换时解析一次（`registry.rs` 的 `session_binding_for_model` /
-`resolve_session_bound` 一线），产物随请求进入 loop。Session 存续期间 profile 不
-重读配置——中期切 binding 走既有 child 边界机制重新解析。
+Resolution runs once when a binding is selected or switched (along the `session_binding_for_model` / `resolve_session_bound` path in `registry.rs`), and the resolved artifact enters the loop with the request. Profiles do not re-read configuration during a `Session` lifetime -- mid-session binding switches re-resolve through the existing child-boundary mechanism.
 
-## 5. 权限天花板
+## 5. Permission Ceiling
 
-roadmap 已划线："（Harness Profile）不能依赖不透明的模型名猜测来放宽权限"
-（`docs/roadmap.md` 配置节）。落地为三条硬规则：
+The roadmap draws a clear line: "`HarnessProfile` must never rely on opaque model-name guessing to relax permissions" (`docs/roadmap.md`, Configuration section). This lands as three hard rules:
 
-1. **schema 隔绝**：`HarnessProfile` 及其子结构没有权限、effect、policy、工具
-   allowlist 字段；`serde(deny_unknown_fields)` 使任何试图夹带权限语义的配置键
-   在解析期报错，而非忽略。
-2. **域校验**：resolve 完成后断言 profile 只影响 prompt 文本、请求预算与 loop
-   内部节奏；`latte-engine` 的 authority、permission、deny glob 路径不读取 profile。
-3. **内置 profile 优先级最低**：用户覆盖只能收紧（调小预算）或改写 prompt 文本，
-   不能把任何 fail-closed 校验改为放行。
+1. **Schema isolation**: `HarnessProfile` and its substructures contain no permission, `Effect`, policy, or tool allowlist fields; `serde(deny_unknown_fields)` causes any configuration key attempting to smuggle permission semantics to fail at parse time rather than being ignored.
+2. **Domain validation**: post-resolution assertions guarantee that a profile affects only prompt text, request budgets, and internal loop cadence; authority, permission, and deny-glob paths in `latte-engine` never read the profile.
+3. **Lowest precedence for built-in profiles**: user overrides can only tighten (reduce budgets) or rewrite prompt text, and can never turn any `fail-closed` check into a pass.
 
-## 6. 快照与持久化
+## 6. Snapshot and Persistence
 
-**决策：快照字段并入 `SessionProviderBinding`**（`latte-core/src/session.rs:115-127`），
-新增三个字段，与既有 `config_fingerprint` / `tools_fingerprint` 同构：
+**Decision: Fold snapshot fields into `SessionProviderBinding`** (`latte-core/src/session.rs:115-127`), adding three fields isomorphic to the existing `config_fingerprint` / `tools_fingerprint`:
 
 ```rust
 pub struct SessionProviderBinding {
-    // ... 现有字段不变 ...
+    // ... existing fields unchanged ...
     pub profile_id: String,
     pub profile_version: ProfileVersion,
-    /// resolved profile 数据的稳定哈希，resume 时一致性校验。
+    /// Stable hash of the resolved profile data, checked for consistency on resume.
     pub profile_fingerprint: String,
 }
 ```
 
-- **不存整个 profile 数据**，只存标识 + 版本 + 指纹。数据可由代码内置 catalog +
-  配置重放得到；指纹用于检测"重放结果与创建时不一致"（配置漂移）。
-- resume 校验：指纹不一致时**按记录的语义继续**（fail-open 向后兼容）并产生一条
-  显式 warning 事件（transcript 可见），不阻断恢复——阻断会把"用户改了配置"变成
-  "旧 session 全部不可用"。权限相关变更不受此豁免（见 §5：profile 本就不携带
-  权限）。
-- `BindingChanged`（`session.rs:408`）事件 payload 带上三个新字段，SSE 消费者
-  （TUI/server 投影）可见模型行为参数的变化。
+- **Do not persist full profile data** -- store only identifier + version + fingerprint. Full data can be reconstructed from the built-in code catalog + config replay; the fingerprint detects when the replayed result diverges from creation time (configuration drift).
+- Resume validation: on fingerprint mismatch, **continue under the recorded semantics** (fail-open backward compatibility) and emit an explicit warning event (visible in the transcript) rather than blocking recovery -- blocking would turn "the user edited config" into "all historical sessions are unusable". Permission-related changes are not covered by this exemption (see §5: profiles carry no permissions in the first place).
+- The `BindingChanged` (`session.rs:408`) event payload carries the three new fields so SSE consumers (TUI/server projections) can observe changes in model behavior parameters.
 
-## 7. 版本与迁移
+## 7. Versioning and Migration
 
-- `ProfileVersion.minor`：新增可选字段、模板措辞调整。旧快照直接兼容。
-- `ProfileVersion.major`：语义不兼容（预算推导规则变化、槽位含义变化）。旧 session
-  resume 时按记录的 `(profile_id, major)` 选择执行路径：内置 catalog 保留历史
-  major 版本的只读副本（数量预期 ≤ 2），不为旧版本执行新语义。
-- 内置 catalog 的版本演进属于代码变更，走正常 PR 评审；用户 profile 的版本由
-  config 显式声明，缺省绑定内置最新 minor。
+- `ProfileVersion.minor`: adds optional fields or adjusts template wording. Historical snapshots remain directly compatible.
+- `ProfileVersion.major`: incompatible semantics (budget derivation rules change or slot meanings change). On `Session` resume, the execution path is chosen by the recorded `(profile_id, major)`: the built-in catalog retains read-only copies of historical major versions (expected count <= 2) and never executes new semantics against older versions.
+- Version evolution of the built-in catalog is a code change subject to normal PR review; user profile versions are declared explicitly in config and bind to the latest built-in minor by default.
 
-## 8. 首个消费者：context compaction 集成点
+## 8. First Consumer: Context Compaction Integration Points
 
-profile 的价值由真实消费者逼出形状；v1 的唯一消费者是 compaction。
+A profile's shape should be driven by a real consumer; in v1, the sole consumer is compaction.
 
-1. **ContextPolicy 替换全局策略**。`crates/latte-code/src/lib.rs:78/149/182` 构造
-   `SessionHistoryPolicy` 的位置改为从 resolved profile 取；config `session` 段
-   语义并入 `profiles` 覆盖层（保留一段废弃期，读旧段时 warning）。
-2. **摘要 turn 替代静默丢弃**。窗口构建（`session.rs:1236-1252`）在 break 处记录
-   被丢弃的 segment 范围；当策略为 `SummarizeOnDiscard` 且触发条件满足：
-   - 以 `agent.summarize` 槽位 prompt + 被丢弃范围发起一次受限 provider 请求
-     （受 `max_summary_source_bytes` 与既有请求超时约束）；
-   - 摘要结果写入一条新的 transcript record（新 `TranscriptKind`，JSONL 权威，
-     投影/回放同步扩展——schema 变更走既有版本化迁移机制）；
-   - 后续窗口构建为 `[system, summary_record, 保留的近期 segments]`。
-   摘要失败不阻断主循环：降级为现状的静默丢弃，并记录失败事件。
-3. **可见性**。每 turn 结束把"估算 token 余量 / 是否临近 compaction 阈值"写入
-   snapshot（进 TUI 状态栏与 server 投影），落实"可解释预算"第一步。
-4. **`/compact` 手动命令**。已落地为 idle-only 的 HTTP 端点与 CLI 子命令（`POST /v1/sessions/{id}/compact`、`latte-code compact <session-id>`），复用同一条摘要路径；TUI slash catalog 暂未包含 `/compact`。
+1. **`ContextPolicy` replaces the global policy**. Construction sites for `SessionHistoryPolicy` at `crates/latte-code/src/lib.rs:78/149/182` switch to reading from the resolved profile; semantics of the config `session` section fold into the `profiles` override layer (retaining a deprecation window that warns when reading the legacy section).
+2. **Summary `Turn` replaces silent discard**. Window construction (`session.rs:1236-1252`) records the discarded segment range at the `break` point; when the strategy is `SummarizeOnDiscard` and trigger conditions hold:
+   - Issue a bounded provider request using the `agent.summarize` slot prompt + discarded range (constrained by `max_summary_source_bytes` and the existing request timeout);
+   - Persist the summary result as a new transcript record (new `TranscriptKind`, JSONL-authoritative, with projections and replay extended in lockstep -- schema changes follow the existing versioned migration mechanism);
+   - Subsequent windows build as `[system, summary_record, retained recent segments]`.
+   Summarization failure never blocks the main loop: it degrades to the current silent-discard behavior and records a failure event.
+3. **Visibility**. At the end of every `Turn`, write "estimated remaining tokens / proximity to compaction threshold" into the snapshot (surfacing in the TUI status bar and server projections), delivering step one of "explainable budgets".
+4. **`/compact` manual command**. Implemented as an idle-only HTTP endpoint and CLI subcommand (`POST /v1/sessions/{id}/compact`, `latte-code compact <session-id>`) reusing the same summarization path; the TUI slash catalog did not initially include `/compact`.
 
-## 9. 测试策略
+## 9. Testing Strategy
 
-按仓库门禁（UT 95% / E2E 90%，见 [E2E 编写手册](../testing/e2e-authoring-guide.md)）：
+Following repository gates (UT 95% / final-binary E2E 90%; see [E2E Authoring Guide](../testing/e2e-authoring-guide.md)):
 
-- **resolution 契约测试**：每个内置 profile 的 fixture 断言"同 binding → 同
-  fingerprint"（确定性）；三层来源覆盖合并的每个字段一例。
-- **fail-closed 用例**：未知 provider_type 无显式 profile；用户覆盖未过
-  `validate()`；覆盖含未知键（deny_unknown_fields）。
-- **权限天花板用例**：profile 解析结果不含任何权限域字段的类型级断言。
-- **compaction 路径 E2E**：loopback provider 驱动超长历史触发窗口截断 → 断言摘要
-  record 落盘、后续请求包含摘要、静默丢弃降级路径、`/compact` 路径。
-- **快照一致性**：resume 时指纹漂移产生 warning 事件且不阻断。
+- **Resolution contract tests**: fixtures for every built-in profile asserting "same binding -> same fingerprint" (determinism); one case per field for three-layer source override merging.
+- **Fail-closed cases**: unknown `provider_type` without an explicit profile; user overrides failing `validate()`; overrides containing unknown keys (`deny_unknown_fields`).
+- **Permission ceiling cases**: type-level assertions that resolved profile outputs contain zero permission-domain fields.
+- **Compaction-path E2E**: loopback provider driving overlong history to trigger window truncation -> assert summary record persistence on disk, summary inclusion in subsequent requests, silent-discard fallback path, and `/compact` path.
+- **Snapshot consistency**: fingerprint drift on resume emits a warning event without blocking.
 
-## 10. 非目标
+## 10. Non-Goals
 
-- 不做 capability negotiation、未知 profile 的运行时协商（v1 只有静态解析）。
-- 不做 per-profile conformance suite（待多 profile 并存后按 roadmap 补齐）。
-- 不做 Provider adapter（Anthropic / Responses API 仍是独立未完成项）。
-- 不实现 `ToolPresentation` / `StopSemantics` 的任何行为。
-- 不做精确 tokenizer、跨 session 的 profile 用量统计。
-- 不改变 latte-engine 的 authority / permission 任何路径。
+- No capability negotiation or runtime negotiation for unknown profiles (v1 uses static resolution only).
+- No per-profile conformance suite yet (to be added per roadmap once multiple profiles coexist).
+- No new Provider adapters (Anthropic / Responses API remain separate open items).
+- No behavioral implementation of `ToolPresentation` or `StopSemantics`.
+- No exact tokenizer or cross-session profile usage accounting.
+- No changes to any authority or permission path in `latte-engine`.
 
-## 11. 分期
+## 11. Phasing
 
-- **v1（本设计）**：类型 + 解析管道 + 权限天花板 + 快照持久化 + context/prompt
-  两维 + compaction 消费 + `/compact` + 可见性。
-- **v2（多 provider 时期）**：`ToolPresentation`（schema 呈现）、`StopSemantics`
-  （stop 映射）、fail-closed fallback 的 conformance suite、精确 token 计量。
+- **v1 (this design)**: types + resolution pipeline + permission ceiling + snapshot persistence + context/prompt dimensions + compaction consumer + `/compact` + visibility.
+- **v2 (multi-provider era)**: `ToolPresentation` (schema presentation), `StopSemantics` (stop mapping), conformance suite for `fail-closed` fallback, and exact token accounting.
 
-## 关联文档
+## Related Documents
 
-- [能力 Roadmap](../roadmap.md)——"配置、凭据与模型连接"节的 Harness Profile 条目
-- [全局 Session 与数据存储](data-storage.md)——binding 持久化与 fingerprint 惯例
-- [Agent Runtime 运行契约](agent-runtime.md)——loop 消费侧契约
+- [Capability Roadmap](../roadmap.md) -- `HarnessProfile` entry under "Configuration, Credentials, and Model Connectivity"
+- [Global Session and Data Storage](data-storage.md) -- binding persistence and fingerprint conventions
+- [Agent Runtime Contract](agent-runtime.md) -- loop consumer contract

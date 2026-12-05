@@ -39,10 +39,12 @@ pub enum ClientError {
     Unauthorized(String),
     /// A revision fence conflict. Exit 1.
     Conflict(String),
+    /// An `Idempotency-Key` / `command_id` was reused with a different payload. Exit 1.
+    IdempotencyMismatch(String),
     /// An internal server or infrastructure failure. Exit 70.
     Internal(String),
-    /// Any other failure. Exit 1.
-    Failed(String),
+    /// Any other unclassified client/protocol failure. Exit 1.
+    Unclassified(String),
 }
 
 impl ClientError {
@@ -53,7 +55,7 @@ impl ClientError {
             Self::Usage(_) => 2,
             Self::NotFound(_) => 4,
             Self::Unauthorized(_) | Self::Internal(_) => 70,
-            Self::Conflict(_) | Self::Failed(_) => 1,
+            Self::Conflict(_) | Self::IdempotencyMismatch(_) | Self::Unclassified(_) => 1,
         }
     }
 
@@ -66,7 +68,8 @@ impl ClientError {
             Self::Unauthorized(_) => "unauthorized",
             Self::Internal(_) => "internal",
             Self::Conflict(_) => "conflict",
-            Self::Failed(_) => "failed",
+            Self::IdempotencyMismatch(_) => "idempotency_mismatch",
+            Self::Unclassified(_) => "unclassified",
         }
     }
 
@@ -79,8 +82,24 @@ impl ClientError {
             | Self::Unauthorized(message)
             | Self::Internal(message)
             | Self::Conflict(message)
-            | Self::Failed(message) => message,
+            | Self::IdempotencyMismatch(message)
+            | Self::Unclassified(message) => message,
         }
+    }
+
+    /// Returns `true` when the server explicitly rejected the request without
+    /// accepting it, as opposed to an ambiguous transport/server failure where
+    /// the request may already have landed.
+    #[must_use]
+    pub const fn is_certified_rejection(&self) -> bool {
+        matches!(
+            self,
+            Self::Usage(_)
+                | Self::NotFound(_)
+                | Self::Unauthorized(_)
+                | Self::Conflict(_)
+                | Self::IdempotencyMismatch(_)
+        )
     }
 }
 
@@ -97,17 +116,29 @@ fn network(error: reqwest::Error) -> ClientError {
     if error.is_connect() || error.is_timeout() {
         ClientError::Unreachable(error.to_string())
     } else {
-        ClientError::Failed(error.to_string())
+        ClientError::Unclassified(error.to_string())
     }
 }
 
 fn map_error_status(status: reqwest::StatusCode, body: &Value) -> ClientError {
-    let message = body
-        .get("error")
+    let error = body.get("error");
+    let message = error
         .and_then(|error| error.get("message"))
         .and_then(Value::as_str)
         .unwrap_or("server error")
         .to_string();
+    match error
+        .and_then(|error| error.get("type"))
+        .and_then(Value::as_str)
+    {
+        Some("unauthorized") => return ClientError::Unauthorized(message),
+        Some("not_found") => return ClientError::NotFound(message),
+        Some("rejected") => return ClientError::Usage(message),
+        Some("conflict") => return ClientError::Conflict(message),
+        Some("idempotency_mismatch") => return ClientError::IdempotencyMismatch(message),
+        Some("failed") => return ClientError::Internal(format!("{status}: {message}")),
+        _ => {}
+    }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         ClientError::Unauthorized(message)
     } else if status == reqwest::StatusCode::NOT_FOUND {
@@ -116,10 +147,12 @@ fn map_error_status(status: reqwest::StatusCode, body: &Value) -> ClientError {
         ClientError::Usage(message)
     } else if status == reqwest::StatusCode::CONFLICT {
         ClientError::Conflict(message)
+    } else if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        ClientError::IdempotencyMismatch(message)
     } else if status.is_server_error() {
         ClientError::Internal(format!("{status}: {message}"))
     } else {
-        ClientError::Failed(format!("{status}: {message}"))
+        ClientError::Unclassified(format!("{status}: {message}"))
     }
 }
 
@@ -154,15 +187,17 @@ pub struct ParsedSessionCommand {
     pub json: bool,
     pub server: Option<String>,
     pub token: Option<String>,
+    pub permission_mode: Option<latte_core::PermissionMode>,
 }
 
 /// Parses `run`/`list`/`show`/`resume` plus the shared `--json`/`--server`/
 /// `--token` flags (accepted in any position). `--focus` is only valid on
-/// `run`.
+/// `run`; `--auto` and `--permission-mode` are valid on `run` and `resume`.
 ///
 /// # Errors
 /// Returns a usage message for unknown commands/options, missing values, wrong
 /// arity, or malformed session ids.
+#[allow(clippy::too_many_lines)]
 pub fn parse_session_command(args: &[String]) -> Result<ParsedSessionCommand, String> {
     let (name, rest) = args.split_first().ok_or_else(|| {
         "expected a command: run | list | show | context | compact | resume".to_string()
@@ -171,6 +206,7 @@ pub fn parse_session_command(args: &[String]) -> Result<ParsedSessionCommand, St
     let mut server = None;
     let mut token = None;
     let mut focus = None;
+    let mut permission_mode = None;
     let mut positional = Vec::new();
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
@@ -188,6 +224,22 @@ pub fn parse_session_command(args: &[String]) -> Result<ParsedSessionCommand, St
                 focus = Some(PathBuf::from(next_value(&mut iter, "--focus")?));
             }
             "--focus" => return Err("--focus is only valid with run".to_string()),
+            "--auto" if name == "run" || name == "resume" => {
+                permission_mode = Some(latte_core::PermissionMode::FullAuto);
+            }
+            "--auto" => return Err("--auto is only valid with run or resume".to_string()),
+            "--permission-mode" if name == "run" || name == "resume" => {
+                let raw = next_value(&mut iter, "--permission-mode")?;
+                let mode = latte_core::PermissionMode::parse_mode(&raw).map_err(|_| {
+                    format!(
+                        "invalid --permission-mode `{raw}`: expected ask, auto-edit, or full-auto"
+                    )
+                })?;
+                permission_mode = Some(mode);
+            }
+            "--permission-mode" => {
+                return Err("--permission-mode is only valid with run or resume".to_string());
+            }
             // Removed v1 flags that must remain hard errors.
             flag @ ("--allow" | "--deny") => {
                 return Err(format!(
@@ -262,6 +314,7 @@ pub fn parse_session_command(args: &[String]) -> Result<ParsedSessionCommand, St
         json,
         server,
         token,
+        permission_mode,
     })
 }
 
@@ -288,7 +341,20 @@ pub fn parse_session_id(value: &str) -> Result<SessionId, ClientError> {
 // Terminal classification (pure, mirrors design doc §6.4)
 // ---------------------------------------------------------------------------
 
-/// The terminal outcome of a session, derived from lifecycle + latest turn.
+/// CLI process outcome synthesized from the durable session projection.
+///
+/// Latte Code separates three orthogonal status dimensions:
+/// 1. **Session continuability** (`SessionSnapshot.lifecycle` / [`SessionLifecycle`]):
+///    whether the session can accept a follow-up turn (`ready` means continuable,
+///    not "the last turn succeeded").
+/// 2. **Latest turn outcome** (`SessionTurnSummary.{status, failure_code}`):
+///    whether the most recent turn completed, failed retryably, or ended with
+///    permission denial / cancellation.
+/// 3. **CLI invocation outcome** (`TerminalOutcome`, emitted as top-level
+///    `status` and mapped to process exit code): synthesizes dimensions 1 + 2 so
+///    `{"status": "denied", "data": {"session": {"lifecycle": "ready"}}}` reports
+///    both that this invocation was denied (exit `11`) and that the session
+///    remains continuable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalOutcome {
     Completed,
@@ -324,8 +390,9 @@ impl TerminalOutcome {
     }
 }
 
-/// Classifies a snapshot per the §6.4 exit-code table. Returns `None` while the
-/// session is still running.
+/// Synthesizes [`TerminalOutcome`] from `snapshot.lifecycle` + the latest
+/// [`latte_core::SessionTurnSummary`] per the §6.4 exit-code table. Returns
+/// `None` while the session still has an active running turn.
 #[must_use]
 pub fn classify(snapshot: &SessionSnapshot) -> Option<TerminalOutcome> {
     match snapshot.lifecycle {
@@ -352,9 +419,9 @@ pub fn classify(snapshot: &SessionSnapshot) -> Option<TerminalOutcome> {
     }
 }
 
-/// The newest child turn by ordinal.
+/// The newest child turn by `turn_ordinal`.
 fn latest_turn(snapshot: &SessionSnapshot) -> Option<&latte_core::SessionTurnSummary> {
-    snapshot.turns.iter().max_by_key(|turn| turn.ordinal)
+    snapshot.turns.iter().max_by_key(|turn| turn.turn_ordinal)
 }
 
 /// The result of observing a session to completion.
@@ -406,12 +473,21 @@ impl TurnResult {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
     /// Durable session state changed; refetch the snapshot.
-    SessionChanged { session_id: String, revision: u64 },
+    SessionChanged {
+        session_id: String,
+        session_revision: u64,
+    },
     /// Transient provider progress.
     Progress {
         session_id: String,
         turn_id: String,
         progress: Value,
+    },
+    /// A previously queued follow-up item settled (`dispatched`, `rejected`, or `discarded`).
+    QueueStatus {
+        session_id: String,
+        queue_id: String,
+        status: latte_core::QueuedFollowUpStatus,
     },
     /// The client fell behind or the server signalled a resync.
     ResyncRequired,
@@ -424,12 +500,20 @@ pub fn parse_sse_frame(event_type: Option<&str>, data: &str) -> Option<StreamEve
     match event_type {
         Some("session_changed") => Some(StreamEvent::SessionChanged {
             session_id: value.get("session_id")?.as_str()?.to_string(),
-            revision: value.get("revision")?.as_u64()?,
+            session_revision: value
+                .get("session_revision")
+                .or_else(|| value.get("revision"))?
+                .as_u64()?,
         }),
         Some("progress") => Some(StreamEvent::Progress {
             session_id: value.get("session_id")?.as_str()?.to_string(),
             turn_id: value.get("turn_id")?.as_str()?.to_string(),
             progress: value.get("progress")?.clone(),
+        }),
+        Some("queue_status") => Some(StreamEvent::QueueStatus {
+            session_id: value.get("session_id")?.as_str()?.to_string(),
+            queue_id: value.get("queue_id")?.as_str()?.to_string(),
+            status: serde_json::from_value(value.get("status")?.clone()).ok()?,
         }),
         Some("resync_required") => Some(StreamEvent::ResyncRequired),
         _ => None,
@@ -508,7 +592,7 @@ pub fn render_session_text(snapshot: &SessionSnapshot) -> String {
     );
     let mut out = format!(
         "session {}: {} (revision {})",
-        snapshot.session_id, status, snapshot.revision
+        snapshot.session_id, status, snapshot.session_revision
     );
     if let Some(text) = last_message_text(snapshot) {
         out.push('\n');
@@ -524,7 +608,7 @@ pub fn render_session_row(snapshot: &SessionSnapshot) -> String {
         "{}\t{}\trev {}",
         snapshot.session_id,
         lifecycle_name(snapshot.lifecycle),
-        snapshot.revision
+        snapshot.session_revision
     )
 }
 
@@ -636,14 +720,17 @@ pub fn render_compact(result: &latte_core::ManualCompactionResult) -> String {
         ManualCompactionIdleReason as Reason, ManualCompactionState, ManualCompactionTier as Tier,
     };
     match result.state {
-        ManualCompactionState::Compacted { tier, revision } => {
+        ManualCompactionState::Compacted {
+            tier,
+            session_revision,
+        } => {
             let how = match tier {
                 Tier::Elided => {
                     "elided older tool results into deterministic skeletons (no model request)"
                 }
                 Tier::Summarized => "summarized older history",
             };
-            format!("compacted history ({how}); session revision {revision}")
+            format!("compacted history ({how}); session revision {session_revision}")
         }
         ManualCompactionState::NothingToCompact { reason } => {
             let why = match reason {
@@ -682,7 +769,10 @@ pub trait SessionServer {
     async fn default_binding(&mut self, workspace_id: &str) -> Result<Value, ClientError>;
     /// Creates a session and starts its first turn. Returns the accepted
     /// revision.
-    async fn create_session(
+    /// Creates a session with an optional initial permission mode and returns
+    /// the accepted initial revision.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_session_with_mode(
         &mut self,
         workspace_id: &str,
         session_id: SessionId,
@@ -690,18 +780,17 @@ pub trait SessionServer {
         prompt: &str,
         focus: Option<&Path>,
         binding: &Value,
+        permission_mode: Option<latte_core::PermissionMode>,
     ) -> Result<u64, ClientError>;
-    /// Appends a follow-up turn. Returns the accepted revision and the
-    /// workspace id that owns the session (so the caller can subscribe to
-    /// the correct event stream when the cwd workspace differs). The
-    /// `command_id` is the stable identity of the turn: retries of the same
-    /// turn must reuse it so the server replays instead of duplicating.
-    async fn follow_up(
+    /// Appends a follow-up turn with an optional permission mode override.
+    /// Returns the accepted revision and the workspace id that owns the session.
+    async fn follow_up_with_mode(
         &mut self,
         session_id: &SessionId,
         command_id: &SessionCommandId,
         expected_revision: u64,
         prompt: &str,
+        permission_mode: Option<latte_core::PermissionMode>,
     ) -> Result<(u64, String), ClientError>;
     /// Fetches the authoritative session snapshot.
     async fn snapshot(&mut self, session_id: &SessionId) -> Result<SessionSnapshot, ClientError>;
@@ -737,11 +826,26 @@ pub trait SessionServer {
 
 /// Creates a session and observes it to a terminal state, streaming progress
 /// through `on_progress`. `cancel` resolves on local Ctrl+C.
+#[cfg(test)]
 pub async fn run_session(
     server: &mut impl SessionServer,
     root: &Path,
     prompt: &str,
     focus: Option<&Path>,
+    on_progress: &mut impl FnMut(&str),
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<TurnResult, ClientError> {
+    run_session_with_mode(server, root, prompt, focus, None, on_progress, cancel).await
+}
+
+/// Creates a session with an optional permission mode and observes it to a
+/// terminal state.
+pub async fn run_session_with_mode(
+    server: &mut impl SessionServer,
+    root: &Path,
+    prompt: &str,
+    focus: Option<&Path>,
+    permission_mode: Option<latte_core::PermissionMode>,
     on_progress: &mut impl FnMut(&str),
     cancel: impl std::future::Future<Output = ()>,
 ) -> Result<TurnResult, ClientError> {
@@ -756,15 +860,17 @@ pub async fn run_session(
     };
     let session_id = SessionId::from_uuid(Uuid::now_v7());
     let command_id = SessionCommandId::from_uuid(Uuid::now_v7());
+    let create_fut = server.create_session_with_mode(
+        &workspace_id,
+        session_id,
+        command_id,
+        prompt,
+        focus,
+        &binding,
+        permission_mode,
+    );
     tokio::select! {
-        result = server.create_session(
-            &workspace_id,
-            session_id,
-            command_id,
-            prompt,
-            focus,
-            &binding,
-        ) => result?,
+        result = create_fut => result?,
         () = &mut cancel => {
             // The session may have been created server-side even though the
             // response hasn't arrived; best-effort cancel to avoid leaving
@@ -776,11 +882,26 @@ pub async fn run_session(
 }
 
 /// Appends a follow-up turn and observes the session to a terminal state.
+#[cfg(test)]
 pub async fn resume_session(
     server: &mut impl SessionServer,
     root: &Path,
     session_id: &str,
     prompt: &str,
+    on_progress: &mut impl FnMut(&str),
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<TurnResult, ClientError> {
+    resume_session_with_mode(server, root, session_id, prompt, None, on_progress, cancel).await
+}
+
+/// Appends a follow-up turn with an optional permission mode override and
+/// observes the session to a terminal state.
+pub async fn resume_session_with_mode(
+    server: &mut impl SessionServer,
+    root: &Path,
+    session_id: &str,
+    prompt: &str,
+    permission_mode: Option<latte_core::PermissionMode>,
     on_progress: &mut impl FnMut(&str),
     cancel: impl std::future::Future<Output = ()>,
 ) -> Result<TurnResult, ClientError> {
@@ -798,8 +919,15 @@ pub async fn resume_session(
     // this resume reuses it, so a crash-safe retry replays the acceptance
     // instead of appending a duplicate turn.
     let command_id = SessionCommandId::from_uuid(Uuid::now_v7());
+    let follow_fut = server.follow_up_with_mode(
+        &session_id,
+        &command_id,
+        snapshot.session_revision,
+        prompt,
+        permission_mode,
+    );
     let (_, event_workspace_id) = tokio::select! {
-        result = server.follow_up(&session_id, &command_id, snapshot.revision, prompt) => result?,
+        result = follow_fut => result?,
         () = &mut cancel => return Ok(cancel_session(server, &session_id).await),
     };
     observe_session(
@@ -895,7 +1023,11 @@ async fn observe_session(
                     Some(StreamEvent::Progress { .. }) => {
                         // Progress for another session in the same workspace.
                     }
-                    Some(StreamEvent::SessionChanged { .. } | StreamEvent::ResyncRequired) => {
+                    Some(
+                        StreamEvent::SessionChanged { .. }
+                        | StreamEvent::QueueStatus { .. }
+                        | StreamEvent::ResyncRequired,
+                    ) => {
                         let changed_terminal = tokio::select! {
                             result = check_terminal(server, session_id) => result?,
                             () = &mut cancel => return Ok(cancel_session(server, session_id).await),
@@ -923,7 +1055,7 @@ async fn cancel_session(server: &mut impl SessionServer, session_id: &SessionId)
     if let Some(snapshot) = &snapshot {
         let turn_revision = latest_turn(snapshot).map_or(0, |turn| turn.turn_revision);
         let _ = server
-            .cancel(session_id, snapshot.revision, turn_revision)
+            .cancel(session_id, snapshot.session_revision, turn_revision)
             .await;
     }
     TurnResult::Cancelled { snapshot }
@@ -1083,8 +1215,9 @@ impl EventStream {
             };
             let line_bytes: Vec<u8> = self.buf[..newline].to_vec();
             self.buf.drain(..=newline);
-            let line = String::from_utf8(line_bytes)
-                .map_err(|error| ClientError::Failed(format!("invalid UTF-8 in SSE: {error}")))?;
+            let line = String::from_utf8(line_bytes).map_err(|error| {
+                ClientError::Unclassified(format!("invalid UTF-8 in SSE: {error}"))
+            })?;
             if let Some(event) = self.decoder.line(line.trim_end_matches('\r')) {
                 return Ok(Some(event));
             }
@@ -1152,16 +1285,15 @@ impl ServerHandle {
 
     async fn json(response: reqwest::Response) -> Result<Value, ClientError> {
         let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| ClientError::Failed(format!("cannot read response body: {error}")))?;
+        let bytes = response.bytes().await.map_err(|error| {
+            ClientError::Unclassified(format!("cannot read response body: {error}"))
+        })?;
         if status.is_success() {
             if bytes.is_empty() {
                 return Ok(Value::Null);
             }
             return serde_json::from_slice(&bytes).map_err(|error| {
-                ClientError::Failed(format!("invalid JSON from server: {error}"))
+                ClientError::Unclassified(format!("invalid JSON from server: {error}"))
             });
         }
         let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -1179,7 +1311,9 @@ impl ServerHandle {
             .get("workspace_id")
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .ok_or_else(|| ClientError::Failed("workspace response missing workspace_id".into()))
+            .ok_or_else(|| {
+                ClientError::Unclassified("workspace response missing workspace_id".into())
+            })
     }
 
     /// Maximum number of cursor pages a single list call will fetch. The
@@ -1213,15 +1347,16 @@ impl ServerHandle {
             let value = self.get(&path).await?;
             let sessions = value.get("sessions").cloned().unwrap_or_else(|| json!([]));
             all.extend(
-                serde_json::from_value::<Vec<T>>(sessions)
-                    .map_err(|error| ClientError::Failed(format!("invalid {what}: {error}")))?,
+                serde_json::from_value::<Vec<T>>(sessions).map_err(|error| {
+                    ClientError::Unclassified(format!("invalid {what}: {error}"))
+                })?,
             );
             match value.get("next_cursor").and_then(Value::as_str) {
                 None => return Ok(all),
                 Some(next) => cursor = Some(next.to_owned()),
             }
         }
-        Err(ClientError::Failed(format!(
+        Err(ClientError::Unclassified(format!(
             "session listing exceeded {} pages",
             Self::MAX_SESSION_PAGES
         )))
@@ -1243,12 +1378,11 @@ impl ServerHandle {
     /// Fetches the authoritative snapshot for one session.
     pub async fn snapshot(&self, session_id: &SessionId) -> Result<SessionSnapshot, ClientError> {
         let value = self.get(&format!("/v1/sessions/{session_id}")).await?;
-        let snapshot = value
-            .get("snapshot")
-            .cloned()
-            .ok_or_else(|| ClientError::Failed("snapshot response missing snapshot".into()))?;
+        let snapshot = value.get("snapshot").cloned().ok_or_else(|| {
+            ClientError::Unclassified("snapshot response missing snapshot".into())
+        })?;
         serde_json::from_value(snapshot)
-            .map_err(|error| ClientError::Failed(format!("invalid snapshot: {error}")))
+            .map_err(|error| ClientError::Unclassified(format!("invalid snapshot: {error}")))
     }
 
     /// Fetches a session snapshot, returning `None` if the session does not exist.
@@ -1273,9 +1407,9 @@ impl ServerHandle {
         let usage = value
             .get("usage")
             .cloned()
-            .ok_or_else(|| ClientError::Failed("context response missing usage".into()))?;
+            .ok_or_else(|| ClientError::Unclassified("context response missing usage".into()))?;
         serde_json::from_value(usage)
-            .map_err(|error| ClientError::Failed(format!("invalid context usage: {error}")))
+            .map_err(|error| ClientError::Unclassified(format!("invalid context usage: {error}")))
     }
 
     /// Drives the idle-only manual compact operation. The endpoint is
@@ -1295,34 +1429,42 @@ impl ServerHandle {
         let snapshot = value
             .get("snapshot")
             .cloned()
-            .ok_or_else(|| ClientError::Failed("compact response missing snapshot".into()))?;
+            .ok_or_else(|| ClientError::Unclassified("compact response missing snapshot".into()))?;
         let state = value
             .get("state")
             .cloned()
-            .ok_or_else(|| ClientError::Failed("compact response missing state".into()))?;
+            .ok_or_else(|| ClientError::Unclassified("compact response missing state".into()))?;
         Ok(latte_core::ManualCompactionResult {
             snapshot: serde_json::from_value(snapshot)
-                .map_err(|error| ClientError::Failed(format!("invalid snapshot: {error}")))?,
-            state: serde_json::from_value(state)
-                .map_err(|error| ClientError::Failed(format!("invalid compact state: {error}")))?,
+                .map_err(|error| ClientError::Unclassified(format!("invalid snapshot: {error}")))?,
+            state: serde_json::from_value(state).map_err(|error| {
+                ClientError::Unclassified(format!("invalid compact state: {error}"))
+            })?,
         })
     }
 
-    /// Creates a session and starts its first turn.
-    pub async fn create_session(
+    /// Creates a session with an optional initial permission mode and starts
+    /// its first turn.
+    pub async fn create_session_with_mode(
         &self,
         workspace_id: &str,
         session_id: SessionId,
         command_id: SessionCommandId,
         prompt: &str,
         binding: &Value,
+        permission_mode: Option<latte_core::PermissionMode>,
     ) -> Result<u64, ClientError> {
-        let body = json!({
+        let mut body = json!({
             "session_id": session_id.to_string(),
             "command_id": command_id.to_string(),
             "prompt": prompt,
             "binding": binding,
         });
+        if let Some(mode) = permission_mode
+            && let Some(object) = body.as_object_mut()
+        {
+            object.insert("permission_mode".into(), json!(mode));
+        }
         let value = self
             .post(
                 &format!("/v1/workspaces/{workspace_id}/sessions"),
@@ -1333,25 +1475,73 @@ impl ServerHandle {
         value
             .get("accepted_revision")
             .and_then(Value::as_u64)
-            .ok_or_else(|| ClientError::Failed("create response missing accepted_revision".into()))
+            .ok_or_else(|| {
+                ClientError::Unclassified("create response missing accepted_revision".into())
+            })
     }
 
-    /// Appends a follow-up turn to an existing session. The caller supplies a
-    /// stable `command_id` for the turn: every HTTP attempt of the same turn
-    /// reuses it, so a crash-safe retry replays the durable acceptance
-    /// instead of appending a duplicate turn.
+    /// Updates a session's durable permission mode with an optional server-owned
+    /// version CAS fence, returning the transaction's committed
+    /// `(permission_mode, permission_mode_version)`.
+    pub async fn set_permission_mode_versioned(
+        &self,
+        session_id: &SessionId,
+        permission_mode: latte_core::PermissionMode,
+        expected_permission_mode_version: Option<u64>,
+    ) -> Result<(latte_core::PermissionMode, u64), ClientError> {
+        let mut body = json!({ "permission_mode": permission_mode });
+        if let Some(version) = expected_permission_mode_version
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("expected_permission_mode_version".into(), json!(version));
+        }
+        let value = self
+            .post(
+                &format!("/v1/sessions/{session_id}/permission-mode"),
+                body,
+                None,
+            )
+            .await?;
+        let confirmed_mode = value
+            .get("permission_mode")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ClientError::Unclassified("permission-mode response missing permission_mode".into())
+            })
+            .and_then(|raw| {
+                latte_core::PermissionMode::parse_mode(raw).map_err(ClientError::Unclassified)
+            })?;
+        let confirmed_version = value
+            .get("permission_mode_version")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                ClientError::Unclassified(
+                    "permission-mode response missing permission_mode_version".into(),
+                )
+            })?;
+        Ok((confirmed_mode, confirmed_version))
+    }
+
+    /// Appends a follow-up turn while atomically verifying that the server's
+    /// durable permission mode matches `expected_permission_mode` when provided.
     pub async fn follow_up(
         &self,
         session_id: &SessionId,
         command_id: &SessionCommandId,
         expected_revision: u64,
         prompt: &str,
+        expected_permission_mode: Option<latte_core::PermissionMode>,
     ) -> Result<(), ClientError> {
-        let body = json!({
+        let mut body = json!({
             "command_id": command_id.to_string(),
             "prompt": prompt,
             "expected_session_revision": expected_revision,
         });
+        if let Some(expected_mode) = expected_permission_mode
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("expected_permission_mode".into(), json!(expected_mode));
+        }
         self.post(
             &format!("/v1/sessions/{session_id}/follow-up"),
             body,
@@ -1406,11 +1596,11 @@ impl ServerHandle {
             .await?;
         let snapshot = value
             .get("snapshot")
-            .ok_or_else(|| ClientError::Failed("fork response missing snapshot".into()))?;
+            .ok_or_else(|| ClientError::Unclassified("fork response missing snapshot".into()))?;
         let session_id = snapshot
             .get("session_id")
             .and_then(Value::as_str)
-            .ok_or_else(|| ClientError::Failed("fork snapshot missing session_id".into()))?;
+            .ok_or_else(|| ClientError::Unclassified("fork snapshot missing session_id".into()))?;
         parse_session_id(session_id)
     }
 
@@ -1430,23 +1620,71 @@ impl ServerHandle {
         Ok(())
     }
 
-    /// Queues a follow-up prompt for a busy session. Returns the queue position.
+    #[cfg(test)]
     pub async fn queue_follow_up(
         &self,
         session_id: &SessionId,
         prompt: &str,
-    ) -> Result<u64, ClientError> {
+        expected_permission_mode: Option<latte_core::PermissionMode>,
+    ) -> Result<(Option<String>, u64), ClientError> {
+        self.queue_follow_up_with_id(session_id, None, prompt, expected_permission_mode)
+            .await
+    }
+
+    /// Queues a follow-up prompt with an optional client-generated `queue_id` so
+    /// retries after a lost `202` response deduplicate idempotently on v2 servers.
+    /// Older v1 servers returning `202 {"position": n}` without `queue_id` map
+    /// cleanly to `Ok((None, position))`.
+    pub async fn queue_follow_up_with_id(
+        &self,
+        session_id: &SessionId,
+        queue_id: Option<&str>,
+        prompt: &str,
+        expected_permission_mode: Option<latte_core::PermissionMode>,
+    ) -> Result<(Option<String>, u64), ClientError> {
+        let mut body = json!({ "prompt": prompt });
+        if let Some(qid) = queue_id
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("queue_id".into(), json!(qid));
+        }
+        if let Some(expected_mode) = expected_permission_mode
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("expected_permission_mode".into(), json!(expected_mode));
+        }
         let value = self
-            .post(
-                &format!("/v1/sessions/{session_id}/queue"),
-                json!({ "prompt": prompt }),
-                None,
-            )
+            .post(&format!("/v1/sessions/{session_id}/queue"), body, queue_id)
             .await?;
-        value
+        let queue_id = match value.get("queue_id") {
+            None | Some(Value::Null) => None,
+            Some(raw) => Some(
+                raw.as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
+                        ClientError::Unclassified("queue response invalid queue_id".into())
+                    })?
+                    .to_owned(),
+            ),
+        };
+        let position = value
             .get("position")
             .and_then(Value::as_u64)
-            .ok_or_else(|| ClientError::Failed("queue response missing position".into()))
+            .ok_or_else(|| ClientError::Unclassified("queue response missing position".into()))?;
+        Ok((queue_id, position))
+    }
+
+    /// Queries the authoritative status of a queued follow-up item by `queue_id`.
+    pub async fn queued_follow_up_status(
+        &self,
+        session_id: &SessionId,
+        queue_id: &str,
+    ) -> Result<latte_core::QueuedFollowUpStatus, ClientError> {
+        let value = self
+            .get(&format!("/v1/sessions/{session_id}/queue/{queue_id}"))
+            .await?;
+        serde_json::from_value(value)
+            .map_err(|err| ClientError::Unclassified(format!("invalid queue status: {err}")))
     }
 
     /// Provides input for a waiting-input session.
@@ -1464,8 +1702,27 @@ impl ServerHandle {
             "expected_session_revision": session_revision,
             "expected_turn_revision": turn_revision,
         });
-        self.post(&format!("/v1/sessions/{session_id}/input"), body, None)
+        let resp = self
+            .post(&format!("/v1/sessions/{session_id}/input"), body, None)
             .await?;
+        if let Some(snapshot) = resp
+            .get("snapshot")
+            .and_then(|raw| serde_json::from_value::<SessionSnapshot>(raw.clone()).ok())
+            && !snapshot.transcript.has_more
+            && let Some(turn) = snapshot.turns.last()
+            && matches!(
+                turn.status,
+                latte_core::SessionTurnStatus::Failed | latte_core::SessionTurnStatus::Interrupted
+            )
+            && !snapshot.transcript.entries.iter().any(|entry| {
+                entry.kind == latte_core::TranscriptKind::User
+                    && entry.source_key == format!("{}:input:{request_id}:card", turn.turn_id)
+            })
+        {
+            return Err(ClientError::Conflict(
+                "turn cancelled before input was committed".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -1550,7 +1807,9 @@ impl ServerHandle {
         let bindings = value
             .get("bindings")
             .and_then(Value::as_array)
-            .ok_or_else(|| ClientError::Failed("bindings response missing bindings".into()))?;
+            .ok_or_else(|| {
+                ClientError::Unclassified("bindings response missing bindings".into())
+            })?;
         Ok(bindings.clone())
     }
 }
@@ -1654,7 +1913,9 @@ impl SessionServer for ServerClient {
         let id = value
             .get("workspace_id")
             .and_then(Value::as_str)
-            .ok_or_else(|| ClientError::Failed("workspace response missing workspace_id".into()))?
+            .ok_or_else(|| {
+                ClientError::Unclassified("workspace response missing workspace_id".into())
+            })?
             .to_string();
         self.workspace_id = Some(id.clone());
         Ok(id)
@@ -1667,7 +1928,9 @@ impl SessionServer for ServerClient {
         let bindings = value
             .get("bindings")
             .and_then(Value::as_array)
-            .ok_or_else(|| ClientError::Failed("bindings response missing bindings".into()))?;
+            .ok_or_else(|| {
+                ClientError::Unclassified("bindings response missing bindings".into())
+            })?;
         let selected = bindings
             .iter()
             .find(|entry| {
@@ -1686,10 +1949,11 @@ impl SessionServer for ServerClient {
         selected
             .get("binding")
             .cloned()
-            .ok_or_else(|| ClientError::Failed("binding entry missing binding".into()))
+            .ok_or_else(|| ClientError::Unclassified("binding entry missing binding".into()))
     }
 
-    async fn create_session(
+    #[allow(clippy::too_many_arguments)]
+    async fn create_session_with_mode(
         &mut self,
         workspace_id: &str,
         session_id: SessionId,
@@ -1697,14 +1961,20 @@ impl SessionServer for ServerClient {
         prompt: &str,
         focus: Option<&Path>,
         binding: &Value,
+        permission_mode: Option<latte_core::PermissionMode>,
     ) -> Result<u64, ClientError> {
-        let body = json!({
+        let mut body = json!({
             "session_id": session_id.to_string(),
             "command_id": command_id.to_string(),
             "prompt": prompt,
             "binding": binding,
             "focus": focus.map(|path| path.display().to_string()),
         });
+        if let Some(mode) = permission_mode
+            && let Some(object) = body.as_object_mut()
+        {
+            object.insert("permission_mode".into(), json!(mode));
+        }
         let value = self
             .post(
                 &format!("/v1/workspaces/{workspace_id}/sessions"),
@@ -1715,21 +1985,29 @@ impl SessionServer for ServerClient {
         value
             .get("accepted_revision")
             .and_then(Value::as_u64)
-            .ok_or_else(|| ClientError::Failed("create response missing accepted_revision".into()))
+            .ok_or_else(|| {
+                ClientError::Unclassified("create response missing accepted_revision".into())
+            })
     }
 
-    async fn follow_up(
+    async fn follow_up_with_mode(
         &mut self,
         session_id: &SessionId,
         command_id: &SessionCommandId,
         expected_revision: u64,
         prompt: &str,
+        permission_mode: Option<latte_core::PermissionMode>,
     ) -> Result<(u64, String), ClientError> {
-        let body = json!({
+        let mut body = json!({
             "command_id": command_id.to_string(),
             "prompt": prompt,
             "expected_session_revision": expected_revision,
         });
+        if let Some(mode) = permission_mode
+            && let Some(object) = body.as_object_mut()
+        {
+            object.insert("permission_mode".into(), json!(mode));
+        }
         // Follow-up is a durable mutation: the stable command_id doubles as
         // the Idempotency-Key so a timeout/retry replays instead of
         // appending a duplicate turn.
@@ -1744,24 +2022,25 @@ impl SessionServer for ServerClient {
             .get("accepted_revision")
             .and_then(Value::as_u64)
             .ok_or_else(|| {
-                ClientError::Failed("follow-up response missing accepted_revision".into())
+                ClientError::Unclassified("follow-up response missing accepted_revision".into())
             })?;
         let workspace_id = value
             .get("workspace_id")
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .ok_or_else(|| ClientError::Failed("follow-up response missing workspace_id".into()))?;
+            .ok_or_else(|| {
+                ClientError::Unclassified("follow-up response missing workspace_id".into())
+            })?;
         Ok((revision, workspace_id))
     }
 
     async fn snapshot(&mut self, session_id: &SessionId) -> Result<SessionSnapshot, ClientError> {
         let value = self.get(&format!("/v1/sessions/{session_id}")).await?;
-        let snapshot = value
-            .get("snapshot")
-            .cloned()
-            .ok_or_else(|| ClientError::Failed("snapshot response missing snapshot".into()))?;
+        let snapshot = value.get("snapshot").cloned().ok_or_else(|| {
+            ClientError::Unclassified("snapshot response missing snapshot".into())
+        })?;
         serde_json::from_value(snapshot)
-            .map_err(|error| ClientError::Failed(format!("invalid snapshot: {error}")))
+            .map_err(|error| ClientError::Unclassified(format!("invalid snapshot: {error}")))
     }
 
     async fn context_usage(&mut self, session_id: &SessionId) -> Result<ContextUsage, ClientError> {
@@ -1831,7 +2110,7 @@ impl SessionServer for ServerClient {
 
     async fn next_event(&mut self) -> Result<Option<StreamEvent>, ClientError> {
         let Some(events) = self.events.as_mut() else {
-            return Err(ClientError::Failed("event stream not open".into()));
+            return Err(ClientError::Unclassified("event stream not open".into()));
         };
         if events.done {
             return Ok(None);
@@ -1873,7 +2152,7 @@ mod tests {
 
     fn binding() -> SessionProviderBinding {
         SessionProviderBinding {
-            version: 1,
+            binding_version: 1,
             provider_name: "main".into(),
             provider_type: "openai-chat".into(),
             protocol: "openai-chat".into(),
@@ -1890,9 +2169,11 @@ mod tests {
     fn snapshot(lifecycle: SessionLifecycle, runs: Vec<SessionTurnSummary>) -> SessionSnapshot {
         SessionSnapshot {
             session_id: SessionId::from_uuid(Uuid::now_v7()),
-            revision: 1,
+            session_revision: 1,
             sequence: 0,
             lifecycle,
+            permission_mode: latte_core::PermissionMode::Ask,
+            permission_mode_version: 0,
             binding: binding(),
             latest_turn_id: runs.last().map(|run| run.turn_id),
             active_turn_id: None,
@@ -1914,7 +2195,7 @@ mod tests {
         SessionTurnSummary {
             turn_id: TurnId::from_uuid(Uuid::now_v7()),
             parent_turn_id: None,
-            ordinal: 1,
+            turn_ordinal: 1,
             status,
             turn_revision: 1,
             completed_at_ms: None,
@@ -2022,6 +2303,32 @@ mod tests {
             error.contains("--deny") && error.contains("permission API"),
             "unexpected error: {error}"
         );
+        // `--auto` and `--permission-mode` parse cleanly on `run` and `resume`
+        // and reject invalid modes or non-turn subcommands.
+        let auto_run = parse_session_command(&args(&["run", "--auto", "fix", "bug"])).unwrap();
+        assert_eq!(
+            auto_run.permission_mode,
+            Some(latte_core::PermissionMode::FullAuto)
+        );
+        let auto_edit = parse_session_command(&args(&[
+            "resume",
+            "01900000-0000-7000-8000-000000000001",
+            "--permission-mode",
+            "auto-edit",
+            "continue",
+        ]))
+        .unwrap();
+        assert_eq!(
+            auto_edit.permission_mode,
+            Some(latte_core::PermissionMode::AutoEdit)
+        );
+        assert!(parse_session_command(&args(&["list", "--auto"])).is_err());
+        assert!(
+            parse_session_command(&args(&["show", "--permission-mode", "ask", "foo"])).is_err()
+        );
+        assert!(
+            parse_session_command(&args(&["run", "--permission-mode", "bogus", "hi"])).is_err()
+        );
     }
 
     #[test]
@@ -2100,9 +2407,9 @@ mod tests {
         );
         // The newest run by ordinal wins.
         let mut older = turn_summary(SessionTurnStatus::Failed, None);
-        older.ordinal = 1;
+        older.turn_ordinal = 1;
         let mut newer = turn_summary(SessionTurnStatus::Completed, None);
-        newer.ordinal = 2;
+        newer.turn_ordinal = 2;
         assert_eq!(
             classify(&snapshot(SessionLifecycle::Ready, vec![older, newer])),
             Some(TerminalOutcome::Completed)
@@ -2134,11 +2441,21 @@ mod tests {
         assert_eq!(
             parse_sse_frame(
                 Some("session_changed"),
+                r#"{"session_id":"01900000-0000-7000-8000-000000000001","session_revision":7}"#
+            ),
+            Some(StreamEvent::SessionChanged {
+                session_id: "01900000-0000-7000-8000-000000000001".into(),
+                session_revision: 7
+            })
+        );
+        assert_eq!(
+            parse_sse_frame(
+                Some("session_changed"),
                 r#"{"session_id":"01900000-0000-7000-8000-000000000001","revision":7}"#
             ),
             Some(StreamEvent::SessionChanged {
                 session_id: "01900000-0000-7000-8000-000000000001".into(),
-                revision: 7
+                session_revision: 7
             })
         );
         let progress = parse_sse_frame(
@@ -2175,7 +2492,7 @@ mod tests {
             event,
             StreamEvent::SessionChanged {
                 session_id: "s".into(),
-                revision: 1
+                session_revision: 1
             }
         );
         // Comments and keepalives are ignored.
@@ -2267,9 +2584,16 @@ mod tests {
         assert_eq!(ClientError::NotFound("x".into()).exit_code(), 4);
         assert_eq!(ClientError::Unauthorized("x".into()).exit_code(), 70);
         assert_eq!(ClientError::Conflict("x".into()).exit_code(), 1);
+        assert_eq!(ClientError::IdempotencyMismatch("x".into()).exit_code(), 1);
+        assert_eq!(
+            ClientError::IdempotencyMismatch("x".into()).code(),
+            "idempotency_mismatch"
+        );
+        assert_eq!(ClientError::IdempotencyMismatch("x".into()).message(), "x");
         assert_eq!(ClientError::Internal("x".into()).exit_code(), 70);
         assert_eq!(ClientError::Internal("x".into()).code(), "internal");
-        assert_eq!(ClientError::Failed("x".into()).exit_code(), 1);
+        assert_eq!(ClientError::Unclassified("x".into()).exit_code(), 1);
+        assert_eq!(ClientError::Unclassified("x".into()).code(), "unclassified");
     }
 
     // -- mock server + orchestration ----------------------------------------
@@ -2358,7 +2682,7 @@ mod tests {
     impl SessionServer for MockServer {
         async fn resolve_workspace(&mut self, _root: &Path) -> Result<String, ClientError> {
             if self.fail_resolve {
-                return Err(ClientError::Failed("resolve failed".into()));
+                return Err(ClientError::Unclassified("resolve failed".into()));
             }
             if self.park_resolve {
                 std::future::pending::<()>().await;
@@ -2379,7 +2703,7 @@ mod tests {
             Ok(self.binding.clone())
         }
 
-        async fn create_session(
+        async fn create_session_with_mode(
             &mut self,
             _workspace_id: &str,
             session_id: SessionId,
@@ -2387,9 +2711,10 @@ mod tests {
             prompt: &str,
             focus: Option<&Path>,
             _binding: &Value,
+            _permission_mode: Option<latte_core::PermissionMode>,
         ) -> Result<u64, ClientError> {
             if self.fail_create {
-                return Err(ClientError::Failed("create rejected".into()));
+                return Err(ClientError::Unclassified("create rejected".into()));
             }
             if self.park_create {
                 if let Some(signal) = self.create_signal.take() {
@@ -2406,12 +2731,13 @@ mod tests {
             Ok(1)
         }
 
-        async fn follow_up(
+        async fn follow_up_with_mode(
             &mut self,
             session_id: &SessionId,
             command_id: &SessionCommandId,
             expected_revision: u64,
             prompt: &str,
+            _permission_mode: Option<latte_core::PermissionMode>,
         ) -> Result<(u64, String), ClientError> {
             if self.park_follow_up {
                 if let Some(signal) = self.follow_up_signal.take() {
@@ -2454,14 +2780,16 @@ mod tests {
                 .lock()
                 .unwrap()
                 .pop_front()
-                .unwrap_or(Err(ClientError::Failed("snapshot queue empty".into())))
+                .unwrap_or(Err(ClientError::Unclassified(
+                    "snapshot queue empty".into(),
+                )))
         }
 
         async fn context_usage(
             &mut self,
             _session_id: &SessionId,
         ) -> Result<ContextUsage, ClientError> {
-            Err(ClientError::Failed(
+            Err(ClientError::Unclassified(
                 "context usage is not scripted on the mock server".into(),
             ))
         }
@@ -2470,7 +2798,7 @@ mod tests {
             &mut self,
             _session_id: &SessionId,
         ) -> Result<latte_core::ManualCompactionResult, ClientError> {
-            Err(ClientError::Failed(
+            Err(ClientError::Unclassified(
                 "manual compaction is not scripted on the mock server".into(),
             ))
         }
@@ -2514,7 +2842,7 @@ mod tests {
                     let _ = signal.send(());
                 }
                 if self.fail_reopen {
-                    return Err(ClientError::Failed("reconnect rejected".into()));
+                    return Err(ClientError::Unclassified("reconnect rejected".into()));
                 }
                 if self.park_reconnect {
                     // Park forever so tests can fire cancel into a pending
@@ -2528,7 +2856,7 @@ mod tests {
         async fn next_event(&mut self) -> Result<Option<StreamEvent>, ClientError> {
             // Simulate a transient SSE read error once.
             if std::mem::replace(&mut *self.read_error_once.lock().unwrap(), false) {
-                return Err(ClientError::Failed("simulated SSE read error".into()));
+                return Err(ClientError::Unclassified("simulated SSE read error".into()));
             }
             // Rewrite sentinel "self" session ids to the created session so
             // the observer's session filter sees them as its own; other ids
@@ -2547,11 +2875,11 @@ mod tests {
                     Some(created),
                     StreamEvent::SessionChanged {
                         session_id,
-                        revision,
+                        session_revision,
                     },
                 ) if session_id == "self" => StreamEvent::SessionChanged {
                     session_id: created,
-                    revision,
+                    session_revision,
                 },
                 (
                     Some(created),
@@ -2589,7 +2917,7 @@ mod tests {
         server.push_event(assistant_progress("self"));
         server.push_event(StreamEvent::SessionChanged {
             session_id: "self".into(),
-            revision: 2,
+            session_revision: 2,
         });
         server.push_snapshot(snapshot(
             SessionLifecycle::Ready,
@@ -2767,7 +3095,7 @@ mod tests {
         // second stream: a change event then terminal snapshot.
         server.push_event(StreamEvent::SessionChanged {
             session_id: "s".into(),
-            revision: 3,
+            session_revision: 3,
         });
         server.push_snapshot(snapshot(
             SessionLifecycle::Ready,
@@ -2831,7 +3159,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(error, ClientError::Failed("resolve failed".into()));
+        assert_eq!(error, ClientError::Unclassified("resolve failed".into()));
 
         let mut server = MockServer::new();
         server.fail_binding = true;
@@ -3104,7 +3432,7 @@ mod tests {
             assert!(body.get("prompt").is_some(), "queue requires prompt");
             (
                 axum::http::StatusCode::ACCEPTED,
-                axum::Json(json!({ "position": 1 })),
+                axum::Json(json!({ "queue_id": "q-1", "position": 1 })),
             )
         }
 
@@ -3228,13 +3556,14 @@ mod tests {
         let binding = client.default_binding(&ws).await.unwrap();
         assert_eq!(binding["version"], 1);
         let revision = client
-            .create_session(
+            .create_session_with_mode(
                 &ws,
                 SessionId::from_uuid(Uuid::now_v7()),
                 SessionCommandId::from_uuid(Uuid::now_v7()),
                 "hello",
                 None,
                 &binding,
+                None,
             )
             .await
             .unwrap();
@@ -3245,16 +3574,17 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(snapshot.revision, 3);
+        assert_eq!(snapshot.session_revision, 3);
         assert!(client.list_sessions(&ws).await.unwrap().is_empty());
         let revision = client
-            .follow_up(
+            .follow_up_with_mode(
                 &SessionId::from_uuid(
                     Uuid::parse_str("01900000-0000-7000-8000-000000000001").unwrap(),
                 ),
                 &SessionCommandId::from_uuid(Uuid::now_v7()),
                 1,
                 "more",
+                None,
             )
             .await
             .unwrap();
@@ -3267,7 +3597,7 @@ mod tests {
             event,
             StreamEvent::SessionChanged {
                 session_id: "s".into(),
-                revision: 9
+                session_revision: 9
             }
         );
         assert!(client.next_event().await.unwrap().is_none());
@@ -3303,10 +3633,10 @@ mod tests {
             .unwrap();
         let position = client
             .handle()
-            .queue_follow_up(&session_id, "queued")
+            .queue_follow_up(&session_id, "queued", Some(latte_core::PermissionMode::Ask))
             .await
             .unwrap();
-        assert_eq!(position, 1);
+        assert_eq!(position, (Some("q-1".to_owned()), 1));
         client
             .handle()
             .provide_input(&session_id, 1, 1, "req-1", "answer")
@@ -3633,8 +3963,8 @@ mod tests {
         // fork_session: missing snapshot field.
         let error = handle.fork_session(&id, None).await.unwrap_err();
         assert!(error.to_string().contains("missing snapshot"), "{error}");
-        // queue_follow_up: missing position.
-        let error = handle.queue_follow_up(&id, "p").await.unwrap_err();
+        // queue_follow_up: missing position (omitted queue_id is valid legacy v1).
+        let error = handle.queue_follow_up(&id, "p", None).await.unwrap_err();
         assert!(error.to_string().contains("missing position"), "{error}");
         let _ = mock;
     }
@@ -3805,7 +4135,7 @@ mod tests {
         let client = ServerClient::new(format!("http://127.0.0.1:{port}"), "token".into());
         let error = client.handle().list_sessions("ws").await.unwrap_err();
         // The body read failure maps to a Failed error (not Unreachable).
-        assert!(matches!(error, ClientError::Failed(_)), "{error:?}");
+        assert!(matches!(error, ClientError::Unclassified(_)), "{error:?}");
         handle.join().unwrap();
     }
 
@@ -3936,19 +4266,122 @@ mod tests {
             ClientError::Conflict("test message".into())
         );
         assert_eq!(
+            map_error_status(reqwest::StatusCode::UNPROCESSABLE_ENTITY, &body),
+            ClientError::IdempotencyMismatch("test message".into())
+        );
+        assert_eq!(
             map_error_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR, &body),
             ClientError::Internal("500 Internal Server Error: test message".into())
         );
         assert_eq!(
             map_error_status(reqwest::StatusCode::FORBIDDEN, &body),
-            ClientError::Failed("403 Forbidden: test message".into())
+            ClientError::Unclassified("403 Forbidden: test message".into())
         );
+        // Explicit `error.type` classifications take precedence over status code.
+        for (error_type, status, expected) in [
+            (
+                "unauthorized",
+                reqwest::StatusCode::FORBIDDEN,
+                ClientError::Unauthorized("typed".into()),
+            ),
+            (
+                "not_found",
+                reqwest::StatusCode::BAD_REQUEST,
+                ClientError::NotFound("typed".into()),
+            ),
+            (
+                "rejected",
+                reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+                ClientError::Usage("typed".into()),
+            ),
+            (
+                "conflict",
+                reqwest::StatusCode::BAD_REQUEST,
+                ClientError::Conflict("typed".into()),
+            ),
+            (
+                "idempotency_mismatch",
+                reqwest::StatusCode::CONFLICT,
+                ClientError::IdempotencyMismatch("typed".into()),
+            ),
+            (
+                "failed",
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                ClientError::Internal("500 Internal Server Error: typed".into()),
+            ),
+        ] {
+            let typed = json!({"error": {"type": error_type, "message": "typed"}});
+            assert_eq!(map_error_status(status, &typed), expected);
+        }
         // Missing error.message falls back to "server error".
         let empty = json!({});
         assert_eq!(
             map_error_status(reqwest::StatusCode::BAD_REQUEST, &empty),
             ClientError::Usage("server error".into())
         );
+    }
+
+    #[test]
+    fn render_compact_and_envelope_cover_every_tier_and_idle_reason() {
+        use latte_core::{
+            ManualCompactionIdleReason as Reason, ManualCompactionResult, ManualCompactionState,
+            ManualCompactionTier as Tier,
+        };
+        let base = snapshot(SessionLifecycle::Ready, vec![]);
+        for (state, expected_status, expected_snippet) in [
+            (
+                ManualCompactionState::Compacted {
+                    tier: Tier::Elided,
+                    session_revision: 5,
+                },
+                "completed",
+                "session revision 5",
+            ),
+            (
+                ManualCompactionState::Compacted {
+                    tier: Tier::Summarized,
+                    session_revision: 9,
+                },
+                "completed",
+                "summarized older history",
+            ),
+            (
+                ManualCompactionState::NothingToCompact {
+                    reason: Reason::Empty,
+                },
+                "noop",
+                "no conversation history",
+            ),
+            (
+                ManualCompactionState::NothingToCompact {
+                    reason: Reason::Disabled,
+                },
+                "noop",
+                "disabled in the resolved profile",
+            ),
+            (
+                ManualCompactionState::NothingToCompact {
+                    reason: Reason::BreakerTripped,
+                },
+                "noop",
+                "temporarily unavailable",
+            ),
+            (
+                ManualCompactionState::NothingToCompact {
+                    reason: Reason::NothingToCompress,
+                },
+                "noop",
+                "below the smallest compaction boundary",
+            ),
+        ] {
+            let result = ManualCompactionResult {
+                snapshot: base.clone(),
+                state,
+            };
+            let envelope = compact_envelope(&result);
+            assert_eq!(envelope["status"], expected_status);
+            assert!(render_compact(&result).contains(expected_snippet));
+        }
     }
 
     #[test]
@@ -4056,7 +4489,7 @@ mod tests {
     async fn tui_queue_follow_up_returns_not_found_for_unknown_id() {
         let (embedded, _workspace_id, handle) = tui_test_server().await;
         let unknown_id = SessionId::from_uuid(Uuid::now_v7());
-        let result = handle.queue_follow_up(&unknown_id, "prompt").await;
+        let result = handle.queue_follow_up(&unknown_id, "prompt", None).await;
         assert!(matches!(result, Err(ClientError::NotFound(_))));
         embedded.shutdown().await;
     }
@@ -4070,6 +4503,62 @@ mod tests {
             .await;
         assert!(matches!(result, Err(ClientError::NotFound(_))));
         embedded.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tui_provide_input_rejects_legacy_200_snapshot_when_turn_cancelled_without_input_card()
+    {
+        let sid = SessionId::from_uuid(Uuid::now_v7());
+        let tid = TurnId::from_uuid(Uuid::now_v7());
+        let snap = SessionSnapshot {
+            session_id: sid,
+            session_revision: 3,
+            sequence: 2,
+            lifecycle: SessionLifecycle::Failed,
+            permission_mode: latte_core::PermissionMode::Ask,
+            permission_mode_version: 0,
+            binding: binding(),
+            latest_turn_id: Some(tid),
+            active_turn_id: None,
+            pending: None,
+            turns: vec![latte_core::SessionTurnSummary {
+                turn_id: tid,
+                parent_turn_id: None,
+                turn_ordinal: 1,
+                status: latte_core::SessionTurnStatus::Failed,
+                turn_revision: 2,
+                completed_at_ms: Some(10),
+                failure_code: Some(latte_core::FailureCode::Cancelled),
+            }],
+            transcript: latte_core::TranscriptPage {
+                entries: Vec::new(),
+                next_after: None,
+                has_more: false,
+            },
+            focus: None,
+        };
+        let app = axum::Router::new().route(
+            "/v1/sessions/{id}/input",
+            axum::routing::post(move || {
+                let snap = snap.clone();
+                async move { axum::Json(json!({ "snapshot": snap })) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let handle = ServerClient::new(url, "tok".into()).handle();
+        let err = handle
+            .provide_input(&sid, 2, 1, "req-1", "answer")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::Conflict(ref msg) if msg.contains("turn cancelled before input was committed")),
+            "expected Conflict, got {err:?}"
+        );
+        server_task.abort();
     }
 
     #[tokio::test]
@@ -4209,7 +4698,7 @@ mod tests {
             decoder.line(""),
             Some(StreamEvent::SessionChanged {
                 session_id: "s".into(),
-                revision: 7,
+                session_revision: 7,
             })
         );
         // State is reset after dispatch.
@@ -4353,7 +4842,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(error, ClientError::Failed("create rejected".into()));
+        assert_eq!(error, ClientError::Unclassified("create rejected".into()));
     }
 
     #[tokio::test]
@@ -4622,7 +5111,7 @@ mod tests {
         server.push_snapshot(snapshot(SessionLifecycle::Running, vec![]));
         server.push_event(StreamEvent::SessionChanged {
             session_id: "self".into(),
-            revision: 2,
+            session_revision: 2,
         });
         let cancel = async {
             let _ = rx.await;
@@ -4661,6 +5150,248 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(error, ClientError::Failed("reconnect rejected".into()));
+        assert_eq!(
+            error,
+            ClientError::Unclassified("reconnect rejected".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn set_permission_mode_versioned_validates_committed_mode_and_version_receipt() {
+        let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_step = step.clone();
+        let app = axum::Router::new().route(
+            "/v1/sessions/{id}/permission-mode",
+            axum::routing::post(move || {
+                let step = server_step.clone();
+                async move {
+                    match step.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                        0 => axum::Json(json!({
+                            "session_id": "s1",
+                            "permission_mode": "auto_edit",
+                            "permission_mode_version": 4,
+                        })),
+                        1 => axum::Json(json!({
+                            "session_id": "s1",
+                            "permission_mode_version": 5,
+                        })),
+                        _ => axum::Json(json!({
+                            "session_id": "s1",
+                            "permission_mode": "ask",
+                        })),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.wait_for(|stop| *stop).await;
+                })
+                .await;
+        });
+        let mock = MockHttp {
+            base_url: format!("http://127.0.0.1:{port}"),
+            _server: server,
+            shutdown: shutdown_tx,
+        };
+        let handle = mock.client("token").handle();
+        let sid = SessionId::from_uuid(Uuid::now_v7());
+        assert_eq!(
+            handle
+                .set_permission_mode_versioned(&sid, latte_core::PermissionMode::AutoEdit, Some(3),)
+                .await
+                .unwrap(),
+            (latte_core::PermissionMode::AutoEdit, 4)
+        );
+        assert!(
+            handle
+                .set_permission_mode_versioned(&sid, latte_core::PermissionMode::Ask, Some(4))
+                .await
+                .is_err()
+        );
+        assert!(
+            handle
+                .set_permission_mode_versioned(&sid, latte_core::PermissionMode::Ask, None)
+                .await
+                .is_err()
+        );
+        let _ = mock;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn queue_follow_up_and_status_and_sse_queue_status_round_trip() {
+        let dispatched_tid = latte_core::TurnId::from_uuid(Uuid::now_v7());
+        assert_eq!(
+            parse_sse_frame(
+                Some("queue_status"),
+                r#"{"session_id":"s1","queue_id":"q1","status":{"status":"rejected","expected_permission_mode":"ask","actual_permission_mode":"full_auto"}}"#,
+            ),
+            Some(StreamEvent::QueueStatus {
+                session_id: "s1".into(),
+                queue_id: "q1".into(),
+                status: latte_core::QueuedFollowUpStatus::Rejected {
+                    expected_permission_mode: latte_core::PermissionMode::Ask,
+                    actual_permission_mode: latte_core::PermissionMode::FullAuto,
+                },
+            })
+        );
+        assert_eq!(
+            parse_sse_frame(
+                Some("queue_status"),
+                &format!(
+                    r#"{{"session_id":"s1","queue_id":"q2","status":{{"status":"dispatched","turn_id":"{dispatched_tid}"}}}}"#
+                ),
+            ),
+            Some(StreamEvent::QueueStatus {
+                session_id: "s1".into(),
+                queue_id: "q2".into(),
+                status: latte_core::QueuedFollowUpStatus::Dispatched {
+                    turn_id: dispatched_tid,
+                },
+            })
+        );
+        assert_eq!(
+            parse_sse_frame(
+                Some("queue_status"),
+                r#"{"session_id":"s1","queue_id":"q3","status":{"status":"discarded"}}"#,
+            ),
+            Some(StreamEvent::QueueStatus {
+                session_id: "s1".into(),
+                queue_id: "q3".into(),
+                status: latte_core::QueuedFollowUpStatus::Discarded,
+            })
+        );
+        assert!(parse_sse_frame(Some("queue_status"), r#"{"session_id":"s1"}"#).is_none());
+
+        let tid_for_mock = dispatched_tid;
+        let app = axum::Router::new()
+            .route(
+                "/v1/sessions/{id}/queue",
+                axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                    match body.get("prompt").and_then(Value::as_str) {
+                        Some("no-pos") => axum::Json(json!({ "queue_id": "q-no-pos" })),
+                        Some("legacy-v1") => axum::Json(json!({ "position": 1 })),
+                        Some("bad-qid") => axum::Json(json!({ "queue_id": "", "position": 1 })),
+                        _ => axum::Json(json!({ "queue_id": "q-ok", "position": 1 })),
+                    }
+                }),
+            )
+            .route(
+                "/v1/sessions/{id}/queue/{qid}",
+                axum::routing::get(
+                    move |axum::extract::Path((_id, qid)): axum::extract::Path<(
+                        String,
+                        String,
+                    )>| async move {
+                        match qid.as_str() {
+                            "q-queued" => {
+                                axum::Json(json!({ "queue_id": qid, "status": "queued" }))
+                            }
+                            "q-disp" => axum::Json(json!({
+                                "queue_id": qid,
+                                "status": "dispatched",
+                                "turn_id": tid_for_mock,
+                            })),
+                            "q-disc" => {
+                                axum::Json(json!({ "queue_id": qid, "status": "discarded" }))
+                            }
+                            "q-exp" => axum::Json(json!({ "queue_id": qid, "status": "expired" })),
+                            "q-rej" => axum::Json(json!({
+                                "queue_id": qid,
+                                "status": "rejected",
+                                "expected_permission_mode": "ask",
+                                "actual_permission_mode": "full_auto",
+                            })),
+                            _ => axum::Json(json!({ "queue_id": qid, "status": "rejected" })),
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.wait_for(|stop| *stop).await;
+                })
+                .await;
+        });
+        let mock = MockHttp {
+            base_url: format!("http://127.0.0.1:{port}"),
+            _server: server,
+            shutdown: shutdown_tx,
+        };
+        let handle = mock.client("token").handle();
+        let sid = SessionId::from_uuid(Uuid::now_v7());
+        assert_eq!(
+            handle
+                .queue_follow_up(&sid, "hi", Some(latte_core::PermissionMode::Ask))
+                .await
+                .unwrap(),
+            (Some("q-ok".to_owned()), 1)
+        );
+        // Legacy v1 server response `202 {"position": 1}` without `queue_id` succeeds cleanly.
+        assert_eq!(
+            handle
+                .queue_follow_up(&sid, "legacy-v1", None)
+                .await
+                .unwrap(),
+            (None, 1)
+        );
+        assert!(handle.queue_follow_up(&sid, "bad-qid", None).await.is_err());
+        assert!(
+            handle
+                .queue_follow_up(&sid, "no-pos", None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("missing position")
+        );
+        assert_eq!(
+            handle
+                .queued_follow_up_status(&sid, "q-queued")
+                .await
+                .unwrap(),
+            latte_core::QueuedFollowUpStatus::Queued
+        );
+        assert_eq!(
+            handle
+                .queued_follow_up_status(&sid, "q-disp")
+                .await
+                .unwrap(),
+            latte_core::QueuedFollowUpStatus::Dispatched {
+                turn_id: dispatched_tid,
+            }
+        );
+        assert_eq!(
+            handle
+                .queued_follow_up_status(&sid, "q-disc")
+                .await
+                .unwrap(),
+            latte_core::QueuedFollowUpStatus::Discarded
+        );
+        assert_eq!(
+            handle.queued_follow_up_status(&sid, "q-exp").await.unwrap(),
+            latte_core::QueuedFollowUpStatus::Expired
+        );
+        assert_eq!(
+            handle.queued_follow_up_status(&sid, "q-rej").await.unwrap(),
+            latte_core::QueuedFollowUpStatus::Rejected {
+                expected_permission_mode: latte_core::PermissionMode::Ask,
+                actual_permission_mode: latte_core::PermissionMode::FullAuto,
+            }
+        );
+        assert!(handle.queued_follow_up_status(&sid, "q-bad").await.is_err());
+        let _ = mock;
     }
 }

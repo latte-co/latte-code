@@ -155,13 +155,14 @@ fn ctrl_c_during_provider_wait_interrupts_cleanly_and_restart_never_reenters() {
             .iter()
             .any(|session| session["lifecycle"] == "interrupted")
     );
-    let session_id = latte_engine::EngineBuilder::new()
-        .workspace_root(scenario.root())
-        .database_path(scenario.database_path())
-        .build()
-        .unwrap()
-        .list_sessions()
-        .unwrap()[0]
+    let session_id = crate::e2e_suite::support::list_engine_sessions(
+        &latte_engine::EngineBuilder::new()
+            .workspace_root(scenario.root())
+            .database_path(scenario.database_path())
+            .build()
+            .unwrap(),
+    )
+    .unwrap()[0]
         .session_id;
 
     let mut restart_command = scenario.command(&["tui"]);

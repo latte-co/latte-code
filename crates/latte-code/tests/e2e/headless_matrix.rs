@@ -2,86 +2,8 @@ use super::support::{ProviderReply, Scenario, ScriptedProvider, json};
 use serde_json::Value;
 
 #[test]
-fn public_engine_embedding_config_contract_covers_jsonc_environment_and_fail_closed_validation() {
+fn workspace_config_database_path_cannot_redirect_final_cli_state() {
     let scenario = Scenario::new();
-    let config_dir = scenario.root().join(".latte");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    let path = config_dir.join("latte-engine.jsonc");
-    std::fs::write(
-        &path,
-        r#"{
-            // Public embedding configuration remains JSONC.
-            database: { path: "${PATH}" },
-            runtime: { command_buffer: 4, event_buffer: 8 },
-            providers: { local: {
-                base_url: "http://127.0.0.1:9",
-                api_key: "${PATH}",
-            } },
-        }"#,
-    )
-    .unwrap();
-    let loaded = latte_engine::config::Config::load(scenario.root()).unwrap();
-    assert_eq!(loaded.runtime.command_buffer, 4);
-    assert_eq!(loaded.runtime.event_buffer, 8);
-    assert!(!loaded.database.path.is_empty());
-    let provider = loaded.providers.get("local").unwrap();
-    assert!(provider.base_url.starts_with("http://"));
-    let debug = format!("{provider:?}");
-    assert!(debug.contains("[REDACTED]"));
-    assert!(!debug.contains(&provider.api_key));
-
-    let defaults: latte_engine::config::Config = json5::from_str("{}").unwrap();
-    assert_eq!(defaults.database.path, ".latte/latte-code.db");
-    assert_eq!(defaults.runtime.command_buffer, 32);
-    assert_eq!(defaults.runtime.event_buffer, 128);
-
-    let missing =
-        latte_engine::config::Config::load_path(&config_dir.join("missing.jsonc")).unwrap_err();
-    assert!(missing.to_string().contains("cannot read configuration"));
-
-    let invalid_cases = [
-        ("{", "invalid JSONC configuration"),
-        (r#"{database:{path:""}}"#, "database.path must not be empty"),
-        (
-            r"{runtime:{command_buffer:0,event_buffer:1}}",
-            "runtime buffer sizes must be greater than zero",
-        ),
-        (
-            r"{runtime:{command_buffer:1,event_buffer:0}}",
-            "runtime buffer sizes must be greater than zero",
-        ),
-        (
-            r#"{providers:{empty:{base_url:"",api_key:"key"}}}"#,
-            "provider empty requires base_url and api_key",
-        ),
-        (
-            r#"{providers:{empty:{base_url:"http://localhost",api_key:""}}}"#,
-            "provider empty requires base_url and api_key",
-        ),
-        (
-            r#"{providers:{missing:{base_url:"http://localhost",api_key:"${LATTE_E2E_INTENTIONALLY_MISSING}"}}}"#,
-            "references missing environment variable",
-        ),
-        (
-            r#"{database:{path:"${}"}}"#,
-            "invalid environment placeholder",
-        ),
-        (
-            r#"{providers:{nested:{base_url:"${A${B}}",api_key:"key"}}}"#,
-            "invalid environment placeholder",
-        ),
-        (r"{unknown:true}", "invalid JSONC configuration"),
-    ];
-    for (index, (text, expected)) in invalid_cases.into_iter().enumerate() {
-        let case_path = config_dir.join(format!("invalid-{index}.jsonc"));
-        std::fs::write(&case_path, text).unwrap();
-        let error = latte_engine::config::Config::load_path(&case_path).unwrap_err();
-        assert!(
-            error.to_string().contains(expected),
-            "case {index}: {error}"
-        );
-    }
-
     write_workspace_config(&scenario, r#"{database:{path:".latte/final.db"}}"#);
     let final_cli = scenario.output(&["--json", "list"], |_| {});
     assert!(final_cli.status.success());

@@ -1,97 +1,78 @@
-# 版本化 RPC 与 Event Backpressure 契约
+# Versioned RPC and Event Backpressure Contract
 
-状态：**已实施**（Phase A/B/C 于 2026-08-26 落地）
-日期：2026-08-21
-关联：[server.md](server.md)——运行模式与多 Server 语义、幂等创建故障模型
+Status: **Implemented** (Phases A/B/C landed on 2026-08-26)
+Date: 2026-08-21
+Related: [server.md](server.md) -- operating modes, multi-server semantics, and idempotent creation failure model
 
-## 1. 背景与目标
+## 1. Background and Goals
 
-server-client-integration 三个阶段合并后，HTTP+SSE 成为唯一的前端-引擎通道。
-当前 API 能跑，但缺少正式契约：
+After merging the three stages of server-client-integration, HTTP+SSE became the sole frontend-to-engine transport. The API worked, but lacked a formal contract:
 
-- **DTO 不透明**：`CreateSessionRequest.binding` 是 `serde_json::Value`，客户端和
-  server 各自手抄结构，没有编译期保障。
-- **错误契约不完整**：server.md 列了 `unavailable` 但实现没有；error type 散在
-  `error_response()` 辅助函数里，没有正式枚举。
-- **SSE 语义未声明**：server.md 画了 `id: 42` 和 `Last-Event-ID`，但实现没有
-  event ID、没有 replay。broadcast lag 时发 `resync_required`，但这是实现行为，
-  不是契约。
-- **版本政策缺失**：`/v1/` 前缀已存在，但没有稳定性承诺、演进规则或 deprecation
-  窗口。
+- **Opaque DTOs**: `CreateSessionRequest.binding` was `serde_json::Value`, leaving clients and the server to hand-copy shapes with no compile-time guarantees.
+- **Incomplete error contract**: `server.md` listed `unavailable`, which was unimplemented; error types were scattered inside the `error_response()` helper with no formal enum.
+- **Undeclared SSE semantics**: `server.md` depicted `id: 42` and `Last-Event-ID`, whereas the implementation had neither event IDs nor replay. Broadcast lag emitted `resync_required`, which was an implementation detail rather than a documented contract.
+- **Missing versioning policy**: The `/v1/` prefix existed without stability guarantees, evolution rules, or a deprecation window.
 
-**目标**：把 HTTP+SSE API 从"能跑"变成"有契约"，让多端（CLI/TUI/Web/远程）可以
-基于同一份正式契约开发，不复制 Engine authority。
+**Goal**: Turn the HTTP+SSE API from "working" into "contract-governed" so multiple frontends (CLI, TUI, Web, remote clients) can build against a single formal contract without duplicating `latte-engine` authority.
 
-**非目标**：
-- 不换传输协议（不引入 gRPC、WebSocket、GraphQL）。
-- 不做远程访问/多 server 集群（v2 范围）。
-- 不做 OAuth/JWT 认证（v2 范围）。
-- 不实现 event replay 或持久 event log（见 §5 决策）。
+**Non-Goals**:
+- No transport swap (no gRPC, WebSocket, or GraphQL).
+- No remote access or multi-server clustering (v2 scope).
+- No OAuth/JWT authentication (v2 scope).
+- No event replay or durable event log (see §5 decision).
 
-## 2. 版本化政策
+## 2. Versioning Policy
 
-### 2.1 URL 版本
+### 2.1 URL Versioning
 
-- 所有端点在 `/v1/` 前缀下。`/health` 例外（无版本，基础设施探针）。
-- **v1 稳定性承诺**：v1 端点的请求/响应结构、状态码、错误类型在 v1 生命周期内
-  只做向后兼容变更（见 §7）。
-- **v2 演进**：breaking change 走 `/v2/` 前缀，v1 和 v2 并存一个 deprecation
-  窗口（至少 2 个 minor release），v1 在窗口后移除。
-- **早期例外（已决策 2026-08-21）**：项目早期、无外部用户期间，允许 breaking change
-  直接改 v1，不强制走 /v2/ 并存。但必须在 CHANGELOG 和 PR 描述中明确标注 breaking。
-  第一个外部用户出现后，恢复正式 v2 政策。
+- Every endpoint lives under the `/v1/` prefix, except `/health` (unversioned infrastructure probe).
+- **v1 stability commitment**: Request/response shapes, status codes, and error types on v1 endpoints undergo backward-compatible changes only throughout the v1 lifecycle (see §7).
+- **v2 evolution**: Breaking changes ship under `/v2/`, with v1 and v2 coexisting across a deprecation window (at least 2 minor releases) before v1 is removed.
+- **Early-stage exception (decided 2026-08-21)**: While the project is early-stage with zero external users, breaking changes may land directly in v1 without requiring side-by-side `/v2/` coexistence, provided they are explicitly flagged as breaking in the CHANGELOG and PR description. Once the first external user onboarded, the formal v2 policy resumes.
 
-### 2.2 什么是 breaking change
+### 2.2 What Counts as a Breaking Change
 
-| 变更类型 | Breaking? | 处理 |
+| Change Kind | Breaking? | Handling |
 |---|---|---|
-| 新增可选字段（`#[serde(default)]`） | 否 | 直接加到 v1 |
-| 新增端点 | 否 | 直接加到 v1 |
-| 新增错误 type | 否* | 直接加到 v1 |
-| 新增 SSE event type | 否* | 直接加到 v1 |
-| 移除/重命名字段 | 是 | v2 |
-| 改变字段类型 | 是 | v2 |
-| 改变状态码语义 | 是 | v2 |
-| 移除端点 | 是 | v2 |
-| 移除错误 type | 是 | v2 |
+| Add optional field (`#[serde(default)]`) | No | Add directly to v1 |
+| Add endpoint | No | Add directly to v1 |
+| Add error `type` | No* | Add directly to v1 |
+| Add SSE event type | No* | Add directly to v1 |
+| Remove or rename field | Yes | v2 |
+| Change field type | Yes | v2 |
+| Change status-code semantics | Yes | v2 |
+| Remove endpoint | Yes | v2 |
+| Remove error `type` | Yes | v2 |
 
-\* 客户端必须容忍未知错误 type 和未知 SSE event type（当作 `failed` / 忽略）。
-这是 v1 契约的一部分：**未知变体不是 breaking change**。
+\* Clients must tolerate unknown error `type` values and unknown SSE event types (treating them as `failed`/`unclassified` or ignoring them). This is part of the v1 contract: **unknown variants are not breaking changes**.
 
-### 2.3 版本协商
+### 2.3 Version Negotiation
 
-- 不使用 `Accept-Version` header 或 content negotiation。URL 前缀是唯一版本标识。
-- server 不实现 v2 时，`/v2/` 请求返回 `404`（不是 `400`）。
+- Neither an `Accept-Version` header nor content negotiation is used. The URL prefix is the sole version identifier.
+- While the server does not implement v2, requests under `/v2/` return `404` (not `400`).
 
-## 3. 类型化 DTO 契约
+## 3. Typed DTO Contract
 
-### 3.1 原则
+### 3.1 Principles
 
-- 所有请求/响应 DTO 在 `latte-server` 中定义为 `pub struct`，派生
-  `Serialize/Deserialize`。
-- **禁止 `serde_json::Value` 作为字段类型**，除非该字段是真正的不透明 JSON
-  （如 transcript payload）。
-- DTO 与 `latte-core` 类型共享时，直接引用 core 类型（如 `SessionId`、
-  `SessionSnapshot`），不重新定义。
+- Every request and response DTO is defined as a `pub struct` in `latte-server` deriving `Serialize`/`Deserialize`.
+- **`serde_json::Value` is forbidden as a field type** unless the field represents genuinely opaque JSON (such as a raw transcript payload).
+- Whenever a DTO shares types with `latte-core`, reference `latte-core` types directly (such as `SessionId` and `SessionSnapshot`) rather than redefining them.
 
-### 3.2 当前需类型化的字段
+### 3.2 Fields Currently Requiring Typing
 
-| 端点 | 字段 | 当前类型 | 目标类型 |
+| Endpoint | Field | Previous Type | Target Type |
 |---|---|---|---|
 | `POST /v1/workspaces/{ws}/sessions` | `binding` | `serde_json::Value` | `SessionProviderBinding` |
 | `POST /v1/sessions/{id}/model` | `binding` | `serde_json::Value` | `SessionProviderBinding` |
 
-`GET /v1/workspaces/{ws}/bindings` 的 `binding` 字段**已经是**
-`SessionProviderBinding`（`BindingCatalogEntry` 在 `latte-headless/src/registry.rs`
-中已类型化），无需改动。
+The `binding` field on `GET /v1/workspaces/{ws}/bindings` **is already** `SessionProviderBinding` (`BindingCatalogEntry` in `latte-headless/src/registry.rs` is already strongly typed) and needs no change.
 
-`SessionProviderBinding` 已在 `latte-core` 定义且派生 `Serialize/Deserialize`，
-直接引用即可。server 侧的 `resolve_session_bound` 已经消费这个类型，类型化后
-消除一层 JSON 序列化/反序列化。
+`SessionProviderBinding` is already defined in `latte-core` with `Serialize`/`Deserialize` derived and can be referenced directly. Because server-side `resolve_session_bound` already consumes this type, typing the DTO eliminates an extra JSON serialization/deserialization pass.
 
-### 3.3 DTO 清单
+### 3.3 DTO Inventory
 
-以下 DTO 已类型化，保持不变：
+The following DTOs are already typed and remain unchanged:
 
 - `CreateWorkspaceRequest` / `WorkspaceResponse`
 - `CreateSessionRequest` / `SessionCreatedResponse`
@@ -100,51 +81,52 @@ server-client-integration 三个阶段合并后，HTTP+SSE 成为唯一的前端
 - `ErrorResponse` / `ErrorBody`
 - `PaginationQuery`
 
-以下响应体当前是 `serde_json::Value` 或 `Json<Value>`，应在 v1 内类型化
-（非 breaking，因为 JSON 结构不变）：
+The response bodies below were previously `serde_json::Value` or `Json<Value>` and are typed within v1 (non-breaking because the wire JSON shape is unchanged):
 
-- `GET /v1/sessions/{id}` → `SessionResponse { snapshot: SessionSnapshot }`
-- `GET /v1/sessions/{id}/context` → `SessionContextResponse { session_id: String, usage: ContextUsage }`（只读用量投影，见 [context-design.md](context-design.md) §4.5；`ContextUsage` 为类型化 DTO，精确字节 + 估算 token + 丢弃段数 + 压缩策略状态，未知 session 返回 404）。字段契约：
-  - 所有字节/计数字段（`request_budget_bytes`、`used_bytes`、`remaining_bytes`、`context_cap_bytes`、`estimated_*_tokens`、`discarded_segments`）在 Rust 侧均为 **`usize`**（不是 `u64`），wire 上是 JSON 非负整数；客户端按非负整数解析即可，不要假设固定位宽。
-  - **字节权威、token 仅估算**：`*_bytes` 是精确 wire 字节，唯一的硬约束；`estimated_*_tokens` 恒为对应字节数 `div_ceil(bytes_per_token)` 的展示估算，永不作为闸门。
-  - `used_bytes` 计量的是"下一次请求会是什么形状"：system 头 + 拟合后保留的持久历史 **+ 会携带的确定性 `<repository-context>` 尾部**；一次性 `<system-reminder>` 是进程内、只读投影无从得知的量，**不计入**（reminder 装填后的真实请求才含它）。
-  - `compaction_strategy` 为枚举（`off` / `summarize_on_discard` / `elide_tool_results_then_summarize`，snake_case）。新增策略属于 §7.1 的向后兼容枚举扩展，旧客户端必须容忍未知变体（按 `off`/未知降级展示，不得崩溃）。
-- `POST /v1/sessions/{id}/follow-up` → `FollowUpResponse { accepted_revision: u64, workspace_id: String }`（`workspace_id` 是客户端订阅正确事件流的必需字段，当前实现已返回）
-- `POST /v1/sessions/{id}/cancel` → `SessionResponse`
-- `POST /v1/sessions/{id}/model` → `SessionResponse`
-- `POST /v1/sessions/{id}/queue` → `QueueResponse { position: u64 }`
-- `POST /v1/sessions/{id}/permissions/{req_id}` → `SessionResponse`
-- `POST /v1/sessions/{id}/input` → `SessionResponse`
-- `POST /v1/sessions/{id}/effects/{effect_id}/reconcile` → `SessionResponse`
-- `PATCH /v1/sessions/{id}` → `SessionResponse`
-- `POST /v1/sessions/{id}/fork` → `SessionResponse`
-- `GET /v1/workspaces/{ws}/sessions` → `SessionListResponse { sessions, next_cursor }`
-- `GET /v1/workspaces/{ws}/sessions/search` → `SessionListResponse`
-- `GET /v1/workspaces/{ws}/bindings` → `BindingsResponse { bindings: Vec<BindingCatalogEntry> }`
+- `GET /v1/sessions/{id}` -> `SessionResponse { snapshot: SessionSnapshot }`
+- `GET /v1/sessions/{id}/context` -> `SessionContextResponse { session_id: String, usage: ContextUsage }` (read-only usage projection, see [context-design.md](context-design.md) §4.5; `ContextUsage` is a typed DTO carrying exact bytes + estimated tokens + discarded segment count + compaction strategy state, returning `404` for unknown sessions). Field contract:
+  - Every byte and count field (`request_budget_bytes`, `used_bytes`, `remaining_bytes`, `context_cap_bytes`, `estimated_*_tokens`, `discarded_segments`) is **`usize`** on the Rust side (not `u64`) and serializes on the wire as a non-negative JSON integer; clients should parse them as non-negative integers without assuming a fixed bit width.
+  - **Bytes are authoritative; tokens are estimates only**: `*_bytes` fields report exact wire bytes and form the sole hard gates; `estimated_*_tokens` fields are strictly `div_ceil(bytes_per_token)` display estimates and never act as enforcement gates.
+  - `used_bytes` measures the shape of the next outbound request: system header + retained durable history after fitting **+ the deterministic `<repository-context>` trailer that will be attached**; a one-shot `<system-reminder>` lives in process memory and is invisible to read-only projections, so it is **not counted** (only the live outbound request after arming a reminder includes it).
+  - `compaction_strategy` is an enum (`off` / `summarize_on_discard` / `elide_tool_results_then_summarize`, `snake_case`). Adding new strategies falls under §7.1 backward-compatible enum extension; older clients must tolerate unknown variants (degrading display to `off`/unknown without crashing).
+- `POST /v1/sessions/{id}/follow-up` -> `FollowUpResponse { accepted_revision: u64, workspace_id: String }` (`workspace_id` is required so the client can subscribe to the right workspace event stream, and is already returned by the implementation)
+- `POST /v1/sessions/{id}/cancel` -> `SessionResponse`
+- `POST /v1/sessions/{id}/model` -> `SessionResponse`
+- `POST /v1/sessions/{id}/queue` -> `QueueResponse { queue_id: String, position: u64 }` (supports an optional client-generated `queue_id` for idempotent deduplication and status polling if a `202` receipt is lost; payload consistency is verified via a fixed-length SHA-256 digest, returning `422 idempotency_mismatch` when the same `queue_id` is resent with a different payload; if that `queue_id` has already settled in bounded terminal history as `rejected` or `discarded`, resending the identical request preserves the original terminal state and returns `409 conflict` -- even if the `Session` is running again and permissions have been restored -- never overwriting terminal state or re-enqueueing; newer clients talking to an older v1 server without `queue_id` recognize `202 {"position": n}` as an accepted untrackable queue entry instead of treating it as a failure and triggering duplicate retries)
+- `GET /v1/sessions/{id}/queue/{queue_id}` -> `QueueItemStatusResponse { queue_id: String, status: "queued" | "dispatched" | "rejected" | "discarded" | "expired", ... }` (queries single-item status by `queue_id`: returns `status: "dispatched"` plus the associated `turn_id` when dequeued into a new `Turn` so the client can match its own submission; returns `status: "rejected"` with `expected_permission_mode` and `actual_permission_mode` when rejected due to a permission mode change; returns `status: "discarded"` when dropped because the active `Turn` was cancelled or ended terminally; returns `status: "expired"` when evicted beyond bounded history or when `queue_id` is unknown)
+- `POST /v1/sessions/{id}/permissions/{req_id}` -> `SessionResponse`
+- `POST /v1/sessions/{id}/input` -> `SessionResponse` (returns `409 conflict` with `current_revision` if the waiting `Turn` was cancelled or changed state before `ProvideInput` durably committed the answer)
+- `POST /v1/sessions/{id}/effects/{effect_id}/reconcile` -> `SessionResponse`
+- `PATCH /v1/sessions/{id}` -> `SessionResponse`
+- `POST /v1/sessions/{id}/fork` -> `SessionResponse`
+- `GET /v1/workspaces/{ws}/sessions` -> `SessionListResponse { sessions, next_cursor }`
+- `GET /v1/workspaces/{ws}/sessions/search` -> `SessionListResponse`
+- `GET /v1/workspaces/{ws}/bindings` -> `BindingsResponse { bindings: Vec<BindingCatalogEntry> }`
 
-新增端点直接按类型化 DTO 落地：
+Newly introduced endpoints land directly with typed DTOs:
 
-- `POST /v1/sessions/{id}/compact` → `CompactSessionResponse { snapshot: SessionSnapshot, state: ManualCompactionState }`（空闲手动压缩，见 [context-design.md](context-design.md) §4.7；`state` 为 `compacted { tier, revision }` 或 `nothing_to_compact { reason }`，空态是 200 而非错误；非空闲/版本冲突返回 409，未知 session 返回 404）
-- `POST /v1/sessions/{id}/reminder`，请求体 `ArmReminderRequest { text: String }` → `ReminderResponse { session_id: String, bytes: u64 }`（装填一次性、非持久的 `<system-reminder>` 槽，见 [context-design.md](context-design.md) §4.8；`bytes` 为脱敏后 UTF-8 字节数。仅 `Ready` 会话可装填：非空闲返回 409 并回带 `current_revision`；空文本/超 4096 字节/坏 body 返回 400 `rejected`；未知 session 返回 404。装填值只保存在进程内存中，被下一次 turn 构建消费一次，不进 transcript，重启即失；无对应 CLI 命令）
+- `POST /v1/sessions/{id}/compact` -> `CompactSessionResponse { snapshot: SessionSnapshot, state: ManualCompactionState }` (idle manual compaction, see [context-design.md](context-design.md) §4.7; `state` is `compacted { tier, revision }` or `nothing_to_compact { reason }`, where no-op is `200` rather than an error; returns `409` when non-idle or on revision conflict, and `404` for unknown sessions)
+- `POST /v1/sessions/{id}/permission-mode` with request body `SetPermissionModeRequest { permission_mode: PermissionMode, expected_permission_mode_version: Option<u64> }` -> `PermissionModeResponse { session_id: String, permission_mode: PermissionMode, permission_mode_version: u64 }` (durably updates a session's permission mode -- `ask` / `auto_edit` / `full_auto` -- monotonically incrementing `permission_mode_version` inside the write transaction on every successful write, returning the receipt directly from that commit transaction and surfacing `{permission_mode, permission_mode_version}` on `SessionSnapshot`; when a client supplies `expected_permission_mode_version` for server-side version CAS conditional updates, a mismatch against the persisted version returns `409` `conflict` carrying the current version, with zero reliance on client wall clocks; additionally, `FollowUpRequest` and `QueueFollowUpRequest` accept an optional `expected_permission_mode` check: `FollowUpRequest` validates it atomically inside the turn-creation transaction, whereas `QueueFollowUpRequest` retains and validates it both at enqueue time and inside the subsequent dequeue turn-creation transaction -- if the permission mode changed while waiting, dequeue rejects only the mismatched item, records its outcome under `queue_id`, emits a `queue_status` (`rejected`) event, and continues draining subsequent queued items whose preconditions still match; returns `404` for unknown sessions)
+- `POST /v1/sessions/{id}/reminder` with request body `ArmReminderRequest { text: String }` -> `ReminderResponse { session_id: String, bytes: u64 }` (arms a one-shot, non-persistent `<system-reminder>` slot, see [context-design.md](context-design.md) §4.8; `bytes` is the post-redaction UTF-8 byte length. Only `Ready` sessions can arm a reminder: returns `409` with `current_revision` when non-idle; returns `400` `rejected` on empty text, payloads exceeding 4096 bytes, or malformed bodies; returns `404` for unknown sessions. The armed value lives solely in process memory, is consumed once by the next `Turn` build, never enters the transcript, is lost on restart, and has no corresponding CLI subcommand)
 
-## 4. 错误契约
+## 4. Error Contract
 
-### 4.1 错误类型枚举
+### 4.1 Error Type Enum
 
-正式定义 v1 错误 type（`ErrorBody.error_type` 的合法值）：
+Formally defined v1 error types (valid values of `ErrorBody.error_type`):
 
-| error_type | HTTP 状态码 | 含义 | 可重试? |
+| error_type | HTTP Status | Meaning | Retryable? |
 |---|---|---|---|
-| `rejected` | 400 | 请求参数无效 | 否 |
-| `unauthorized` | 401 | Bearer token 缺失/无效 | 否 |
-| `not_found` | 404 | session/workspace 不存在 | 否 |
-| `idempotency_mismatch` | 422 | 同一 Idempotency-Key 搭配不同 payload | 否（客户端 bug，不应重试） |
-| `conflict` | 409 | revision fence 冲突 | 是（刷新 snapshot 后重试） |
-| `failed` | 500 | server 内部错误 | 是（指数退避） |
+| `rejected` | 400 | Invalid request parameters | No |
+| `unauthorized` | 401 | Missing or invalid Bearer token | No |
+| `not_found` | 404 | Session or workspace does not exist | No |
+| `idempotency_mismatch` | 422 | Same `Idempotency-Key` paired with a different payload | No (client bug; must not retry) |
+| `conflict` | 409 | Revision fence conflict | Yes (refresh snapshot, then retry) |
+| `failed` | 500 | Internal server error | Yes (exponential backoff) |
 
-**移除**：server.md 中的 `unavailable`（503）未实现且无场景，从文档删除。
+**Removed**: `unavailable` (`503`) previously listed in `server.md` had neither an implementation nor a valid use case and has been deleted from the documentation.
 
-### 4.2 错误响应结构
+### 4.2 Error Response Structure
 
 ```json
 {
@@ -156,155 +138,145 @@ server-client-integration 三个阶段合并后，HTTP+SSE 成为唯一的前端
 }
 ```
 
-- `current_revision` 仅在 `conflict` 时出现，供客户端刷新后重试。
-- `message` 是人类可读的英文诊断，不保证稳定。客户端应基于 `type` 编程，
-  不基于 `message`。
+- `current_revision` appears only on `conflict` so clients can refresh and retry.
+- `message` is a human-readable English diagnostic with no stability guarantee. Clients must branch on `type`, never on `message`.
 
-### 4.3 客户端错误映射
+### 4.3 Client Error Mapping and Three-Dimensional Status Synthesis
 
-`ClientError` 枚举已覆盖所有错误类型，保持不变：
+The `ClientError` enum matches `error.type` first, falling back to HTTP status codes for unrecognized types:
 
-| ClientError | exit_code | code | 对应 HTTP |
+| ClientError | exit_code | code | Matching HTTP / `error.type` |
 |---|---|---|---|
-| `Unreachable` | 71 | `server_unreachable` | 连接失败/超时 |
-| `Usage` | 2 | `usage` | 400 |
-| `NotFound` | 4 | `not_found` | 404 |
-| `Unauthorized` | 70 | `unauthorized` | 401 |
-| `Conflict` | 1 | `conflict` | 409 |
-| `Internal` | 70 | `internal` | 5xx |
-| `Failed` | 1 | `failed` | 其他 |
+| `Unreachable` | 71 | `server_unreachable` | Connection failure or timeout |
+| `Usage` | 2 | `usage` | 400 / `rejected` |
+| `NotFound` | 4 | `not_found` | 404 / `not_found` |
+| `Unauthorized` | 70 | `unauthorized` | 401 / `unauthorized` |
+| `Conflict` | 1 | `conflict` | 409 / `conflict` |
+| `IdempotencyMismatch` | 1 | `idempotency_mismatch` | 422 / `idempotency_mismatch` |
+| `Internal` | 70 | `internal` | 5xx / `failed` |
+| `Unclassified` | 1 | `unclassified` | Any other unknown non-5xx response (no longer colliding with server `500` `failed`) |
 
-## 5. SSE Event Backpressure 契约
+The CLI JSON envelope simultaneously expresses three orthogonal status dimensions:
+1. `data.session.lifecycle` (`SessionLifecycle`): whether the `Session` can still accept follow-ups afterward (e.g. still `ready` after a permission denial or retryable failure).
+2. `data.session.turns[last].{status, failure_code}` (`SessionTurnSummary`): execution outcome of the latest `Turn` (`completed` / `failed` + `permission_denied` | `cancelled` | `runtime_failed`, etc.).
+3. Top-level `status` and process exit code (`TerminalOutcome::classify`): outcome of the single CLI invocation synthesized across the first two dimensions (`completed`=0, `waiting`=10, `interrupted`=130, `failed`=1).
 
-### 5.1 决策：Resync 是契约
+## 5. SSE Event Backpressure Contract
 
-**SSE 是通知通道，不是持久事件日志。** 客户端不依赖 SSE 事件的完整性或顺序性；
-所有状态权威来自 `GET /v1/sessions/{id}` 的 snapshot。
+### 5.1 Decision: Resync Is the Contract
 
-这是当前实现的正式化，不是新设计。选择此方案的理由：
+**SSE is a notification channel, not a durable event log.** Clients rely on neither completeness nor ordering of SSE events; all authoritative state comes from the `GET /v1/sessions/{id}` snapshot.
 
-- **简单**：不需要 event ID、replay buffer、持久 log。
-- **正确**：broadcast channel 天然不保证 delivery；假装保证会引入微妙 bug。
-- **足够**：TUI/CLI 的交互模式是"收到通知 → 拉 snapshot"，不是"重放事件流"。
+This formalizes the existing implementation rather than introducing a new design. Rationale:
 
-### 5.2 事件类型
+- **Simplicity**: Eliminates event IDs, replay buffers, and durable event logs.
+- **Correctness**: Broadcast channels inherently do not guarantee delivery; pretending otherwise breeds subtle bugs.
+- **Sufficiency**: The TUI/CLI interaction model is "receive wakeup -> pull snapshot", not "replay event stream".
 
-| event | data 字段 | 语义 | 丢失影响 |
+### 5.2 Event Types
+
+| event | data fields | Semantics | Impact if Lost |
 |---|---|---|---|
-| `session_changed` | `{session_id, revision}` | session 的持久状态变更 | 客户端下次 resync 时补齐 |
-| `progress` | `{session_id, turn_id, progress}` | 瞬态流式进度 | 丢失只影响 UI 流畅度，不影响正确性 |
-| `resync_required` | `{}` | 客户端必须全量 resync | 不适用（这就是 resync 信号） |
+| `session_changed` | `{session_id, revision}` | Durable state change on a `Session` | Caught up on the client's next resync |
+| `progress` | `{session_id, turn_id, progress}` | Transient streaming progress | Affects UI smoothness only, never correctness |
+| `queue_status` | `{session_id, queue_id, status}` | Single-item outcome notification when a queued item leaves the waiting queue (`dispatched { turn_id }` / `rejected` / `discarded`) | Recoverable during resync via `GET /v1/sessions/{id}/queue/{queue_id}` |
+| `resync_required` | `{}` | Client must perform a full resync | Not applicable (this is the resync signal itself) |
 
-**未知 event type**：客户端必须忽略（不报错、不断开）。这允许 v1 内新增 event type。
+**Unknown event type**: Clients must ignore unknown event types (neither raising errors nor disconnecting), allowing new event types to be introduced within v1.
 
-### 5.3 Backpressure 语义
+### 5.3 Backpressure Semantics
 
-- **Broadcast channel**：server 用 `tokio::sync::broadcast` 扇出事件。每个客户端
-  有独立的 receiver。
-- **Lag 处理**：receiver 落后于 channel 容量时，server 发 `resync_required`，
-  客户端全量拉 snapshot。不断开连接。
-- **慢消费者隔离**：一个慢客户端不影响其他客户端（broadcast 天然隔离）。
-- **无 event ID**：SSE 事件不带 `id:` 字段。客户端不发送 `Last-Event-ID`。
-- **无 replay**：server 不缓存历史事件。重连后客户端立即 resync（见
-  [server.md](server.md) §11.4）。
+- **Broadcast channel**: The server fans out events via `tokio::sync::broadcast`, giving each client an independent receiver.
+- **Lag handling**: When a receiver lags behind channel capacity, the server sends `resync_required` and the client pulls full snapshots without dropping the connection.
+- **Slow-consumer isolation**: A slow client never affects other clients (inherent isolation of `broadcast`).
+- **No event IDs**: SSE frames omit the `id:` field, and clients never send `Last-Event-ID`.
+- **No replay**: The server caches no historical events. Clients perform an immediate resync after reconnecting (see [server.md](server.md) §11.4).
 
-### 5.4 心跳
+### 5.4 Heartbeat
 
-- server 周期性发送 SSE keep-alive 注释行（`: heartbeat`），防止中间代理超时；
-  当前实现间隔 2s（同时保证 embedded-server 关闭时空闲流不挂起）。
-- 客户端 30s 无事件/心跳判定断线，触发重连 + resync。
+- The server periodically emits SSE keep-alive comment lines (`: heartbeat`) to prevent intermediate proxy timeouts; the current interval is `2s` (also ensuring idle streams never hang embedded-server shutdown).
+- Clients treat `30s` without events or heartbeats as a disconnect, triggering reconnect + resync.
 
-### 5.5 与 server.md 的对齐
+### 5.5 Alignment with server.md
 
-server.md §5.5 当前描述了 `id: 42` 和 `Last-Event-ID`，与实现不符。修正为：
-- 移除 `id:` 行和 `Last-Event-ID` 描述。
-- 移除"慢客户端会被断开"（实际是 lag → resync，不断开）。
-- 补充"未知 event type 必须忽略"。
+`server.md` §5.5 previously depicted `id: 42` and `Last-Event-ID`, diverging from the implementation. Aligned by:
+- Removing the `id:` line and `Last-Event-ID` description.
+- Removing "slow clients are disconnected" (actual behavior is lag -> resync without disconnecting).
+- Adding "unknown event types must be ignored".
 
-## 6. 分页契约
+## 6. Pagination Contract
 
-### 6.1 历史行为（已被 6.2 取代）
+### 6.1 Historical Behavior (Superseded by 6.2)
 
-初版 server 是 single-page 的：list 忽略 `PaginationQuery` 返回全部 session；
-search/exact-title 只消费 `limit`（`limit=0` 被 clamp 为 1）；cursor 被接受但
-不生效。Phase B 已实现 cursor 分页，**§6.2 是当前正式契约**。
+The initial server was single-page: `list` ignored `PaginationQuery` and returned every `Session`; `search`/`exact-title` consumed only `limit` (`limit=0` clamped to `1`); `cursor` was accepted but ignored. Phase B implemented cursor pagination, making **§6.2 the active formal contract**.
 
-### 6.2 正式契约（Phase B 已实施）
+### 6.2 Formal Contract (Implemented in Phase B)
 
-- cursor 是不透明字符串，客户端不解析。
-- `next_cursor` 为 `null` 表示无更多页。
-- 默认 50，最大 200。超过 200 截断为 200。
-- `limit=0` 返回空页（不是错误）。
-- 非法 cursor 返回 `400 rejected`。
+- `cursor` is an opaque string that clients never parse.
+- `next_cursor: null` indicates there are no further pages.
+- Default `limit` is `50`, maximum is `200`. Values above `200` are clamped to `200`.
+- `limit=0` returns an empty page (not an error).
+- An invalid `cursor` returns `400 rejected`.
 
-实现位于 engine 的 keyset 分页（`(updated_at_ms, rowid)` 降序），list 返回
-`SessionSnapshot` 页，search/exact-title 返回 `SessionSummary` 页。
+Implemented via keyset pagination in `latte-engine` (ordered by `(updated_at_ms, rowid)` descending), where `list` returns `SessionSnapshot` pages and `search`/`exact-title` return `SessionSummary` pages.
 
-## 7. 兼容性规则
+## 7. Compatibility Rules
 
-### 7.1 向后兼容变更（直接加到 v1）
+### 7.1 Backward-Compatible Changes (Added Directly to v1)
 
-- 新增可选字段（`#[serde(default)]`）
-- 新增端点
-- 新增错误 type（客户端容忍未知 type）
-- 新增 SSE event type（客户端容忍未知 type）
-- 新增枚举变体（客户端容忍未知变体）
+- Adding optional fields (`#[serde(default)]`)
+- Adding endpoints
+- Adding error `type` values (clients tolerate unknown types)
+- Adding SSE event types (clients tolerate unknown types)
+- Adding enum variants (clients tolerate unknown variants)
 
-### 7.2 Breaking 变更（走 v2）
+### 7.2 Breaking Changes (Routed to v2)
 
-- 移除/重命名字段或端点
-- 改变字段类型
-- 改变状态码语义
-- 收紧校验（原来合法的请求变非法）
+- Removing or renaming fields or endpoints
+- Changing field types
+- Changing status-code semantics
+- Tightening validation (rejecting requests that were previously valid)
 
-### 7.3 客户端兼容义务
+### 7.3 Client Compatibility Obligations
 
-v1 客户端必须：
+v1 clients must:
 
-- 容忍未知 JSON 字段（`serde` 默认行为）。
-- 容忍未知错误 type（当作 `failed`）。
-- 容忍未知 SSE event type（忽略）。
-- 容忍未知枚举变体（当作未知/默认）。
+- Tolerate unknown JSON fields (default `serde` behavior).
+- Tolerate unknown error `type` values (mapped to `unclassified` on the CLI).
+- Tolerate unknown SSE event types (ignore them).
+- Tolerate unknown enum variants (map to unknown/default).
 
-## 8. 实施计划
+## 8. Implementation Plan
 
-### Phase A：文档对齐（~0.5 天）
+### Phase A: Documentation Alignment (~0.5 days)
 
-- [x] 修正 server.md §5.5：移除 event ID/Last-Event-ID，补充 resync 契约
-- [x] 修正 server.md §5.6：移除 `unavailable`，对齐错误类型枚举
-- [x] 本设计文档合并到 `docs/design/`
+- [x] Update `server.md` §5.5: remove event ID / `Last-Event-ID` and document the resync contract
+- [x] Update `server.md` §5.6: remove `unavailable` and align the error type enum
+- [x] Merge this design document into `docs/design/`
 
-### Phase B：DTO 类型化 + 分页实现（~1.5 天）
+### Phase B: DTO Typing + Pagination Implementation (~1.5 days)
 
-- [x] `CreateSessionRequest.binding` / `SwitchModelRequest.binding` 改为
-      `SessionProviderBinding`（`BindingCatalogEntry.binding` 已经是该类型，无需改动）
-- [x] 响应体从 `Json<Value>` 改为类型化 struct（§3.3 清单）
-- [x] 实现 server 侧 cursor 分页（list + search + exact-title），使 §6.2 升格为正式契约
-- [x] UT + E2E 覆盖
+- [x] Change `CreateSessionRequest.binding` / `SwitchModelRequest.binding` to `SessionProviderBinding` (`BindingCatalogEntry.binding` already used that type and needed no change)
+- [x] Convert response bodies from `Json<Value>` to typed structs (§3.3 inventory)
+- [x] Implement server-side cursor pagination (`list` + `search` + `exact-title`), promoting §6.2 to the formal contract
+- [x] UT + final-binary E2E coverage
 
-### Phase C：契约测试（~1 天）
+### Phase C: Contract Tests (~1 day)
 
-- [x] 新增 contract test：每个端点的请求/响应 JSON schema 快照
-- [x] 新增 contract test：错误类型枚举完整性（含 422 idempotency_mismatch）
-- [x] 新增 contract test：SSE event type 完整性
-- [x] CI 中运行 contract test，防止意外 breaking change
+- [x] Add contract tests: request/response JSON schema snapshots for every endpoint
+- [x] Add contract tests: error type enum completeness (including `422 idempotency_mismatch`)
+- [x] Add contract tests: SSE event type completeness
+- [x] Run contract tests in CI to prevent accidental breaking changes
 
-**总计：~3 个工作日。**
+**Total: ~3 working days.**
 
-实施备注（2026-08-26）：
+Implementation notes (2026-08-26):
 
-- 请求体错误统一走 `ValidatedJson` 提取器，映射为 `400 rejected` 类型化错误信封
-  （原先 axum 默认 422 纯文本）；422 现在只表示 `idempotency_mismatch`。
-- list 端点从"返回全部 session"变为默认 50 条/页（早期 v1 breaking，按 §9 决策执行）。
-- binding 类型化的持久化兼容性由 `typed_binding_round_trips_through_persistence`
-  契约测试守护（§9 开放问题已闭环）。
+- Request-body deserialization errors uniformly route through the `ValidatedJson` extractor and map to `400 rejected` typed error envelopes (replacing `axum`'s default `422` plain-text response); `422` now exclusively indicates `idempotency_mismatch`.
+- The `list` endpoint changed from returning all sessions to defaulting to `50` per page (an early-stage v1 breaking change executed under the §9 decision).
+- Persistence compatibility of typed bindings is guarded by the `typed_binding_round_trips_through_persistence` contract test (closing the §9 open question).
 
-## 9. 已决策
+## 9. Resolved Decisions
 
-- **v2 触发条件（已决策 2026-08-21）**：项目早期、无外部用户期间，允许 breaking change
-  直接改 v1，不强制走 /v2/ 并存。但必须在 CHANGELOG 和 PR 描述中明确标注 breaking。
-  第一个外部用户出现后，恢复"任何 breaking 走 v2"的正式政策。
-- **binding 类型化的迁移**：现有 session 的 binding 已持久化为 JSON。类型化后
-  反序列化是否兼容？——**已验证**：`SessionProviderBinding` 派生了 `Deserialize`
-  且字段未变，契约测试 `typed_binding_round_trips_through_persistence` 覆盖
-  发送 → 持久化 → snapshot 读回的完整 round-trip。
+- **v2 trigger condition (decided 2026-08-21)**: During the early stage with zero external users, breaking changes may land directly in v1 without side-by-side `/v2/` coexistence, provided they are explicitly marked as breaking in the CHANGELOG and PR description. Once the first external user arrives, the formal "all breaking changes go to v2" policy resumes.
+- **Migration of typed bindings**: Existing sessions already persisted bindings as JSON. Does deserialization remain compatible after typing? -- **Verified**: `SessionProviderBinding` derives `Deserialize` with unchanged fields, and the `typed_binding_round_trips_through_persistence` contract test covers the full send -> persist -> snapshot read-back round-trip.

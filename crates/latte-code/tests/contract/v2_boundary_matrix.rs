@@ -1,13 +1,13 @@
 use super::support::{PtySession, Scenario, json, wait_until};
 use latte_core::{
-    FailureCode, Handoff, IdSource, PendingInput, Retryability, SessionCommandId, SessionEvent,
-    SessionEventEnvelope, SessionEventId, SessionId, SessionLifecycle, SessionPendingRequest,
-    SessionProviderBinding, SessionSummary, SessionTransientProgress, SessionTurnStatus,
-    SystemIdSource, TranscriptEntry, TranscriptEntryId, TranscriptKind, TurnFailure, TurnId,
+    EffectId, FailureCode, Handoff, IdSource, PendingInput, Retryability, SessionCommandId,
+    SessionId, SessionLifecycle, SessionPendingRequest, SessionProviderBinding, SessionSummary,
+    SessionTransientProgress, SessionTurnStatus, SystemIdSource, TranscriptEntry,
+    TranscriptEntryId, TranscriptKind, TurnFailure, TurnId,
 };
 use latte_engine::{
-    CancellationToken, CommitSessionTurnUpdate, EngineBuilder, EngineHandle, Lease, ProcessOutput,
-    ProcessTermination, SessionCommitRequest, SessionEffectDescriptor, SessionEffectObservedValue,
+    CancellationToken, CommitSessionTurnUpdate, EffectAuthority, EngineBuilder, EngineHandle,
+    Lease, ProcessOutput, ProcessTermination, SessionCommitRequest, SessionEffectObservedValue,
     SessionEffectPolicy, SessionEffectRequest, SessionEffectStartRequest, StorageError,
     SubscriptionError,
 };
@@ -19,7 +19,7 @@ use ratatui::{Terminal, backend::TestBackend};
 use latte_tui::{
     ConnectionState,
     session::{
-        ActiveConversation, PendingInputSubmission, PendingModelSwitch, PendingSubmission,
+        ActiveSession, PendingInputSubmission, PendingModelSwitch, PendingSubmission,
         SessionModelOption, SessionPermissionMode, SessionStartupPresentation, SessionUiAction,
         SessionUiInput, SessionUiModel, reduce,
     },
@@ -43,7 +43,7 @@ fn command_id() -> SessionCommandId {
 
 fn binding() -> SessionProviderBinding {
     SessionProviderBinding {
-        version: 1,
+        binding_version: 1,
         provider_name: "v2-boundary".into(),
         provider_type: "openai-chat".into(),
         protocol: "openai-chat-completions-v1".into(),
@@ -64,6 +64,49 @@ fn build_engine(scenario: &Scenario) -> EngineHandle {
         .database_path(scenario.database_path())
         .build()
         .unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_started_snapshot(
+    engine: &EngineHandle,
+    session_id: SessionId,
+    turn_id: TurnId,
+    binding: SessionProviderBinding,
+    prompt: &str,
+    lease: &Lease,
+    now_ms: u64,
+    focus: Option<&str>,
+) -> Result<latte_core::SessionSnapshot, StorageError> {
+    let cid = command_id();
+    match engine.create_started_session_v2_with_mode(
+        &cid, session_id, turn_id, binding, prompt, None, lease, now_ms, focus,
+    )? {
+        latte_core::CreateOutcome::Created(s) | latte_core::CreateOutcome::Replayed(s) => Ok(s),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_started_follow_up(
+    engine: &EngineHandle,
+    cid: Option<&SessionCommandId>,
+    session_id: SessionId,
+    turn_id: TurnId,
+    expected_session_revision: u64,
+    prompt: &str,
+    lease: &Lease,
+    now_ms: u64,
+) -> Result<latte_core::CreateOutcome<latte_core::SessionSnapshot>, StorageError> {
+    engine.create_started_session_follow_up_v2_with_mode(
+        cid,
+        session_id,
+        turn_id,
+        expected_session_revision,
+        prompt,
+        None,
+        None,
+        lease,
+        now_ms,
+    )
 }
 
 fn active_turn(snapshot: &latte_core::SessionSnapshot) -> (TurnId, u64) {
@@ -90,7 +133,7 @@ fn commit_with_command(
         SessionCommitRequest {
             session_id: snapshot.session_id,
             turn_id,
-            expected_session_revision: snapshot.revision,
+            expected_session_revision: snapshot.session_revision,
             expected_turn_revision: turn_revision,
             command_id,
             request_id: None,
@@ -170,12 +213,12 @@ fn prepare_effect(
             SessionEffectRequest {
                 session_id: snapshot.session_id,
                 turn_id,
-                expected_session_revision: snapshot.revision,
+                expected_session_revision: snapshot.session_revision,
                 expected_turn_revision: turn_revision,
                 command_id: command_id(),
                 source_key: format!("boundary:{effect_id}:prepare"),
-                descriptor: SessionEffectDescriptor {
-                    effect_id: effect_id.into(),
+                authority: EffectAuthority {
+                    effect_id: EffectId::new(effect_id).unwrap(),
                     tool_call_id: format!("call-{effect_id}"),
                     name: name.into(),
                     input,
@@ -201,11 +244,11 @@ fn start_effect(
             SessionEffectStartRequest {
                 session_id: prepared.snapshot.session_id,
                 turn_id,
-                expected_session_revision: prepared.snapshot.revision,
+                expected_session_revision: prepared.snapshot.session_revision,
                 expected_turn_revision: turn_revision,
                 command_id: command_id(),
                 source_key: format!("boundary:{effect_id}:start"),
-                effect_id: effect_id.into(),
+                effect_id: EffectId::new(effect_id).unwrap(),
             },
             prepared.operation_digest.clone(),
             lease,
@@ -350,6 +393,7 @@ fn public_tui_projection_reducer_matrix_tracks_authoritative_engine_snapshot() {
         session_id,
         title: "public reducer authoritative session".into(),
         workspace_root: scenario.root().display().to_string(),
+        project_key: None,
         parent_session_id: None,
         lifecycle: SessionLifecycle::Ready,
         provider_name: ready.binding.provider_name.clone(),
@@ -364,10 +408,7 @@ fn public_tui_projection_reducer_matrix_tracks_authoritative_engine_snapshot() {
         )
         .is_empty()
     );
-    assert_eq!(
-        model.active_conversation,
-        Some(ActiveConversation::NewSessionDraft)
-    );
+    assert_eq!(model.active_session, Some(ActiveSession::SessionDraft));
     assert!(
         reduce(
             &mut model,
@@ -429,8 +470,8 @@ fn public_tui_projection_reducer_matrix_tracks_authoritative_engine_snapshot() {
         .is_empty()
     );
     assert_eq!(
-        model.active_conversation,
-        Some(ActiveConversation::Session(session_id))
+        model.active_session,
+        Some(ActiveSession::Existing(session_id))
     );
     assert_eq!(model.selected_session(), Some(&ready));
 
@@ -463,125 +504,6 @@ fn public_tui_projection_reducer_matrix_tracks_authoritative_engine_snapshot() {
             SessionUiInput::CommandCompleted("typed command completed".into())
         )
         .is_empty()
-    );
-
-    let missing_event = SessionEventEnvelope {
-        protocol_version: latte_core::SESSION_PROTOCOL_VERSION,
-        event_id: SessionEventId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-        session_id: SessionId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-        revision: 1,
-        sequence: 1,
-        event: SessionEvent::LifecycleChanged {
-            lifecycle: SessionLifecycle::Running,
-            turn_id: Some(turn_id),
-        },
-    };
-    assert_eq!(
-        reduce(&mut model, SessionUiInput::Event(missing_event)),
-        vec![SessionUiAction::RefreshSnapshots]
-    );
-    let gap_event = SessionEventEnvelope {
-        protocol_version: latte_core::SESSION_PROTOCOL_VERSION,
-        event_id: SessionEventId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-        session_id,
-        revision: ready.revision.saturating_add(2),
-        sequence: ready.sequence.saturating_add(2),
-        event: SessionEvent::LifecycleChanged {
-            lifecycle: SessionLifecycle::Running,
-            turn_id: Some(turn_id),
-        },
-    };
-    assert_eq!(
-        reduce(&mut model, SessionUiInput::Event(gap_event)),
-        vec![SessionUiAction::RefreshSnapshots]
-    );
-
-    let mut event_model = SessionUiModel::default();
-    reduce(
-        &mut event_model,
-        SessionUiInput::Snapshot(vec![ready.clone()]),
-    );
-    let lifecycle_event = SessionEventEnvelope {
-        protocol_version: latte_core::SESSION_PROTOCOL_VERSION,
-        event_id: SessionEventId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-        session_id,
-        revision: ready.revision + 1,
-        sequence: ready.sequence + 1,
-        event: SessionEvent::LifecycleChanged {
-            lifecycle: SessionLifecycle::Interrupted,
-            turn_id: Some(turn_id),
-        },
-    };
-    assert!(reduce(&mut event_model, SessionUiInput::Event(lifecycle_event)).is_empty());
-    assert_eq!(
-        event_model.sessions[0].lifecycle,
-        SessionLifecycle::Interrupted
-    );
-    let transcript_event = SessionEventEnvelope {
-        protocol_version: latte_core::SESSION_PROTOCOL_VERSION,
-        event_id: SessionEventId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-        session_id,
-        revision: ready.revision + 2,
-        sequence: ready.sequence + 2,
-        event: SessionEvent::TranscriptAppended {
-            entry: TranscriptEntry {
-                entry_id: TranscriptEntryId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-                sequence: ready.sequence + 2,
-                turn_id: Some(turn_id),
-                kind: TranscriptKind::System,
-                text: "event appended card".into(),
-                payload: None,
-                source_key: "event:append".into(),
-                created_at_ms: now + 4,
-            },
-        },
-    };
-    assert!(reduce(&mut event_model, SessionUiInput::Event(transcript_event)).is_empty());
-    assert!(
-        event_model.sessions[0]
-            .transcript
-            .entries
-            .iter()
-            .any(|entry| entry.text == "event appended card")
-    );
-    let linked_turn = latte_core::SessionTurnSummary {
-        turn_id: TurnId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-        parent_turn_id: Some(turn_id),
-        ordinal: 1,
-        status: SessionTurnStatus::Queued,
-        turn_revision: 0,
-        completed_at_ms: None,
-        failure_code: None,
-    };
-    let run_linked_event = SessionEventEnvelope {
-        protocol_version: latte_core::SESSION_PROTOCOL_VERSION,
-        event_id: SessionEventId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-        session_id,
-        revision: ready.revision + 3,
-        sequence: ready.sequence + 3,
-        event: SessionEvent::TurnLinked {
-            turn: linked_turn.clone(),
-        },
-    };
-    assert!(reduce(&mut event_model, SessionUiInput::Event(run_linked_event)).is_empty());
-    assert_eq!(
-        event_model.sessions[0].latest_turn_id,
-        Some(linked_turn.turn_id)
-    );
-    let binding_event = SessionEventEnvelope {
-        protocol_version: latte_core::SESSION_PROTOCOL_VERSION,
-        event_id: SessionEventId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-        session_id,
-        revision: ready.revision + 4,
-        sequence: ready.sequence + 4,
-        event: SessionEvent::BindingChanged {
-            provider_name: "secondary".into(),
-            model: "secondary-model".into(),
-        },
-    };
-    assert_eq!(
-        reduce(&mut event_model, SessionUiInput::Event(binding_event)),
-        vec![SessionUiAction::RefreshSnapshots]
     );
 
     let mut feedback_model = SessionUiModel::default();
@@ -699,26 +621,21 @@ fn public_tui_projection_reducer_matrix_tracks_authoritative_engine_snapshot() {
 
     let mut queued_model = SessionUiModel::default();
     queued_model.sessions = vec![ready.clone()];
-    queued_model.active_conversation = Some(ActiveConversation::Session(session_id));
+    queued_model.active_session = Some(ActiveSession::Existing(session_id));
     queued_model.pending_submission = Some(PendingSubmission {
         submission_id: 11,
         prompt: "queued public follow-up".into(),
         session_id: Some(session_id),
         after_sequence: ready.sequence,
     });
-    queued_model.queued_follow_up = Some("queued public follow-up".into());
-    queued_model.reconciliation_confirmation = Some((session_id, "obsolete-effect".into()));
-    assert_eq!(
+    queued_model.reconciliation_confirmation =
+        Some((session_id, EffectId::new("obsolete-effect").unwrap()));
+    assert!(
         reduce(
             &mut queued_model,
             SessionUiInput::Snapshot(vec![ready.clone()])
-        ),
-        vec![SessionUiAction::FollowUp {
-            submission_id: 11,
-            session_id,
-            expected_session_revision: ready.revision,
-            prompt: "queued public follow-up".into(),
-        }]
+        )
+        .is_empty()
     );
     assert!(queued_model.reconciliation_confirmation.is_none());
 
@@ -747,33 +664,6 @@ fn public_tui_projection_reducer_matrix_tracks_authoritative_engine_snapshot() {
     }
     assert_eq!(coalesced.progress.len(), 2);
 
-    let mut reconciliation_model = SessionUiModel::default();
-    reduce(
-        &mut reconciliation_model,
-        SessionUiInput::Snapshot(vec![ready.clone()]),
-    );
-    let reconciliation_event = SessionEventEnvelope {
-        protocol_version: latte_core::SESSION_PROTOCOL_VERSION,
-        event_id: SessionEventId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-        session_id,
-        revision: ready.revision + 1,
-        sequence: ready.sequence + 1,
-        event: SessionEvent::ReconciliationRequired {
-            turn_id,
-            effect_id: "event-unknown-effect".into(),
-        },
-    };
-    assert!(
-        reduce(
-            &mut reconciliation_model,
-            SessionUiInput::Event(reconciliation_event)
-        )
-        .is_empty()
-    );
-    assert_eq!(
-        reconciliation_model.sessions[0].lifecycle,
-        SessionLifecycle::ReconciliationRequired
-    );
     assert!(reduce(&mut feedback_model, SessionUiInput::Tick).is_empty());
 
     drop(engine);
@@ -890,6 +780,7 @@ fn public_tui_key_and_render_matrix_covers_every_modal_and_viewport_tier() {
         session_id,
         title: "render boundary session".into(),
         workspace_root: scenario.root().display().to_string(),
+        project_key: None,
         parent_session_id: None,
         lifecycle: SessionLifecycle::Ready,
         provider_name: ready.binding.provider_name.clone(),
@@ -1035,7 +926,7 @@ fn public_tui_key_and_render_matrix_covers_every_modal_and_viewport_tier() {
         },
     ]);
     rich.sequence = next_sequence + 7;
-    model.active_conversation = Some(ActiveConversation::Session(session_id));
+    model.active_session = Some(ActiveSession::Existing(session_id));
     reduce(&mut model, SessionUiInput::Snapshot(vec![rich.clone()]));
 
     let mut assigned_model = SessionUiModel::with_startup(model.startup.clone().unwrap());
@@ -1058,8 +949,8 @@ fn public_tui_key_and_render_matrix_covers_every_modal_and_viewport_tier() {
         },
     );
     assert_eq!(
-        assigned_model.active_conversation,
-        Some(ActiveConversation::Session(session_id))
+        assigned_model.active_session,
+        Some(ActiveSession::Existing(session_id))
     );
 
     model.focus = latte_tui::session::SessionFocus::Navigation;
@@ -1118,7 +1009,7 @@ fn public_tui_key_and_render_matrix_covers_every_modal_and_viewport_tier() {
     );
 
     let mut busy_picker = SessionUiModel::with_startup(model.startup.clone().unwrap());
-    busy_picker.active_conversation = Some(ActiveConversation::Session(session_id));
+    busy_picker.active_session = Some(ActiveSession::Existing(session_id));
     reduce(
         &mut busy_picker,
         SessionUiInput::Snapshot(vec![rich.clone()]),
@@ -1149,7 +1040,6 @@ fn public_tui_key_and_render_matrix_covers_every_modal_and_viewport_tier() {
     ));
 
     reduce(&mut model, SessionUiInput::Snapshot(vec![rich.clone()]));
-    model.queued_follow_up = None;
     model.pending_submission = None;
     model.composer = "/model".into();
     assert!(reduce(&mut model, key(KeyCode::Enter)).is_empty());
@@ -1192,22 +1082,6 @@ fn public_tui_key_and_render_matrix_covers_every_modal_and_viewport_tier() {
     terminal.lifecycle = SessionLifecycle::Failed;
     terminal.active_turn_id = None;
 
-    let mut stranded_model = model.clone();
-    stranded_model.active_conversation = Some(ActiveConversation::Session(session_id));
-    stranded_model.queued_follow_up = Some("stranded queued follow-up".into());
-    stranded_model.pending_submission = Some(PendingSubmission {
-        submission_id: 90,
-        prompt: "stranded queued follow-up".into(),
-        session_id: Some(session_id),
-        after_sequence: terminal.sequence,
-    });
-    reduce(
-        &mut stranded_model,
-        SessionUiInput::Snapshot(vec![terminal.clone()]),
-    );
-    assert!(stranded_model.composer.contains("stranded queued"));
-    assert!(stranded_model.status.contains("active child ended"));
-
     reduce(&mut model, SessionUiInput::Snapshot(vec![terminal.clone()]));
     model.composer = "cannot run terminal child".into();
     assert!(reduce(&mut model, key(KeyCode::Enter)).is_empty());
@@ -1228,7 +1102,7 @@ fn public_tui_key_and_render_matrix_covers_every_modal_and_viewport_tier() {
     reduce(&mut model, SessionUiInput::Snapshot(vec![terminal]));
     assert!(model.composer.contains("restore after"));
 
-    model.reconciliation_confirmation = Some((session_id, "render-effect".into()));
+    model.reconciliation_confirmation = Some((session_id, EffectId::new("render-effect").unwrap()));
     assert!(reduce(&mut model, key(KeyCode::Char('d'))).is_empty());
     assert!(model.reconciliation_confirmation.is_none());
     model.connection = ConnectionState::Disconnected;
@@ -1393,7 +1267,8 @@ fn public_tui_key_and_render_matrix_covers_every_modal_and_viewport_tier() {
         &mut reconciliation_model,
         SessionUiInput::Snapshot(vec![reconciliation]),
     );
-    reconciliation_model.reconciliation_confirmation = Some((session_id, "render-effect".into()));
+    reconciliation_model.reconciliation_confirmation =
+        Some((session_id, EffectId::new("render-effect").unwrap()));
     assert!(reduce(&mut reconciliation_model, key(KeyCode::Enter)).is_empty());
     assert!(matches!(
         reduce(
@@ -1401,7 +1276,8 @@ fn public_tui_key_and_render_matrix_covers_every_modal_and_viewport_tier() {
             modified_key(KeyCode::Char('a'), KeyModifiers::CONTROL)
         )
         .as_slice(),
-        [SessionUiAction::ReconcileUnknown { effect_id, .. }] if effect_id == "render-effect"
+        [SessionUiAction::ReconcileUnknown { effect_id, .. }]
+            if effect_id.as_str() == "render-effect"
     ));
     render_models.push(reconciliation_model);
 
@@ -1443,7 +1319,7 @@ fn public_tui_key_and_render_matrix_covers_every_modal_and_viewport_tier() {
     render_models.push(slash_model);
 
     let mut picker_model = SessionUiModel::with_startup(startup);
-    picker_model.active_conversation = Some(ActiveConversation::Session(session_id));
+    picker_model.active_session = Some(ActiveSession::Existing(session_id));
     reduce(
         &mut picker_model,
         SessionUiInput::Snapshot(vec![rich.clone()]),
@@ -1528,7 +1404,8 @@ fn public_engine_session_creation_catalog_and_binding_preconditions_fail_closed(
         .acquire_session_lease(foreign_session, now, 60_000)
         .unwrap();
     assert!(matches!(
-        engine.create_started_session_v2_snapshot(
+        create_started_snapshot(
+            &engine,
             session_id,
             turn_id,
             binding(),
@@ -1542,7 +1419,8 @@ fn public_engine_session_creation_catalog_and_binding_preconditions_fail_closed(
     engine.release_lease(&foreign_lease).unwrap();
     let expired = engine.acquire_session_lease(session_id, now, 1).unwrap();
     assert!(matches!(
-        engine.create_started_session_v2_snapshot(
+        create_started_snapshot(
+            &engine,
             session_id,
             turn_id,
             binding(),
@@ -1556,34 +1434,42 @@ fn public_engine_session_creation_catalog_and_binding_preconditions_fail_closed(
     let lease = engine
         .acquire_session_lease(session_id, now + 2, 60_000)
         .unwrap();
-    let running = engine
-        .create_started_session_v2_snapshot(
-            session_id,
-            turn_id,
-            binding(),
-            "valid atomic session",
-            &lease,
-            now + 3,
-            None,
-        )
-        .unwrap();
+    let running = create_started_snapshot(
+        &engine,
+        session_id,
+        turn_id,
+        binding(),
+        "valid atomic session",
+        &lease,
+        now + 3,
+        None,
+    )
+    .unwrap();
     assert_eq!(running.lifecycle, SessionLifecycle::Running);
     assert!(matches!(
-        engine.create_session_follow_up_v2(
+        engine.create_started_session_follow_up_v2_with_mode(
+            None,
             session_id,
             TurnId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-            running.revision,
+            running.session_revision,
             "",
+            None,
+            None,
+            &lease,
             now + 4,
         ),
         Err(StorageError::InvalidData(message)) if message.contains("follow-up must not be empty")
     ));
     assert!(matches!(
-        engine.create_session_follow_up_v2(
+        engine.create_started_session_follow_up_v2_with_mode(
+            None,
             session_id,
             TurnId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-            running.revision,
+            running.session_revision,
             "not ready",
+            None,
+            None,
+            &lease,
             now + 4,
         ),
         Err(StorageError::InvalidData(message)) if message.contains("ready session")
@@ -1591,7 +1477,7 @@ fn public_engine_session_creation_catalog_and_binding_preconditions_fail_closed(
     assert!(matches!(
         engine.switch_session_binding_v2(
             session_id,
-            running.revision,
+            running.session_revision,
             &binding(),
             &lease,
             now + 4,
@@ -1600,14 +1486,21 @@ fn public_engine_session_creation_catalog_and_binding_preconditions_fail_closed(
     ));
     assert!(
         engine
-            .list_session_summaries_for_workspace(scenario.root().to_str().unwrap(), 0)
+            .list_sessions_for_workspace_paged(scenario.root().to_str().unwrap(), None, 0)
             .unwrap()
+            .items
             .is_empty()
     );
     assert!(
         engine
-            .find_sessions_by_exact_title_for_workspace(scenario.root().to_str().unwrap(), "", 100,)
+            .find_sessions_by_exact_title_for_workspace_paged(
+                scenario.root().to_str().unwrap(),
+                "",
+                None,
+                100,
+            )
             .unwrap()
+            .items
             .is_empty()
     );
     assert!(matches!(
@@ -1658,7 +1551,7 @@ fn public_engine_session_creation_catalog_and_binding_preconditions_fail_closed(
     assert!(matches!(
         engine.switch_session_binding_v2(
             session_id,
-            ready.revision.saturating_add(1),
+            ready.session_revision.saturating_add(1),
             &binding(),
             &lease,
             now + 6,
@@ -1670,7 +1563,7 @@ fn public_engine_session_creation_catalog_and_binding_preconditions_fail_closed(
     assert!(matches!(
         engine.switch_session_binding_v2(
             session_id,
-            ready.revision,
+            ready.session_revision,
             &invalid_binding,
             &lease,
             now + 6,
@@ -1687,7 +1580,7 @@ fn public_engine_session_creation_catalog_and_binding_preconditions_fail_closed(
     assert!(matches!(
         engine.switch_session_binding_v2(
             session_id,
-            ready.revision,
+            ready.session_revision,
             &binding(),
             &wrong_lease,
             now + 7,
@@ -1699,36 +1592,56 @@ fn public_engine_session_creation_catalog_and_binding_preconditions_fail_closed(
     alternate.provider_name = "alternate".into();
     alternate.model = "alternate-model".into();
     let switched = engine
-        .switch_session_binding_v2(session_id, ready.revision, &alternate, &lease, now + 7)
+        .switch_session_binding_v2(
+            session_id,
+            ready.session_revision,
+            &alternate,
+            &lease,
+            now + 7,
+        )
         .unwrap();
     assert_eq!(switched.binding.model, "alternate-model");
 
+    let missing_follow_id = SessionId::from_uuid(SystemIdSource::default().next_uuid_v7());
+    let missing_follow_lease = engine
+        .acquire_session_lease(missing_follow_id, now + 8, 60_000)
+        .unwrap();
     assert!(matches!(
-        engine.create_session_follow_up_v2(
-            SessionId::from_uuid(SystemIdSource::default().next_uuid_v7()),
+        engine.create_started_session_follow_up_v2_with_mode(
+            None,
+            missing_follow_id,
             TurnId::from_uuid(SystemIdSource::default().next_uuid_v7()),
             0,
             "missing session",
+            None,
+            None,
+            &missing_follow_lease,
             now + 8,
         ),
         Err(StorageError::SessionNotFound(_))
     ));
+    engine.release_lease(&missing_follow_lease).unwrap();
     assert!(matches!(
-        engine.create_session_follow_up_v2(
+        engine.create_started_session_follow_up_v2_with_mode(
+            None,
             session_id,
             TurnId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-            switched.revision.saturating_add(1),
+            switched.session_revision.saturating_add(1),
             "stale follow-up",
+            None,
+            None,
+            &lease,
             now + 8,
         ),
         Err(StorageError::StaleSessionRevision { .. })
     ));
     assert!(matches!(
-        engine.create_started_session_follow_up_v2(
+        create_started_follow_up(
+            &engine,
             None,
             session_id,
             TurnId::from_uuid(SystemIdSource::default().next_uuid_v7()),
-            switched.revision,
+            switched.session_revision,
             "wrong scoped follow-up",
             &foreign_lease,
             now + 8,
@@ -1736,17 +1649,17 @@ fn public_engine_session_creation_catalog_and_binding_preconditions_fail_closed(
         Err(StorageError::LeaseLost)
     ));
     let child_id = TurnId::from_uuid(SystemIdSource::default().next_uuid_v7());
-    let child = engine
-        .create_started_session_follow_up_v2(
-            None,
-            session_id,
-            child_id,
-            switched.revision,
-            "valid atomic follow-up",
-            &lease,
-            now + 9,
-        )
-        .unwrap();
+    let child = create_started_follow_up(
+        &engine,
+        None,
+        session_id,
+        child_id,
+        switched.session_revision,
+        "valid atomic follow-up",
+        &lease,
+        now + 9,
+    )
+    .unwrap();
     let child = match child {
         latte_core::CreateOutcome::Created(snapshot)
         | latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
@@ -2407,22 +2320,22 @@ fn failed_effect_verification_and_interrupted_child_tree_are_final_binary_visibl
         .unwrap();
     let immutable_parent = parent.turns[0].clone();
     let interrupted_turn_id = turn_id();
-    let child = engine
-        .create_session_follow_up_v2(
+    let latte_core::CreateOutcome::Created(child) = engine
+        .create_started_session_follow_up_v2_with_mode(
+            None,
             tree_session_id,
             interrupted_turn_id,
-            parent.revision,
+            parent.session_revision,
             "boundary interrupted follow-up",
-            now + 10,
+            None,
+            None,
+            &tree_lease,
+            now + 11,
         )
-        .unwrap();
-    let child = start(
-        &engine,
-        &tree_lease,
-        &child,
-        "boundary:child:start",
-        now + 11,
-    );
+        .unwrap()
+    else {
+        panic!("expected fresh follow-up");
+    };
     let child = commit(
         &engine,
         &tree_lease,
@@ -2459,11 +2372,12 @@ fn failed_effect_verification_and_interrupted_child_tree_are_final_binary_visibl
         now + 14,
     );
     let (_, verification_revision) = active_turn(&verification);
+    let failed_verification_id = EffectId::new("boundary-verification-failed").unwrap();
     engine
         .record_session_verification(
             verification_turn_id,
             verification_revision,
-            "boundary-verification-failed",
+            &failed_verification_id,
             &ProcessOutput {
                 exit_code: Some(9),
                 stdout: "verification stdout sentinel".into(),
@@ -2480,7 +2394,7 @@ fn failed_effect_verification_and_interrupted_child_tree_are_final_binary_visibl
         .complete_session_verified(
             &verification,
             "must not complete".into(),
-            "boundary-verification-failed".into(),
+            failed_verification_id,
             &verification_lease,
             now + 16,
         )
@@ -2610,7 +2524,7 @@ fn command_revision_and_lease_fences_preserve_paged_projection_in_final_binary()
     let fixed_request = SessionCommitRequest {
         session_id,
         turn_id,
-        expected_session_revision: started.revision,
+        expected_session_revision: started.session_revision,
         expected_turn_revision: started_turn_revision,
         command_id: command_id(),
         request_id: None,
@@ -2625,7 +2539,10 @@ fn command_revision_and_lease_fences_preserve_paged_projection_in_final_binary()
     let first = engine
         .commit_session_turn_update(fixed_request.clone(), &lease, now + 3)
         .unwrap();
-    assert_eq!(first.snapshot.revision, started.revision + 1);
+    assert_eq!(
+        first.snapshot.session_revision,
+        started.session_revision + 1
+    );
     assert_eq!(first.snapshot.sequence, started.sequence + 1);
 
     let replay = engine
@@ -2633,7 +2550,10 @@ fn command_revision_and_lease_fences_preserve_paged_projection_in_final_binary()
         .unwrap();
     assert_eq!(replay, first);
     let after_replay = engine.session_snapshot_v2(session_id, None, 500).unwrap();
-    assert_eq!(after_replay.revision, first.snapshot.revision);
+    assert_eq!(
+        after_replay.session_revision,
+        first.snapshot.session_revision
+    );
     assert_eq!(after_replay.sequence, first.snapshot.sequence);
     assert_eq!(
         after_replay
@@ -2662,7 +2582,7 @@ fn command_revision_and_lease_fences_preserve_paged_projection_in_final_binary()
     let stale_session = SessionCommitRequest {
         session_id,
         turn_id,
-        expected_session_revision: first.snapshot.revision - 1,
+        expected_session_revision: first.snapshot.session_revision - 1,
         expected_turn_revision: current_turn_revision,
         command_id: command_id(),
         request_id: None,
@@ -2681,7 +2601,7 @@ fn command_revision_and_lease_fences_preserve_paged_projection_in_final_binary()
     let stale_run = SessionCommitRequest {
         session_id,
         turn_id,
-        expected_session_revision: first.snapshot.revision,
+        expected_session_revision: first.snapshot.session_revision,
         expected_turn_revision: current_turn_revision - 1,
         command_id: command_id(),
         request_id: None,
@@ -2698,7 +2618,10 @@ fn command_revision_and_lease_fences_preserve_paged_projection_in_final_binary()
         Err(StorageError::StaleRevision { .. })
     ));
     let after_rejections = engine.session_snapshot_v2(session_id, None, 500).unwrap();
-    assert_eq!(after_rejections.revision, first.snapshot.revision);
+    assert_eq!(
+        after_rejections.session_revision,
+        first.snapshot.session_revision
+    );
     assert_eq!(after_rejections.sequence, first.snapshot.sequence);
     assert!(!after_rejections.transcript.entries.iter().any(|entry| {
         entry.text == "conflicting replay must not persist"
@@ -2721,7 +2644,7 @@ fn command_revision_and_lease_fences_preserve_paged_projection_in_final_binary()
             now + 10 + ordinal,
         );
     }
-    let authoritative_revision = current.revision;
+    let authoritative_revision = current.session_revision;
     let authoritative_sequence = current.sequence;
     let (_, authoritative_turn_revision) = active_turn(&current);
 
@@ -2760,7 +2683,7 @@ fn command_revision_and_lease_fences_preserve_paged_projection_in_final_binary()
     );
 
     let independent_runtime = engine
-        .acquire_lease("v2-live-foreign", now + 100, 120_000)
+        .acquire_session_lease(self::session_id(), now + 100, 120_000)
         .unwrap();
     assert_ne!(independent_runtime.fencing_token(), lease.fencing_token());
     engine.release_lease(&independent_runtime).unwrap();
@@ -2784,7 +2707,7 @@ fn command_revision_and_lease_fences_preserve_paged_projection_in_final_binary()
         Err(StorageError::LeaseLost)
     ));
     let after_expiry = engine.session_snapshot_v2(session_id, None, 500).unwrap();
-    assert_eq!(after_expiry.revision, authoritative_revision);
+    assert_eq!(after_expiry.session_revision, authoritative_revision);
     assert_eq!(after_expiry.sequence, authoritative_sequence);
     assert!(
         !after_expiry
@@ -2874,7 +2797,7 @@ fn wrong_effect_identity_digest_and_observation_authority_never_mutate_final_pro
         engine.effect_status(effect_id).unwrap(),
         latte_engine::EffectStatus::Prepared
     );
-    let prepared_revision = prepared.snapshot.revision;
+    let prepared_revision = prepared.snapshot.session_revision;
     let prepared_sequence = prepared.snapshot.sequence;
     let (prepared_turn_id, prepared_turn_revision) = active_turn(&prepared.snapshot);
     assert_eq!(prepared_turn_id, turn_id);
@@ -2886,7 +2809,7 @@ fn wrong_effect_identity_digest_and_observation_authority_never_mutate_final_pro
         expected_turn_revision: prepared_turn_revision,
         command_id: command_id(),
         source_key: "boundary:effect-authority:start-exact".into(),
-        effect_id: effect_id.into(),
+        effect_id: EffectId::new(effect_id).unwrap(),
     };
     let wrong_digest = engine
         .start_session_effect(start_request.clone(), "0".repeat(64), &lease, now + 4)
@@ -2901,12 +2824,12 @@ fn wrong_effect_identity_digest_and_observation_authority_never_mutate_final_pro
         latte_engine::EffectStatus::Prepared
     );
     let after_wrong_digest = engine.session_snapshot_v2(session_id, None, 500).unwrap();
-    assert_eq!(after_wrong_digest.revision, prepared_revision);
+    assert_eq!(after_wrong_digest.session_revision, prepared_revision);
     assert_eq!(after_wrong_digest.sequence, prepared_sequence);
 
     let wrong_id = engine.start_session_effect(
         SessionEffectStartRequest {
-            effect_id: "boundary-missing-effect".into(),
+            effect_id: EffectId::new("boundary-missing-effect").unwrap(),
             command_id: command_id(),
             source_key: "boundary:effect-authority:wrong-id".into(),
             ..start_request.clone()
@@ -2921,13 +2844,13 @@ fn wrong_effect_identity_digest_and_observation_authority_never_mutate_final_pro
         latte_engine::EffectStatus::Prepared
     );
     let after_wrong_id = engine.session_snapshot_v2(session_id, None, 500).unwrap();
-    assert_eq!(after_wrong_id.revision, prepared_revision);
+    assert_eq!(after_wrong_id.session_revision, prepared_revision);
     assert_eq!(after_wrong_id.sequence, prepared_sequence);
 
     let foreign_scenario = Scenario::new();
     let foreign_engine = build_engine(&foreign_scenario);
     let foreign = foreign_engine
-        .acquire_lease("v2-effect-foreign", now + 6, 120_000)
+        .acquire_session_lease(self::session_id(), now + 6, 120_000)
         .unwrap();
     let foreign_start = engine.start_session_effect(
         SessionEffectStartRequest {
@@ -2945,7 +2868,7 @@ fn wrong_effect_identity_digest_and_observation_authority_never_mutate_final_pro
         latte_engine::EffectStatus::Prepared
     );
     let after_foreign_start = engine.session_snapshot_v2(session_id, None, 500).unwrap();
-    assert_eq!(after_foreign_start.revision, prepared_revision);
+    assert_eq!(after_foreign_start.session_revision, prepared_revision);
     assert_eq!(after_foreign_start.sequence, prepared_sequence);
 
     let started = engine
@@ -2960,7 +2883,7 @@ fn wrong_effect_identity_digest_and_observation_authority_never_mutate_final_pro
         engine.effect_status(effect_id).unwrap(),
         latte_engine::EffectStatus::Started
     );
-    let started_revision = started.snapshot.revision;
+    let started_revision = started.snapshot.session_revision;
     let started_sequence = started.snapshot.sequence;
     let observed_value = SessionEffectObservedValue {
         result: r#"{"value":"must remain uncertified"}"#.into(),
@@ -2987,7 +2910,7 @@ fn wrong_effect_identity_digest_and_observation_authority_never_mutate_final_pro
         latte_engine::EffectStatus::Started
     );
     let after_foreign_observe = engine.session_snapshot_v2(session_id, None, 500).unwrap();
-    assert_eq!(after_foreign_observe.revision, started_revision);
+    assert_eq!(after_foreign_observe.session_revision, started_revision);
     assert_eq!(after_foreign_observe.sequence, started_sequence);
 
     assert!(matches!(
@@ -3006,7 +2929,7 @@ fn wrong_effect_identity_digest_and_observation_authority_never_mutate_final_pro
         latte_engine::EffectStatus::Started
     );
     let after_expired_observe = engine.session_snapshot_v2(session_id, None, 500).unwrap();
-    assert_eq!(after_expired_observe.revision, started_revision);
+    assert_eq!(after_expired_observe.session_revision, started_revision);
     assert_eq!(after_expired_observe.sequence, started_sequence);
     assert!(
         !after_expired_observe
@@ -3062,11 +2985,12 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
         .acquire_session_lease(session_id, now, 120_000)
         .unwrap();
     let wrong_scope = engine
-        .acquire_lease("v2-atomic-wrong-scope", now, 120_000)
+        .acquire_session_lease(self::session_id(), now, 120_000)
         .unwrap();
 
     assert!(matches!(
-        engine.create_started_session_v2_snapshot(
+        create_started_snapshot(
+            &engine,
             session_id,
             parent_turn_id,
             binding(),
@@ -3080,17 +3004,17 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
     assert!(engine.session_v2(session_id).unwrap().is_none());
     assert!(engine.show(parent_turn_id).is_err());
 
-    let started = engine
-        .create_started_session_v2_snapshot(
-            session_id,
-            parent_turn_id,
-            binding(),
-            "atomic boundary session",
-            &lease,
-            now + 2,
-            None,
-        )
-        .unwrap();
+    let started = create_started_snapshot(
+        &engine,
+        session_id,
+        parent_turn_id,
+        binding(),
+        "atomic boundary session",
+        &lease,
+        now + 2,
+        None,
+    )
+    .unwrap();
     assert_eq!(started.lifecycle, SessionLifecycle::Running);
     assert_eq!(active_turn(&started), (parent_turn_id, 1));
 
@@ -3102,7 +3026,7 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
         engine
             .switch_session_binding_v2(
                 session_id,
-                started.revision,
+                started.session_revision,
                 &changed_binding,
                 &lease,
                 now + 3,
@@ -3138,13 +3062,19 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
         .unwrap();
     assert!(
         engine
-            .switch_session_binding_v2(session_id, completed.revision, &binding(), &lease, now + 5,)
+            .switch_session_binding_v2(
+                session_id,
+                completed.session_revision,
+                &binding(),
+                &lease,
+                now + 5,
+            )
             .is_err()
     );
     assert!(matches!(
         engine.switch_session_binding_v2(
             session_id,
-            completed.revision - 1,
+            completed.session_revision - 1,
             &changed_binding,
             &lease,
             now + 6,
@@ -3154,7 +3084,7 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
     assert!(matches!(
         engine.switch_session_binding_v2(
             session_id,
-            completed.revision,
+            completed.session_revision,
             &changed_binding,
             &wrong_scope,
             now + 7,
@@ -3164,7 +3094,7 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
     let switched = engine
         .switch_session_binding_v2(
             session_id,
-            completed.revision,
+            completed.session_revision,
             &changed_binding,
             &lease,
             now + 8,
@@ -3179,44 +3109,64 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
         .into_owned();
     assert_eq!(
         engine
-            .list_session_summaries_for_workspace(&workspace, 10)
+            .list_sessions_for_workspace_paged(&workspace, None, 10)
             .unwrap()
+            .items
             .len(),
         1
     );
     assert!(
         engine
-            .list_session_summaries_for_workspace("/definitely/not/this/workspace", 10)
+            .list_sessions_for_workspace_paged("/definitely/not/this/workspace", None, 10)
             .unwrap()
+            .items
             .is_empty()
     );
     assert_eq!(
         engine
-            .find_sessions_by_exact_title_for_workspace(&workspace, "atomic boundary session", 10,)
+            .find_sessions_by_exact_title_for_workspace_paged(
+                &workspace,
+                "atomic boundary session",
+                None,
+                10,
+            )
             .unwrap()
+            .items
             .len(),
         1
     );
     assert!(
         engine
-            .find_sessions_by_exact_title_for_workspace(&workspace, "", 10)
+            .find_sessions_by_exact_title_for_workspace_paged(&workspace, "", None, 10)
             .unwrap()
+            .items
             .is_empty()
     );
     assert!(
         engine
-            .find_sessions_by_exact_title_for_workspace(&workspace, "atomic boundary", 10,)
+            .find_sessions_by_exact_title_for_workspace_paged(
+                &workspace,
+                "atomic boundary",
+                None,
+                10,
+            )
             .unwrap()
+            .items
             .is_empty()
     );
     assert_eq!(
-        engine.list_sessions_for_workspace(&workspace).unwrap()[0].session_id,
+        engine
+            .list_sessions_for_workspace_paged(&workspace, None, 50)
+            .unwrap()
+            .items[0]
+            .session_id,
         session_id
     );
     assert!(
         engine
-            .list_sessions_for_workspace("/definitely/not/this/workspace")
+            .list_sessions_for_workspace_paged("/definitely/not/this/workspace", None, 50)
             .unwrap()
+            .items
             .is_empty()
     );
     assert_eq!(
@@ -3239,21 +3189,33 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
         .unwrap();
     assert_eq!(renamed.title, "Renamed atomic boundary");
     assert_eq!(
-        engine.search_sessions("renamed atomic", 10).unwrap()[0].session_id,
+        engine
+            .search_sessions_paged("renamed atomic", None, 10)
+            .unwrap()
+            .items[0]
+            .session_id,
         session_id
     );
     assert_eq!(
         engine
-            .search_sessions(&session_id.to_string()[..12], 10)
-            .unwrap()[0]
+            .search_sessions_paged(&session_id.to_string()[..12], None, 10)
+            .unwrap()
+            .items[0]
             .session_id,
         session_id
     );
-    assert!(engine.search_sessions("", 0).unwrap().is_empty());
     assert!(
         engine
-            .search_sessions("definitely absent", 10)
+            .search_sessions_paged("", None, 0)
             .unwrap()
+            .items
+            .is_empty()
+    );
+    assert!(
+        engine
+            .search_sessions_paged("definitely absent", None, 10)
+            .unwrap()
+            .items
             .is_empty()
     );
 
@@ -3287,7 +3249,11 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
             })
     );
     assert_eq!(
-        engine.search_sessions("forked atomic", 10).unwrap()[0].session_id,
+        engine
+            .search_sessions_paged("forked atomic", None, 10)
+            .unwrap()
+            .items[0]
+            .session_id,
         fork_session_id
     );
     assert!(
@@ -3314,7 +3280,14 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
         .unwrap();
     assert!(bounded_title.title.ends_with('…'));
     assert!(bounded_title.title.len() <= 123);
-    assert_eq!(engine.search_sessions("   ", 10).unwrap().len(), 3);
+    assert_eq!(
+        engine
+            .search_sessions_paged("   ", None, 10)
+            .unwrap()
+            .items
+            .len(),
+        3
+    );
     assert!(matches!(
         engine.fork_session_v2(
             missing_source,
@@ -3334,17 +3307,17 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
     let memory_lease = memory_engine
         .acquire_session_lease(memory_session_id, now + 26, 120_000)
         .unwrap();
-    let memory_running = memory_engine
-        .create_started_session_v2_snapshot(
-            memory_session_id,
-            turn_id(),
-            binding(),
-            "memory-only session",
-            &memory_lease,
-            now + 27,
-            None,
-        )
-        .unwrap();
+    let memory_running = create_started_snapshot(
+        &memory_engine,
+        memory_session_id,
+        turn_id(),
+        binding(),
+        "memory-only session",
+        &memory_lease,
+        now + 27,
+        None,
+    )
+    .unwrap();
     let memory_ready = commit(
         &memory_engine,
         &memory_lease,
@@ -3375,17 +3348,17 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
         .acquire_session_lease(fork_session_id, now + 23, 120_000)
         .unwrap();
     let fork_turn_id = turn_id();
-    let fork_running = engine
-        .create_started_session_follow_up_v2(
-            None,
-            fork_session_id,
-            fork_turn_id,
-            fork.revision,
-            "independent fork child",
-            &fork_lease,
-            now + 24,
-        )
-        .unwrap();
+    let fork_running = create_started_follow_up(
+        &engine,
+        None,
+        fork_session_id,
+        fork_turn_id,
+        fork.session_revision,
+        "independent fork child",
+        &fork_lease,
+        now + 24,
+    )
+    .unwrap();
     let fork_running = match fork_running {
         latte_core::CreateOutcome::Created(snapshot)
         | latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
@@ -3410,11 +3383,12 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
 
     let follow_up_id = turn_id();
     assert!(matches!(
-        engine.create_started_session_follow_up_v2(
+        create_started_follow_up(
+            &engine,
             None,
             session_id,
             follow_up_id,
-            switched.revision - 1,
+            switched.session_revision - 1,
             "atomic follow-up must not appear",
             &lease,
             now + 9,
@@ -3423,11 +3397,12 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
     ));
     assert!(engine.show(follow_up_id).is_err());
     assert!(matches!(
-        engine.create_started_session_follow_up_v2(
+        create_started_follow_up(
+            &engine,
             None,
             session_id,
             follow_up_id,
-            switched.revision,
+            switched.session_revision,
             "atomic follow-up must not appear",
             &wrong_scope,
             now + 10,
@@ -3435,17 +3410,17 @@ fn atomic_session_and_follow_up_enforce_scope_and_remain_final_binary_visible() 
         Err(StorageError::LeaseLost)
     ));
     assert!(engine.show(follow_up_id).is_err());
-    let follow_up = engine
-        .create_started_session_follow_up_v2(
-            None,
-            session_id,
-            follow_up_id,
-            switched.revision,
-            "atomic follow-up accepted",
-            &lease,
-            now + 11,
-        )
-        .unwrap();
+    let follow_up = create_started_follow_up(
+        &engine,
+        None,
+        session_id,
+        follow_up_id,
+        switched.session_revision,
+        "atomic follow-up accepted",
+        &lease,
+        now + 11,
+    )
+    .unwrap();
     let follow_up = match follow_up {
         latte_core::CreateOutcome::Created(snapshot)
         | latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
@@ -3501,19 +3476,19 @@ fn explicit_unknown_reconciliation_is_fenced_and_final_binary_visible() {
         .acquire_session_lease(session_id, now, 120_000)
         .unwrap();
     let wrong_scope = engine
-        .acquire_lease("v2-unknown-wrong-scope", now, 120_000)
+        .acquire_session_lease(self::session_id(), now, 120_000)
         .unwrap();
-    let running = engine
-        .create_started_session_v2_snapshot(
-            session_id,
-            turn_id,
-            binding(),
-            "explicit unknown boundary",
-            &lease,
-            now + 1,
-            None,
-        )
-        .unwrap();
+    let running = create_started_snapshot(
+        &engine,
+        session_id,
+        turn_id,
+        binding(),
+        "explicit unknown boundary",
+        &lease,
+        now + 1,
+        None,
+    )
+    .unwrap();
     let prepared = prepare_effect(
         &engine,
         &lease,
@@ -3565,13 +3540,14 @@ fn explicit_unknown_reconciliation_is_fenced_and_final_binary_visible() {
         .find(|run| run.turn_id == turn_id)
         .unwrap()
         .turn_revision;
+    let explicit_unknown_id = EffectId::new("explicit-unknown-effect").unwrap();
     assert!(matches!(
         engine.reconcile_session_effect_unknown(
             session_id,
             turn_id,
-            unknown.revision,
+            unknown.session_revision,
             turn_revision,
-            "explicit-unknown-effect".into(),
+            explicit_unknown_id.clone(),
             "boundary:unknown:wrong-scope-reconcile".into(),
             command_id(),
             &wrong_scope,
@@ -3591,9 +3567,9 @@ fn explicit_unknown_reconciliation_is_fenced_and_final_binary_visible() {
         engine.reconcile_session_effect_unknown(
             session_id,
             turn_id,
-            unknown.revision - 1,
+            unknown.session_revision - 1,
             turn_revision,
-            "explicit-unknown-effect".into(),
+            explicit_unknown_id.clone(),
             "boundary:unknown:stale-reconcile".into(),
             command_id(),
             &lease,
@@ -3605,9 +3581,9 @@ fn explicit_unknown_reconciliation_is_fenced_and_final_binary_visible() {
         .reconcile_session_effect_unknown(
             session_id,
             turn_id,
-            unknown.revision,
+            unknown.session_revision,
             turn_revision,
-            "explicit-unknown-effect".into(),
+            explicit_unknown_id,
             "boundary:unknown:reconcile".into(),
             command_id(),
             &lease,
@@ -3653,10 +3629,12 @@ async fn public_change_feeds_require_snapshot_reload_after_lag_and_close_cleanly
     let scenario = Scenario::new();
     let engine = build_engine(&scenario);
     let now = latte_core::wall_time_ms();
-    let mut legacy_events = engine.subscribe();
     let mut session_events = engine.subscribe_sessions();
-    assert_eq!(legacy_events.try_recv().unwrap(), None);
-    assert_eq!(session_events.try_recv().unwrap(), None);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(5), session_events.recv())
+            .await
+            .is_err()
+    );
 
     let session_id = session_id();
     let session_turn_id = turn_id();
@@ -3664,20 +3642,20 @@ async fn public_change_feeds_require_snapshot_reload_after_lag_and_close_cleanly
         .acquire_session_lease(session_id, now, 120_000)
         .unwrap();
     assert_eq!(session_lease.scope(), format!("session:{session_id}"));
-    let mut snapshot = engine
-        .create_started_session_v2_snapshot(
-            session_id,
-            session_turn_id,
-            binding(),
-            "change feed snapshot fallback",
-            &session_lease,
-            now + 1,
-            None,
-        )
-        .unwrap();
-    let created_event = session_events.try_recv().unwrap().unwrap();
+    let mut snapshot = create_started_snapshot(
+        &engine,
+        session_id,
+        session_turn_id,
+        binding(),
+        "change feed snapshot fallback",
+        &session_lease,
+        now + 1,
+        None,
+    )
+    .unwrap();
+    let created_event = session_events.recv().await.unwrap();
     assert_eq!(created_event.session_id, session_id);
-    assert_eq!(created_event.revision, snapshot.revision);
+    assert_eq!(created_event.session_revision, snapshot.session_revision);
 
     snapshot = commit(
         &engine,
@@ -3710,11 +3688,14 @@ async fn public_change_feeds_require_snapshot_reload_after_lag_and_close_cleanly
         );
     }
     assert!(matches!(
-        session_events.try_recv(),
+        session_events.recv().await,
         Err(SubscriptionError::Lagged(count)) if count >= 6
     ));
     let authoritative_tail = engine.session_snapshot_tail_v2(session_id, 5).unwrap();
-    assert_eq!(authoritative_tail.revision, snapshot.revision);
+    assert_eq!(
+        authoritative_tail.session_revision,
+        snapshot.session_revision
+    );
     assert_eq!(authoritative_tail.sequence, snapshot.sequence);
     assert_eq!(authoritative_tail.transcript.entries.len(), 5);
     assert_eq!(
@@ -3722,81 +3703,16 @@ async fn public_change_feeds_require_snapshot_reload_after_lag_and_close_cleanly
         "change feed durable card 69"
     );
 
-    let mut legacy_ids = Vec::new();
-    for ordinal in 0_u64..40 {
-        let id = turn_id();
-        engine.create_turn(id, now + 100 + ordinal).unwrap();
-        legacy_ids.push(id);
-    }
-    let legacy_lease = engine
-        .acquire_lease("change-feed-legacy", now + 200, 120_000)
+    let renewed = engine
+        .renew_lease(&session_lease, now + 404, 240_000)
         .unwrap();
-    assert_eq!(legacy_lease.scope(), "runtime");
-    for (ordinal, id) in legacy_ids.iter().copied().enumerate() {
-        engine
-            .apply_transition(
-                id,
-                0,
-                latte_core::Transition::Start,
-                now + 201 + u64::try_from(ordinal).unwrap(),
-                &legacy_lease,
-            )
-            .unwrap();
-    }
-    assert!(matches!(
-        legacy_events.try_recv(),
-        Err(SubscriptionError::Lagged(count)) if count >= 8
-    ));
-
-    let mut next_legacy_event = engine.subscribe();
-    assert_eq!(next_legacy_event.try_recv().unwrap(), None);
-    let event_turn_id = turn_id();
-    engine.create_turn(event_turn_id, now + 300).unwrap();
-    engine
-        .apply_transition(
-            event_turn_id,
-            0,
-            latte_core::Transition::Start,
-            now + 301,
-            &legacy_lease,
-        )
-        .unwrap();
-    let event = next_legacy_event.recv().await.unwrap();
-    assert_eq!(event.turn_id, event_turn_id);
-    assert_eq!(event.revision, 1);
-
-    engine.release_lease(&legacy_lease).unwrap();
-    let missing_turn = turn_id();
-    assert!(matches!(
-        engine.acquire_turn_lease(missing_turn, "missing-run-owner", now + 400, 120_000),
-        Err(StorageError::TurnNotFound(id)) if id == missing_turn
-    ));
-    assert!(matches!(
-        engine.acquire_turn_lease(session_turn_id, "linked-run-owner", now + 401, 120_000,),
-        Err(StorageError::LinkedTurnRequiresSessionCommit)
-    ));
-    let exact_run_lease = engine
-        .acquire_turn_lease(event_turn_id, "exact-run-owner", now + 402, 120_000)
-        .unwrap();
-    let same_epoch = engine
-        .acquire_turn_lease(event_turn_id, "exact-run-owner", now + 403, 120_000)
-        .unwrap();
-    assert_eq!(same_epoch.fencing_token(), exact_run_lease.fencing_token());
-    let renewed = engine.renew_lease(&same_epoch, now + 404, 240_000).unwrap();
-    assert_eq!(renewed.fencing_token(), same_epoch.fencing_token());
-    assert!(renewed.expires_at_ms() > same_epoch.expires_at_ms());
-    assert!(matches!(
-        engine.acquire_lease("competing-exact-owner", now + 405, 120_000),
-        Err(StorageError::EngineUnavailable)
-    ));
+    assert_eq!(renewed.fencing_token(), session_lease.fencing_token());
+    assert!(renewed.expires_at_ms() > session_lease.expires_at_ms());
     engine.release_lease(&renewed).unwrap();
-    engine.release_lease(&session_lease).unwrap();
 
-    let mut closed_legacy = engine.subscribe();
     let mut closed_sessions = engine.subscribe_sessions();
     drop(engine);
-    assert_eq!(closed_legacy.try_recv(), Err(SubscriptionError::Closed));
-    assert_eq!(closed_sessions.try_recv(), Err(SubscriptionError::Closed));
+    assert_eq!(closed_sessions.recv().await, Err(SubscriptionError::Closed));
 
     let shown = scenario.output(&["--json", "show", &session_id.to_string()], |_| {});
     assert!(shown.status.success());
@@ -3848,46 +3764,43 @@ async fn effect_validation_and_permission_summaries_are_final_binary_visible() {
     let (validation, validation_lease, _) =
         create_started_effect_session(&engine, "effect descriptor validation", now);
     let (validation_turn_id, validation_turn_revision) = active_turn(&validation);
-    let valid_descriptor = SessionEffectDescriptor {
-        effect_id: "validation-effect".into(),
+    assert!(EffectId::new("").is_err());
+    let valid_authority = EffectAuthority {
+        effect_id: EffectId::new("validation-effect").unwrap(),
         tool_call_id: "call-validation-effect".into(),
         name: "read_file".into(),
         input: serde_json::json!({"path":"permission-summary.txt"}),
         attempt: 1,
     };
-    let invalid_descriptors = [
-        SessionEffectDescriptor {
-            effect_id: String::new(),
-            ..valid_descriptor.clone()
-        },
-        SessionEffectDescriptor {
+    let invalid_authorities = [
+        EffectAuthority {
             name: "read\nfile".into(),
-            ..valid_descriptor.clone()
+            ..valid_authority.clone()
         },
-        SessionEffectDescriptor {
+        EffectAuthority {
             tool_call_id: "invalid tool call id".into(),
-            ..valid_descriptor.clone()
+            ..valid_authority.clone()
         },
-        SessionEffectDescriptor {
+        EffectAuthority {
             attempt: 0,
-            ..valid_descriptor.clone()
+            ..valid_authority.clone()
         },
-        SessionEffectDescriptor {
+        EffectAuthority {
             input: serde_json::json!(["not", "an", "object"]),
-            ..valid_descriptor.clone()
+            ..valid_authority
         },
     ];
-    for (ordinal, descriptor) in invalid_descriptors.into_iter().enumerate() {
+    for (ordinal, authority) in invalid_authorities.into_iter().enumerate() {
         let error = engine
             .prepare_session_effect(
                 SessionEffectRequest {
                     session_id: validation.session_id,
                     turn_id: validation_turn_id,
-                    expected_session_revision: validation.revision,
+                    expected_session_revision: validation.session_revision,
                     expected_turn_revision: validation_turn_revision,
                     command_id: command_id(),
                     source_key: format!("validation:{ordinal}"),
-                    descriptor,
+                    authority,
                 },
                 &validation_lease,
                 now + 3 + u64::try_from(ordinal).unwrap(),
@@ -3895,16 +3808,16 @@ async fn effect_validation_and_permission_summaries_are_final_binary_visible() {
             .unwrap_err();
         assert!(matches!(error, StorageError::InvalidData(_)));
     }
-    for (ordinal, descriptor) in [
-        SessionEffectDescriptor {
-            effect_id: "validation-denied-process".into(),
+    for (ordinal, authority) in [
+        EffectAuthority {
+            effect_id: EffectId::new("validation-denied-process").unwrap(),
             tool_call_id: "call-validation-denied-process".into(),
             name: "process".into(),
             input: serde_json::json!({"shell":"rm -rf /","cwd":"."}),
             attempt: 1,
         },
-        SessionEffectDescriptor {
-            effect_id: "validation-unknown-tool".into(),
+        EffectAuthority {
+            effect_id: EffectId::new("validation-unknown-tool").unwrap(),
             tool_call_id: "call-validation-unknown-tool".into(),
             name: "unknown_tool".into(),
             input: serde_json::json!({}),
@@ -3919,11 +3832,11 @@ async fn effect_validation_and_permission_summaries_are_final_binary_visible() {
                 SessionEffectRequest {
                     session_id: validation.session_id,
                     turn_id: validation_turn_id,
-                    expected_session_revision: validation.revision,
+                    expected_session_revision: validation.session_revision,
                     expected_turn_revision: validation_turn_revision,
                     command_id: command_id(),
                     source_key: format!("policy-rejection:{ordinal}"),
-                    descriptor,
+                    authority,
                 },
                 &validation_lease,
                 now + 8 + u64::try_from(ordinal).unwrap(),
@@ -3978,15 +3891,52 @@ async fn effect_validation_and_permission_summaries_are_final_binary_visible() {
         .unwrap_err();
     assert!(matches!(
         cancellation_error,
-        latte_engine::SessionEffectExecutionError::Uncertain(message)
+        latte_engine::SessionEffectExecutionError::Certified(message)
             if message.contains("tool cancelled after Started")
     ));
 
+    let strict_engine = latte_engine::EngineBuilder::new()
+        .workspace_root(scenario.root())
+        .database_path(scenario.database_path())
+        .permission_mode(latte_core::PermissionMode::FullAuto)
+        .require_verification(true)
+        .build()
+        .unwrap();
     let (changed, changed_lease, _) =
-        create_started_effect_session(&engine, "changed completion rejection", now + 14);
-    std::fs::write(scenario.root().join("changed-after-start.txt"), "changed\n").unwrap();
+        create_started_effect_session(&strict_engine, "changed completion rejection", now + 14);
+    let write_prepared = prepare_effect(
+        &strict_engine,
+        &changed_lease,
+        &changed,
+        "changed-write",
+        "write_file",
+        serde_json::json!({"path":"changed-after-start.txt","content":"changed\n"}),
+        now + 15,
+    );
+    let write_started = start_effect(
+        &strict_engine,
+        &changed_lease,
+        &write_prepared,
+        "changed-write",
+        now + 16,
+    );
+    let write_observed = strict_engine
+        .execute_started_session_effect(&write_started, &changed_lease, &CancellationToken::new())
+        .await
+        .unwrap();
+    let changed = strict_engine
+        .observe_session_effect(
+            &write_started,
+            "changed-write:observe".into(),
+            command_id(),
+            write_observed,
+            &changed_lease,
+            now + 16,
+        )
+        .unwrap()
+        .snapshot;
     let changed_error = commit_with_command(
-        &engine,
+        &strict_engine,
         &changed_lease,
         &changed,
         command_id(),
@@ -4006,7 +3956,8 @@ async fn effect_validation_and_permission_summaries_are_final_binary_visible() {
             .to_string()
             .contains("use verified completion")
     );
-    engine.release_lease(&changed_lease).unwrap();
+    strict_engine.release_lease(&changed_lease).unwrap();
+    drop(strict_engine);
 
     let mut leases = vec![validation_lease];
     let shell_process_session_id;
@@ -4144,7 +4095,7 @@ async fn effect_validation_and_permission_summaries_are_final_binary_visible() {
         assert!(matches!(
             shell_process.snapshot.pending.as_ref(),
             Some(SessionPendingRequest::Permission { description, .. })
-                if description == "Run shell command (cwd: .)"
+                if description == "Run shell command: printf boundary (cwd: .)"
         ));
         shell_process_session_id = shell_process.snapshot.session_id;
     }
@@ -4162,7 +4113,10 @@ async fn effect_validation_and_permission_summaries_are_final_binary_visible() {
     let mut tui = PtySession::spawn(scenario.command(&["tui"]));
     assert!(tui.wait_for_output(TUI_READY, Duration::from_secs(5)));
     tui.write(format!("/resume {shell_process_session_id}\r").as_bytes());
-    assert!(tui.wait_for_output(b"Run shell command (cwd: .)", Duration::from_secs(5)));
+    assert!(tui.wait_for_output(
+        b"Run shell command: printf boundary (cwd: .)",
+        Duration::from_secs(5)
+    ));
     tui.write(F10);
     assert!(tui.finish(Duration::from_secs(5)).0.success());
 }

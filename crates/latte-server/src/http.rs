@@ -153,12 +153,18 @@ impl ServerState {
 pub enum ServerEvent {
     SessionChanged {
         session_id: String,
-        revision: u64,
+        #[serde(rename = "revision", alias = "session_revision")]
+        session_revision: u64,
     },
     Progress {
         session_id: String,
         turn_id: String,
         progress: serde_json::Value,
+    },
+    QueueStatus {
+        session_id: String,
+        queue_id: String,
+        status: latte_core::QueuedFollowUpStatus,
     },
     ResyncRequired,
 }
@@ -197,8 +203,16 @@ pub fn router(state: Arc<ServerState>) -> Router {
         )
         .route("/v1/sessions/{session_id}/follow-up", post(follow_up))
         .route("/v1/sessions/{session_id}/model", post(switch_model))
+        .route(
+            "/v1/sessions/{session_id}/permission-mode",
+            post(set_permission_mode),
+        )
         .route("/v1/sessions/{session_id}/cancel", post(cancel_session))
         .route("/v1/sessions/{session_id}/queue", post(queue_follow_up))
+        .route(
+            "/v1/sessions/{session_id}/queue/{queue_id}",
+            get(get_queued_follow_up_status),
+        )
         .route(
             "/v1/sessions/{session_id}/permissions/{request_id}",
             post(resolve_permission),
@@ -279,6 +293,8 @@ pub struct CreateSessionRequest {
     pub binding: SessionProviderBinding,
     #[serde(default)]
     pub focus: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<latte_core::PermissionMode>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -337,6 +353,24 @@ pub struct FollowUpRequest {
     pub command_id: latte_core::SessionCommandId,
     pub prompt: String,
     pub expected_session_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<latte_core::PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_permission_mode: Option<latte_core::PermissionMode>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetPermissionModeRequest {
+    pub permission_mode: latte_core::PermissionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_permission_mode_version: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PermissionModeResponse {
+    pub session_id: String,
+    pub permission_mode: latte_core::PermissionMode,
+    pub permission_mode_version: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -361,7 +395,11 @@ pub struct CancelRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct QueueFollowUpRequest {
+    #[serde(default)]
+    pub queue_id: Option<String>,
     pub prompt: String,
+    #[serde(default)]
+    pub expected_permission_mode: Option<latte_core::PermissionMode>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -408,7 +446,15 @@ pub struct SearchQuery {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct QueueResponse {
+    pub queue_id: String,
     pub position: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct QueueItemStatusResponse {
+    pub queue_id: String,
+    #[serde(flatten)]
+    pub status: latte_headless::session::QueuedFollowUpStatus,
 }
 
 /// One page of sessions. `next_cursor` is an opaque server token; `null` means
@@ -520,13 +566,19 @@ async fn create_session(
         ));
     }
     let idempotency = scoped_idempotency_key(&state, &headers, &format!("create:{workspace_id}"));
-    let payload_digest = canonical_digest(&serde_json::json!({
+    let mut digest_body = serde_json::json!({
         "session_id": req.session_id.to_string(),
         "command_id": req.command_id.to_string(),
         "prompt": &req.prompt,
         "binding": serde_json::to_value(&req.binding).unwrap_or(serde_json::Value::Null),
         "focus": req.focus,
-    }));
+    });
+    if let Some(mode) = req.permission_mode
+        && let Some(obj) = digest_body.as_object_mut()
+    {
+        obj.insert("permission_mode".into(), serde_json::json!(mode));
+    }
+    let payload_digest = canonical_digest(&digest_body);
     // Atomically claim the key: replay a prior result, reject a concurrent
     // in-flight retry, or become the owner responsible for producing it.
     if let Some(key) = &idempotency {
@@ -588,22 +640,37 @@ async fn create_session_owned(
     let prompt = req.prompt;
     let focus = req.focus.map(std::path::PathBuf::from);
     let binding = req.binding;
+    let permission_mode = req.permission_mode;
 
     // Run the turn under supervised background execution, but only acknowledge
     // 202 after the runtime signals the submission is durably accepted.
     let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        if let Err(error) = runtime
-            .start_accepted(
-                session_id,
-                command_id,
-                prompt,
-                binding,
-                focus.as_deref(),
-                accept_tx,
-            )
-            .await
-        {
+        let outcome = if permission_mode.is_some() {
+            runtime
+                .start_accepted_with_mode(
+                    session_id,
+                    command_id,
+                    prompt,
+                    binding,
+                    focus.as_deref(),
+                    permission_mode,
+                    accept_tx,
+                )
+                .await
+        } else {
+            runtime
+                .start_accepted(
+                    session_id,
+                    command_id,
+                    prompt,
+                    binding,
+                    focus.as_deref(),
+                    accept_tx,
+                )
+                .await
+        };
+        if let Err(error) = outcome {
             warn!("session {session_id} background turn failed: {error}");
         }
     });
@@ -627,12 +694,12 @@ async fn create_session_owned(
     // Wake subscribers so they fetch the new session snapshot.
     let _ = workspace.event_tx.send(ServerEvent::SessionChanged {
         session_id: session_id.to_string(),
-        revision: outcome.revision,
+        session_revision: outcome.session_revision,
     });
 
     let body = SessionCreatedResponse {
         session_id: session_id.to_string(),
-        accepted_revision: outcome.revision,
+        accepted_revision: outcome.session_revision,
     };
     Ok((status, body))
 }
@@ -791,7 +858,7 @@ async fn compact_session(
                 let current = workspace
                     .snapshot(session_id)
                     .ok()
-                    .map(|snapshot| snapshot.revision);
+                    .map(|snapshot| snapshot.session_revision);
                 conflict("session is not idle for manual compaction", current)
             } else {
                 failed(&format!("manual compaction failed: {error}"))
@@ -828,7 +895,7 @@ async fn arm_session_reminder(
                 let current = workspace
                     .snapshot(session_id)
                     .ok()
-                    .map(|snapshot| snapshot.revision);
+                    .map(|snapshot| snapshot.session_revision);
                 conflict("session is not idle for arming a reminder", current)
             }
             // Empty/oversize/redacted-to-empty text is a client error.
@@ -864,11 +931,25 @@ async fn follow_up(
         ));
     }
     let idempotency = scoped_idempotency_key(&state, &headers, &format!("follow-up:{id}"));
-    let payload_digest = canonical_digest(&serde_json::json!({
+    let mut digest_body = serde_json::json!({
         "command_id": req.command_id.to_string(),
         "prompt": &req.prompt,
         "expected_session_revision": req.expected_session_revision,
-    }));
+    });
+    if let Some(mode) = req.permission_mode
+        && let Some(obj) = digest_body.as_object_mut()
+    {
+        obj.insert("permission_mode".into(), serde_json::json!(mode));
+    }
+    if let Some(expected_mode) = req.expected_permission_mode
+        && let Some(obj) = digest_body.as_object_mut()
+    {
+        obj.insert(
+            "expected_permission_mode".into(),
+            serde_json::json!(expected_mode),
+        );
+    }
+    let payload_digest = canonical_digest(&digest_body);
     if let Some(key) = &idempotency {
         match state.idempotency_claim(key, &payload_digest) {
             IdempotencyClaim::Replay(record) => {
@@ -912,13 +993,29 @@ async fn follow_up_owned(
     let command_id = req.command_id;
     let prompt = req.prompt;
     let expected = req.expected_session_revision;
+    let permission_mode = req.permission_mode;
+    let expected_permission_mode = req.expected_permission_mode;
 
     let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        if let Err(error) = runtime
-            .follow_up_accepted(session_id, command_id, expected, prompt, accept_tx)
-            .await
-        {
+        let outcome = if permission_mode.is_some() || expected_permission_mode.is_some() {
+            runtime
+                .follow_up_accepted_with_mode(
+                    session_id,
+                    command_id,
+                    expected,
+                    prompt,
+                    permission_mode,
+                    expected_permission_mode,
+                    accept_tx,
+                )
+                .await
+        } else {
+            runtime
+                .follow_up_accepted(session_id, command_id, expected, prompt, accept_tx)
+                .await
+        };
+        if let Err(error) = outcome {
             warn!("session {session_id} background follow-up failed: {error}");
         }
     });
@@ -935,14 +1032,49 @@ async fn follow_up_owned(
 
     let _ = workspace.event_tx.send(ServerEvent::SessionChanged {
         session_id: session_id.to_string(),
-        revision: outcome.revision,
+        session_revision: outcome.session_revision,
     });
 
     let body = FollowUpResponse {
-        accepted_revision: outcome.revision,
+        accepted_revision: outcome.session_revision,
         workspace_id: workspace.id.clone(),
     };
     Ok((status, body))
+}
+
+async fn set_permission_mode(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    ValidatedJson(req): ValidatedJson<SetPermissionModeRequest>,
+) -> Result<Json<PermissionModeResponse>, HandlerError> {
+    let session_id = parse_session_id(&id)?;
+    let workspace = lookup_workspace(&state, session_id).await?;
+    let update = workspace
+        .runtime
+        .set_permission_mode_versioned(
+            session_id,
+            req.permission_mode,
+            req.expected_permission_mode_version,
+        )
+        .map_err(|error| match error {
+            SessionRuntimeError::Storage(latte_engine::StorageError::SessionNotFound(_)) => {
+                not_found("session not found")
+            }
+            SessionRuntimeError::Storage(latte_engine::StorageError::StaleSessionRevision {
+                actual,
+                ..
+            }) => conflict("stale permission mode update", Some(actual)),
+            other => failed(&format!("failed to update permission mode: {other}")),
+        })?;
+    let _ = workspace.event_tx.send(ServerEvent::SessionChanged {
+        session_id: session_id.to_string(),
+        session_revision: update.session_revision,
+    });
+    Ok(Json(PermissionModeResponse {
+        session_id: session_id.to_string(),
+        permission_mode: update.permission_mode,
+        permission_mode_version: update.permission_mode_version,
+    }))
 }
 
 async fn switch_model(
@@ -960,7 +1092,10 @@ async fn switch_model(
     {
         Ok(snapshot) => Ok(Json(SessionResponse { snapshot })),
         Err(error) => {
-            let current = workspace.snapshot(session_id).ok().map(|s| s.revision);
+            let current = workspace
+                .snapshot(session_id)
+                .ok()
+                .map(|s| s.session_revision);
             Err(map_runtime_error(&error, current.unwrap_or_default()))
         }
     }
@@ -987,7 +1122,10 @@ async fn cancel_session(
         Err(error) => {
             // On a fence/state rejection, surface the current revision so the
             // client can re-fetch and retry.
-            let current = workspace.snapshot(session_id).ok().map(|s| s.revision);
+            let current = workspace
+                .snapshot(session_id)
+                .ok()
+                .map(|s| s.session_revision);
             Err(map_runtime_error(&error, current.unwrap_or_default()))
         }
     }
@@ -999,14 +1137,42 @@ async fn queue_follow_up(
     ValidatedJson(req): ValidatedJson<QueueFollowUpRequest>,
 ) -> Result<(StatusCode, Json<QueueResponse>), HandlerError> {
     let session_id = parse_session_id(&id)?;
+    if let Some(ref raw) = req.queue_id
+        && (raw.is_empty()
+            || raw.len() > 128
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    {
+        return Err(bad_request("invalid queue id"));
+    }
     let workspace = lookup_workspace(&state, session_id).await?;
 
-    match workspace.runtime.queue_follow_up(session_id, req.prompt) {
-        Ok(position) => {
-            let position =
-                u64::try_from(position).map_err(|_| failed("queue position exceeds u64"))?;
-            Ok((StatusCode::ACCEPTED, Json(QueueResponse { position })))
+    match workspace.runtime.queue_follow_up_with_id(
+        session_id,
+        req.queue_id,
+        req.prompt,
+        req.expected_permission_mode,
+    ) {
+        Ok(receipt) => {
+            let position = u64::try_from(receipt.position)
+                .map_err(|_| failed("queue position exceeds u64"))?;
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(QueueResponse {
+                    queue_id: receipt.queue_id,
+                    position,
+                }),
+            ))
         }
+        Err(SessionRuntimeError::Storage(
+            latte_engine::StorageError::SessionCommandReplayMismatch,
+        )) => Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "idempotency_mismatch",
+            "queue_id reused with different payload",
+            None,
+        )),
         Err(SessionRuntimeError::MailboxFull) => Err((
             StatusCode::CONFLICT,
             Json(ErrorResponse {
@@ -1017,8 +1183,31 @@ async fn queue_follow_up(
                 },
             }),
         )),
+        Err(SessionRuntimeError::QueueItemSettled(status)) => {
+            let label = match status {
+                latte_core::QueuedFollowUpStatus::Rejected { .. } => "rejected",
+                latte_core::QueuedFollowUpStatus::Discarded => "discarded",
+                _ => "settled",
+            };
+            Err(conflict(
+                &format!("queue_id already settled as {label}"),
+                None,
+            ))
+        }
         Err(_) => Err(conflict("session is not accepting queued input", None)),
     }
+}
+
+async fn get_queued_follow_up_status(
+    State(state): State<Arc<ServerState>>,
+    Path((id, queue_id)): Path<(String, String)>,
+) -> Result<Json<QueueItemStatusResponse>, HandlerError> {
+    let session_id = parse_session_id(&id)?;
+    let workspace = lookup_workspace(&state, session_id).await?;
+    let status = workspace
+        .runtime
+        .queued_follow_up_status(session_id, &queue_id);
+    Ok(Json(QueueItemStatusResponse { queue_id, status }))
 }
 
 /// Resolves a permission request. Both session and turn revision fences are
@@ -1046,7 +1235,10 @@ async fn resolve_permission(
     {
         Ok(snapshot) => Ok(Json(SessionResponse { snapshot })),
         Err(error) => {
-            let current = workspace.snapshot(session_id).ok().map(|s| s.revision);
+            let current = workspace
+                .snapshot(session_id)
+                .ok()
+                .map(|s| s.session_revision);
             Err(map_runtime_error(&error, current.unwrap_or_default()))
         }
     }
@@ -1077,7 +1269,10 @@ async fn provide_input(
     {
         Ok(snapshot) => Ok(Json(SessionResponse { snapshot })),
         Err(error) => {
-            let current = workspace.snapshot(session_id).ok().map(|s| s.revision);
+            let current = workspace
+                .snapshot(session_id)
+                .ok()
+                .map(|s| s.session_revision);
             Err(map_runtime_error(&error, current.unwrap_or_default()))
         }
     }
@@ -1088,6 +1283,7 @@ async fn reconcile_effect(
     Path((id, effect_id)): Path<(String, String)>,
 ) -> Result<Json<SessionResponse>, HandlerError> {
     let session_id = parse_session_id(&id)?;
+    latte_core::EffectId::new(&effect_id).map_err(|error| bad_request(&error))?;
     let workspace = lookup_workspace(&state, session_id).await?;
 
     match workspace
@@ -1120,7 +1316,7 @@ async fn rename_session(
         .map_err(|error| failed(&format!("snapshot failed: {error}")))?;
     let _ = workspace.event_tx.send(ServerEvent::SessionChanged {
         session_id: session_id.to_string(),
-        revision: snapshot.revision,
+        session_revision: snapshot.session_revision,
     });
     Ok(Json(SessionResponse { snapshot }))
 }
@@ -1148,7 +1344,7 @@ async fn fork_session(
         .map_err(|error| failed(&format!("fork failed: {error}")))?;
     let _ = workspace.event_tx.send(ServerEvent::SessionChanged {
         session_id: fork_id.to_string(),
-        revision: snapshot.revision,
+        session_revision: snapshot.session_revision,
     });
     Ok(Json(SessionResponse { snapshot }))
 }
@@ -1197,6 +1393,10 @@ fn map_runtime_error(error: &SessionRuntimeError, current_revision: u64) -> Hand
         SessionRuntimeError::InvalidState => {
             conflict("session state changed", Some(current_revision))
         }
+        SessionRuntimeError::InputCancelled => conflict(
+            "turn cancelled before input was committed",
+            Some(current_revision),
+        ),
         SessionRuntimeError::Storage(storage_err) if is_retryable_storage(storage_err) => {
             conflict(&format!("{storage_err}"), Some(current_revision))
         }
@@ -1349,8 +1549,8 @@ async fn workspace_events(
     // Get the workspace's event receiver
     let workspace = state.workspaces.get_by_id(&workspace_id).await;
 
-    let rx = match workspace {
-        Some(ws) => ws.event_tx.subscribe(),
+    let (rx, progress_rx) = match workspace {
+        Some(ws) => (ws.event_tx.subscribe(), ws.progress_tx.subscribe()),
         None => {
             // Return an empty stream if workspace not found
             let empty: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
@@ -1359,22 +1559,28 @@ async fn workspace_events(
         }
     };
 
-    let stream = BroadcastStream::new(rx).map(|result| {
-        match result {
-            Ok(event) => {
-                let event_type = match &event {
-                    ServerEvent::SessionChanged { .. } => "session_changed",
-                    ServerEvent::Progress { .. } => "progress",
-                    ServerEvent::ResyncRequired => "resync_required",
-                };
-                let data = serde_json::to_string(&event).unwrap_or_default();
-                Ok(Event::default().event(event_type).data(data))
-            }
-            // A lagged broadcast receiver means the client fell behind the
-            // channel capacity. Signal a resync instead of terminating.
-            Err(_) => Ok(Event::default().event("resync_required").data("{}")),
+    let authoritative = BroadcastStream::new(rx).map(|result| match result {
+        Ok(event) => {
+            let event_type = match &event {
+                ServerEvent::SessionChanged { .. } => "session_changed",
+                ServerEvent::Progress { .. } => "progress",
+                ServerEvent::QueueStatus { .. } => "queue_status",
+                ServerEvent::ResyncRequired => "resync_required",
+            };
+            let data = serde_json::to_string(&event).unwrap_or_default();
+            Ok(Event::default().event(event_type).data(data))
         }
+        // A lagged authoritative receiver means the client fell behind the
+        // durable state-change channel capacity. Signal a resync.
+        Err(_) => Ok(Event::default().event("resync_required").data("{}")),
     });
+    let transient = BroadcastStream::new(progress_rx).filter_map(|result| {
+        result.ok().map(|event| {
+            let data = serde_json::to_string(&event).unwrap_or_default();
+            Ok(Event::default().event("progress").data(data))
+        })
+    });
+    let stream = authoritative.merge(transient);
 
     let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
         Box::pin(stream);
@@ -1385,12 +1591,14 @@ async fn workspace_events(
 /// `LATTE_RECOVERY_SWEEP_MS` environment variable overrides it (in
 /// milliseconds, clamped to at least 1ms) so end-to-end tests can drive the
 /// crash-recovery journey without waiting the full production cadence.
-fn recovery_sweep_interval() -> std::time::Duration {
-    std::env::var("LATTE_RECOVERY_SWEEP_MS")
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
+fn parse_recovery_sweep_interval(raw: Option<&str>) -> std::time::Duration {
+    raw.and_then(|value| value.parse::<u64>().ok())
         .map(|ms| std::time::Duration::from_millis(ms.max(1)))
         .unwrap_or_else(|| std::time::Duration::from_secs(30))
+}
+
+fn recovery_sweep_interval() -> std::time::Duration {
+    parse_recovery_sweep_interval(std::env::var("LATTE_RECOVERY_SWEEP_MS").ok().as_deref())
 }
 
 /// Serve until `shutdown` resolves. Separating the shutdown future lets tests
@@ -1448,8 +1656,37 @@ pub async fn shutdown_signal() {
 mod tests {
     use super::*;
     use crate::new_state;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
     use std::time::Duration;
     use tower::util::ServiceExt;
+
+    struct FakeProvider {
+        responses: Mutex<VecDeque<latte_headless::provider::ProviderResponse>>,
+    }
+
+    impl FakeProvider {
+        fn scripted(
+            values: impl IntoIterator<Item = latte_headless::provider::ProviderResponse>,
+        ) -> Self {
+            Self {
+                responses: Mutex::new(values.into_iter().collect()),
+            }
+        }
+    }
+
+    impl latte_headless::provider::Provider for FakeProvider {
+        fn complete(
+            &self,
+            _: latte_headless::provider::ProviderRequest,
+            _: latte_headless::provider::ProviderContext,
+        ) -> latte_headless::provider::ProviderFuture<'_> {
+            let result = self.responses.lock().unwrap().pop_front().ok_or_else(|| {
+                latte_headless::provider::ProviderError::Malformed("fake provider exhausted".into())
+            });
+            Box::pin(async move { result })
+        }
+    }
 
     /// Serializes tests that send process-wide signals (SIGINT/SIGTERM) so a
     /// concurrent signal from one test cannot resolve another test's
@@ -1550,8 +1787,8 @@ mod tests {
     /// completes the turn in one step, so a created session reaches a durable
     /// idle state and the follow-up/switch/read success paths are reachable.
     fn completing_state() -> Arc<ServerState> {
-        use latte_headless::provider::{FakeProvider, ProviderResponse, ProviderUsage};
-        use latte_headless::registry::{ProviderBinding, ResolvedProvider};
+        use latte_headless::provider::{ProviderResponse, ProviderUsage};
+        use latte_headless::registry::{ProviderModelBinding, ResolvedProvider};
 
         let factory: latte_headless::session::SessionProviderFactory =
             std::sync::Arc::new(|binding: &latte_core::SessionProviderBinding| {
@@ -1565,8 +1802,8 @@ mod tests {
                 }]);
                 Ok(ResolvedProvider {
                     provider: std::sync::Arc::new(provider),
-                    binding: ProviderBinding {
-                        version: binding.version,
+                    binding: ProviderModelBinding {
+                        binding_version: binding.binding_version,
                         provider_name: binding.provider_name.clone(),
                         provider_type: binding.provider_type.clone(),
                         protocol: binding.protocol.clone(),
@@ -1606,8 +1843,8 @@ mod tests {
     /// created session parks at `WaitingPermission` and the permission-resolve
     /// path is reachable.
     fn permission_state() -> Arc<ServerState> {
-        use latte_headless::provider::{FakeProvider, ProviderResponse, ProviderUsage, ToolCall};
-        use latte_headless::registry::{ProviderBinding, ResolvedProvider};
+        use latte_headless::provider::{ProviderResponse, ProviderUsage, ToolCall};
+        use latte_headless::registry::{ProviderModelBinding, ResolvedProvider};
 
         let factory: latte_headless::session::SessionProviderFactory =
             std::sync::Arc::new(|binding: &latte_core::SessionProviderBinding| {
@@ -1639,8 +1876,8 @@ mod tests {
                 ]);
                 Ok(ResolvedProvider {
                     provider: std::sync::Arc::new(provider),
-                    binding: ProviderBinding {
-                        version: binding.version,
+                    binding: ProviderModelBinding {
+                        binding_version: binding.binding_version,
                         provider_name: binding.provider_name.clone(),
                         provider_type: binding.provider_type.clone(),
                         protocol: binding.protocol.clone(),
@@ -1692,10 +1929,8 @@ mod tests {
     /// Server state whose provider requests non-secret input, so a created
     /// session parks at `WaitingInput` and the provide-input path is reachable.
     fn input_state() -> Arc<ServerState> {
-        use latte_headless::provider::{
-            FakeProvider, InputRequest, ProviderResponse, ProviderUsage,
-        };
-        use latte_headless::registry::{ProviderBinding, ResolvedProvider};
+        use latte_headless::provider::{InputRequest, ProviderResponse, ProviderUsage};
+        use latte_headless::registry::{ProviderModelBinding, ResolvedProvider};
 
         let factory: latte_headless::session::SessionProviderFactory =
             std::sync::Arc::new(|binding: &latte_core::SessionProviderBinding| {
@@ -1723,8 +1958,8 @@ mod tests {
                 ]);
                 Ok(ResolvedProvider {
                     provider: std::sync::Arc::new(provider),
-                    binding: ProviderBinding {
-                        version: binding.version,
+                    binding: ProviderModelBinding {
+                        binding_version: binding.binding_version,
                         provider_name: binding.provider_name.clone(),
                         provider_type: binding.provider_type.clone(),
                         protocol: binding.protocol.clone(),
@@ -2425,6 +2660,16 @@ mod tests {
         assert_eq!(body.0.error.error_type, "conflict");
         assert_eq!(body.0.error.current_revision, Some(12));
 
+        // InputCancelled surfaces a 409 conflict distinguishing pre-commit cancellation.
+        let (status, body) = map_runtime_error(&SessionRuntimeError::InputCancelled, 15);
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body.0.error.error_type, "conflict");
+        assert_eq!(body.0.error.current_revision, Some(15));
+        assert_eq!(
+            body.0.error.message,
+            "turn cancelled before input was committed"
+        );
+
         // Any other runtime error becomes an opaque 500 without a revision.
         let (status, body) = map_runtime_error(&SessionRuntimeError::Effect("boom".into()), 12);
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -2879,7 +3124,7 @@ mod tests {
         // every server event type to its named frame.
         let _ = workspace.event_tx.send(ServerEvent::SessionChanged {
             session_id: "abc".into(),
-            revision: 7,
+            session_revision: 7,
         });
         let _ = workspace.event_tx.send(ServerEvent::Progress {
             session_id: "abc".into(),
@@ -3722,24 +3967,17 @@ mod tests {
                 })
             })
         }
-        fn capabilities(&self) -> latte_headless::provider::ProviderCapabilities {
-            latte_headless::provider::ProviderCapabilities {
-                tools: true,
-                parallel_tool_calls: true,
-                input_request: true,
-            }
-        }
     }
 
     fn blocking_state(gate: std::sync::Arc<tokio::sync::Notify>) -> Arc<ServerState> {
-        use latte_headless::registry::{ProviderBinding, ResolvedProvider};
+        use latte_headless::registry::{ProviderModelBinding, ResolvedProvider};
 
         let factory: latte_headless::session::SessionProviderFactory =
             std::sync::Arc::new(move |binding: &latte_core::SessionProviderBinding| {
                 Ok(ResolvedProvider {
                     provider: std::sync::Arc::new(Blocking(gate.clone())),
-                    binding: ProviderBinding {
-                        version: binding.version,
+                    binding: ProviderModelBinding {
+                        binding_version: binding.binding_version,
                         provider_name: binding.provider_name.clone(),
                         provider_type: binding.provider_type.clone(),
                         protocol: binding.protocol.clone(),
@@ -3891,10 +4129,8 @@ mod tests {
     /// is consumed in order even though the runtime rebuilds the provider for
     /// the follow-up turn after provide_input.
     fn shared_input_state() -> Arc<ServerState> {
-        use latte_headless::provider::{
-            FakeProvider, InputRequest, ProviderResponse, ProviderUsage,
-        };
-        use latte_headless::registry::{ProviderBinding, ResolvedProvider};
+        use latte_headless::provider::{InputRequest, ProviderResponse, ProviderUsage};
+        use latte_headless::registry::{ProviderModelBinding, ResolvedProvider};
 
         let provider = std::sync::Arc::new(FakeProvider::scripted([
             ProviderResponse {
@@ -3922,8 +4158,8 @@ mod tests {
             std::sync::Arc::new(move |binding: &latte_core::SessionProviderBinding| {
                 Ok(ResolvedProvider {
                     provider: provider.clone(),
-                    binding: ProviderBinding {
-                        version: binding.version,
+                    binding: ProviderModelBinding {
+                        binding_version: binding.binding_version,
                         provider_name: binding.provider_name.clone(),
                         provider_type: binding.provider_type.clone(),
                         protocol: binding.protocol.clone(),
@@ -4026,19 +4262,21 @@ mod tests {
     /// enters ReconciliationRequired, so the reconcile Ok path is reachable.
     #[cfg(unix)]
     fn process_reconciliation_state() -> Arc<ServerState> {
-        use latte_headless::provider::{FakeProvider, ProviderResponse, ProviderUsage, ToolCall};
-        use latte_headless::registry::{ProviderBinding, ResolvedProvider};
+        use latte_headless::provider::{ProviderResponse, ProviderUsage, ToolCall};
+        use latte_headless::registry::{ProviderModelBinding, ResolvedProvider};
 
         let factory: latte_headless::session::SessionProviderFactory =
             std::sync::Arc::new(|binding: &latte_core::SessionProviderBinding| {
                 let provider = FakeProvider::scripted([
                     ProviderResponse {
-                        message: Some("attempting failed process".into()),
+                        message: Some("attempting uncertain write".into()),
                         tool_calls: vec![ToolCall {
-                            id: "failed-process".into(),
-                            name: "process".into(),
+                            id: "uncertain-write".into(),
+                            name: "write_file".into(),
                             input: serde_json::json!({
-                                "argv": ["/definitely-missing-latte-command"]
+                                "path": "readonly_dir/out.txt",
+                                "content": "x",
+                                "create_intent": true,
                             }),
                         }],
                         input_request: None,
@@ -4057,8 +4295,8 @@ mod tests {
                 ]);
                 Ok(ResolvedProvider {
                     provider: std::sync::Arc::new(provider),
-                    binding: ProviderBinding {
-                        version: binding.version,
+                    binding: ProviderModelBinding {
+                        binding_version: binding.binding_version,
                         provider_name: binding.provider_name.clone(),
                         provider_type: binding.provider_type.clone(),
                         protocol: binding.protocol.clone(),
@@ -4075,14 +4313,27 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn reconcile_effect_on_reconciliation_required_session_succeeds() {
-        // A process launch that fails after permission is granted leaves the
-        // session in ReconciliationRequired; reconciling the unknown effect
-        // returns 200 (covers the Ok arm of reconcile_effect).
+        use std::os::unix::fs::PermissionsExt;
+        // A write into an unwritable directory fails after Started and leaves
+        // the session in ReconciliationRequired; reconciling returns 200.
         let state = process_reconciliation_state();
         let workspace = tempfile::tempdir().unwrap();
+        let ro_dir = workspace.path().join("readonly_dir");
+        std::fs::create_dir(&ro_dir).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         let workspace_id = create_workspace_id(&state, &workspace.path().to_string_lossy()).await;
         let (session_id, revision, request_id, turn_revision) =
             waiting_permission_session(&state, &workspace_id).await;
+
+        let (mode_status, mode_body) = call(
+            &state,
+            "POST",
+            &format!("/v1/sessions/{session_id}/permission-mode"),
+            Some(serde_json::json!({ "permission_mode": "auto_edit" })),
+        )
+        .await;
+        assert_eq!(mode_status, StatusCode::OK);
+        assert_eq!(mode_body["permission_mode"], "auto_edit");
 
         // Grant permission; the launch fails and the session enters
         // ReconciliationRequired.
@@ -4416,65 +4667,26 @@ mod tests {
 
     #[test]
     fn recovery_sweep_interval_honors_env_override_and_default() {
-        // The recovery-sweep cadence defaults to 30s and can be shortened via
-        // LATTE_RECOVERY_SWEEP_MS (clamped to >=1ms) so E2E crash-recovery tests
-        // do not wait the full production interval. This exercises the parse /
-        // clamp / default branches directly without racing on process env by
-        // asserting the default in the common (unset) case.
-        //
-        // SAFETY: single-sessioned #[test]; we set and immediately clear the var
-        // within this test's own scope. No other test reads this variable.
-        let key = "LATTE_RECOVERY_SWEEP_MS";
-        let saved = std::env::var(key).ok();
-
-        // Run the sequence with the var unset first (the helper observes
-        // previous=None) and then pre-set (previous=Some), so both arms of the
-        // helper's restore match are exercised.
-        unsafe { std::env::remove_var(key) };
-        run_recovery_sweep_interval_sequence(key);
-        unsafe { std::env::set_var(key, "preset") };
-        run_recovery_sweep_interval_sequence(key);
-
-        match saved {
-            Some(value) => unsafe { std::env::set_var(key, value) },
-            None => unsafe { std::env::remove_var(key) },
-        }
-    }
-
-    fn run_recovery_sweep_interval_sequence(key: &str) {
-        let previous = std::env::var(key).ok();
-
-        unsafe { std::env::set_var(key, "250") };
         assert_eq!(
-            recovery_sweep_interval(),
+            parse_recovery_sweep_interval(Some("250")),
             std::time::Duration::from_millis(250)
         );
-
-        unsafe { std::env::set_var(key, "0") };
         assert_eq!(
-            recovery_sweep_interval(),
+            parse_recovery_sweep_interval(Some("0")),
             std::time::Duration::from_millis(1),
             "zero must clamp to at least 1ms"
         );
-
-        unsafe { std::env::set_var(key, "not-a-number") };
         assert_eq!(
-            recovery_sweep_interval(),
+            parse_recovery_sweep_interval(Some("not-a-number")),
             std::time::Duration::from_secs(30),
             "unparseable value falls back to the 30s default"
         );
-
-        unsafe { std::env::remove_var(key) };
         assert_eq!(
-            recovery_sweep_interval(),
+            parse_recovery_sweep_interval(None),
             std::time::Duration::from_secs(30),
             "unset value uses the 30s default"
         );
-
-        match previous {
-            Some(value) => unsafe { std::env::set_var(key, value) },
-            None => unsafe { std::env::remove_var(key) },
-        }
+        assert!(recovery_sweep_interval() >= std::time::Duration::from_millis(1));
     }
 
     #[tokio::test]
@@ -4931,18 +5143,6 @@ mod tests {
         assert!(completed, "session did not complete after gate release");
     }
 
-    #[test]
-    fn blocking_provider_capabilities() {
-        // The Blocking provider advertises the default capability set (covers
-        // its capabilities override).
-        use latte_headless::provider::Provider;
-        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
-        let caps = Blocking(gate).capabilities();
-        assert!(caps.tools);
-        assert!(caps.parallel_tool_calls);
-        assert!(caps.input_request);
-    }
-
     #[tokio::test]
     async fn create_call_with_non_object_body_reaches_handler() {
         // create_call tolerates a non-object body (it skips the client-id
@@ -5122,5 +5322,189 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"]["type"], "rejected");
+    }
+
+    #[tokio::test]
+    async fn reconcile_effect_rejects_malformed_effect_id() {
+        let state = state();
+        let session_id = latte_core::SessionId::from_uuid(uuid::Uuid::now_v7());
+        let overlong = "x".repeat(513);
+        let (status, body) = call(
+            &state,
+            "POST",
+            &format!("/v1/sessions/{session_id}/effects/{overlong}/reconcile"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["type"], "rejected");
+    }
+
+    #[tokio::test]
+    async fn rejected_and_replayed_requests_preserve_permission_mode_and_v1_wire_keys() {
+        let state = permission_state();
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace_id = create_workspace_id(&state, &workspace.path().to_string_lossy()).await;
+
+        // Invalid create carrying FullAuto must not pre-seed mode for that session_id.
+        let preset_sid = latte_core::SessionId::from_uuid(uuid::Uuid::now_v7());
+        let mut bad_binding = valid_binding();
+        bad_binding["model"] = serde_json::json!("");
+        let (bad_status, _) = create_call(
+            &state,
+            &workspace_id,
+            serde_json::json!({
+                "session_id": preset_sid.to_string(),
+                "prompt": "bad",
+                "binding": bad_binding,
+                "permission_mode": "full_auto",
+            }),
+        )
+        .await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+
+        // Creating the same session_id without permission_mode must still start in Ask and park!
+        let (ok_status, _) = create_call(
+            &state,
+            &workspace_id,
+            serde_json::json!({
+                "session_id": preset_sid.to_string(),
+                "prompt": "write it",
+                "binding": valid_binding(),
+            }),
+        )
+        .await;
+        assert_eq!(ok_status, StatusCode::ACCEPTED);
+        let sid_str = preset_sid.to_string();
+        let mut parked_rev = None;
+        let mut req_id = String::new();
+        let mut turn_rev = 0;
+        for _ in 0..200 {
+            let (st, body) = call(&state, "GET", &format!("/v1/sessions/{sid_str}"), None).await;
+            if st == StatusCode::OK
+                && body["snapshot"]["lifecycle"].as_str() == Some("waiting_permission")
+            {
+                let snap = &body["snapshot"];
+                // Verify /v1 wire contract keys (#7).
+                assert!(snap.get("revision").is_some());
+                assert!(snap.get("session_revision").is_none());
+                assert_eq!(snap["permission_mode"], "ask");
+                assert!(snap["binding"].get("version").is_some());
+                assert!(snap["binding"].get("binding_version").is_none());
+                assert_eq!(snap["turns"][0]["ordinal"], 0);
+                assert!(snap["turns"][0].get("turn_ordinal").is_none());
+                parked_rev = snap["revision"].as_u64();
+                req_id = snap["pending"]["request_id"].as_str().unwrap().to_string();
+                turn_rev = snap["pending"]["expected_turn_revision"].as_u64().unwrap();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let parked_rev = parked_rev.expect("session must park in Ask mode");
+
+        // Stale/conflicting follow-up carrying FullAuto must return 409 AND leave session in Ask (#5).
+        let stale_cmd = latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()).to_string();
+        let (conflict_status, _) = call_with_headers(
+            &state,
+            "POST",
+            &format!("/v1/sessions/{sid_str}/follow-up"),
+            Some(serde_json::json!({
+                "command_id": stale_cmd,
+                "prompt": "try escalate",
+                "expected_session_revision": parked_rev + 99,
+                "permission_mode": "full_auto",
+            })),
+            &[("idempotency-key", &stale_cmd)],
+        )
+        .await;
+        assert_eq!(conflict_status, StatusCode::CONFLICT);
+        let (_, after_conflict) =
+            call(&state, "GET", &format!("/v1/sessions/{sid_str}"), None).await;
+        assert_eq!(after_conflict["snapshot"]["permission_mode"], "ask");
+
+        // Deny current turn so session reaches terminal Failed, then check mode endpoint.
+        let (deny_status, _) = call(
+            &state,
+            "POST",
+            &format!("/v1/sessions/{sid_str}/permissions/{req_id}"),
+            Some(serde_json::json!({
+                "allow": false,
+                "expected_session_revision": parked_rev,
+                "expected_turn_revision": turn_rev,
+            })),
+        )
+        .await;
+        assert_eq!(deny_status, StatusCode::OK);
+        let (mode_status, mode_body) = call(
+            &state,
+            "POST",
+            &format!("/v1/sessions/{sid_str}/permission-mode"),
+            Some(serde_json::json!({ "permission_mode": "auto_edit" })),
+        )
+        .await;
+        assert_eq!(mode_status, StatusCode::OK);
+        assert_eq!(mode_body["permission_mode"], "auto_edit");
+        assert_eq!(mode_body["permission_mode_version"], 1);
+        let (_, snap_after_mode) =
+            call(&state, "GET", &format!("/v1/sessions/{sid_str}"), None).await;
+        assert_eq!(snap_after_mode["snapshot"]["permission_mode"], "auto_edit");
+        assert_eq!(snap_after_mode["snapshot"]["permission_mode_version"], 1);
+
+        // Server-owned version CAS: updating from version 1 -> 2 (`ask`) succeeds,
+        // and a concurrent/stale writer holding version 1 (`full_auto`) is rejected
+        // with 409 Conflict + current_revision=2, leaving `ask` intact!
+        let (cas_ok_status, cas_ok_body) = call(
+            &state,
+            "POST",
+            &format!("/v1/sessions/{sid_str}/permission-mode"),
+            Some(serde_json::json!({
+                "permission_mode": "ask",
+                "expected_permission_mode_version": 1
+            })),
+        )
+        .await;
+        assert_eq!(cas_ok_status, StatusCode::OK);
+        assert_eq!(cas_ok_body["permission_mode"], "ask");
+        assert_eq!(cas_ok_body["permission_mode_version"], 2);
+
+        let (cas_stale_status, cas_stale_body) = call(
+            &state,
+            "POST",
+            &format!("/v1/sessions/{sid_str}/permission-mode"),
+            Some(serde_json::json!({
+                "permission_mode": "full_auto",
+                "expected_permission_mode_version": 1
+            })),
+        )
+        .await;
+        assert_eq!(cas_stale_status, StatusCode::CONFLICT, "{cas_stale_body}");
+        assert_eq!(cas_stale_body["error"]["current_revision"], 2);
+
+        let (_, snap_after_ooo) =
+            call(&state, "GET", &format!("/v1/sessions/{sid_str}"), None).await;
+        assert_eq!(snap_after_ooo["snapshot"]["permission_mode"], "ask");
+        assert_eq!(snap_after_ooo["snapshot"]["permission_mode_version"], 2);
+
+        // `FollowUpRequest.expected_permission_mode` mismatch rejects atomically with 409!
+        let cur_rev = snap_after_ooo["snapshot"]["revision"].as_u64().unwrap();
+        let mismatch_cid = uuid::Uuid::now_v7().to_string();
+        let (mismatch_status, mismatch_body) = call_with_headers(
+            &state,
+            "POST",
+            &format!("/v1/sessions/{sid_str}/follow-up"),
+            Some(serde_json::json!({
+                "command_id": mismatch_cid,
+                "prompt": "must not run under unexpected mode",
+                "expected_session_revision": cur_rev,
+                "expected_permission_mode": "full_auto"
+            })),
+            &[("idempotency-key", &mismatch_cid)],
+        )
+        .await;
+        assert_eq!(
+            mismatch_status,
+            StatusCode::CONFLICT,
+            "follow-up with mismatched expected_permission_mode must fail closed: {mismatch_body}"
+        );
     }
 }
