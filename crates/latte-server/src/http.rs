@@ -1393,6 +1393,10 @@ fn map_runtime_error(error: &SessionRuntimeError, current_revision: u64) -> Hand
         SessionRuntimeError::InvalidState => {
             conflict("session state changed", Some(current_revision))
         }
+        SessionRuntimeError::InputCancelled => conflict(
+            "turn cancelled before input was committed",
+            Some(current_revision),
+        ),
         SessionRuntimeError::Storage(storage_err) if is_retryable_storage(storage_err) => {
             conflict(&format!("{storage_err}"), Some(current_revision))
         }
@@ -2655,6 +2659,16 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body.0.error.error_type, "conflict");
         assert_eq!(body.0.error.current_revision, Some(12));
+
+        // InputCancelled surfaces a 409 conflict distinguishing pre-commit cancellation.
+        let (status, body) = map_runtime_error(&SessionRuntimeError::InputCancelled, 15);
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body.0.error.error_type, "conflict");
+        assert_eq!(body.0.error.current_revision, Some(15));
+        assert_eq!(
+            body.0.error.message,
+            "turn cancelled before input was committed"
+        );
 
         // Any other runtime error becomes an opaque 500 without a revision.
         let (status, body) = map_runtime_error(&SessionRuntimeError::Effect("boom".into()), 12);

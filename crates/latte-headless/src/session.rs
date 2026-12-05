@@ -262,6 +262,8 @@ pub enum SessionRuntimeError {
     History(String),
     #[error("session is not in the requested active state")]
     InvalidState,
+    #[error("turn cancelled before input was committed")]
+    InputCancelled,
     #[error("session input mailbox is full")]
     MailboxFull,
     #[error("queued follow-up already settled as {0:?}")]
@@ -295,7 +297,7 @@ pub struct SessionRuntimeService {
     root: PathBuf,
     profiles: Arc<ProfileCatalog>,
     provider: SessionProviderFactory,
-    active: Arc<Mutex<HashMap<SessionId, CancellationToken>>>,
+    active: Arc<Mutex<HashMap<SessionId, Arc<CancellationToken>>>>,
     mailboxes: Arc<Mutex<HashMap<SessionId, VecDeque<QueuedFollowUp>>>>,
     queue_outcomes: Arc<Mutex<HashMap<SessionId, SessionQueueOutcomes>>>,
     queue_status: Option<Arc<dyn SessionQueueStatusSink>>,
@@ -320,6 +322,25 @@ pub struct SessionRuntimeService {
 struct SessionLeaseGuard {
     engine: EngineHandle,
     lease: Lease,
+}
+
+struct ActiveCancellationGuard {
+    active: Arc<Mutex<HashMap<SessionId, Arc<CancellationToken>>>>,
+    session_id: SessionId,
+    token: Arc<CancellationToken>,
+    cancelled_on_drop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    disarmed: bool,
+}
+
+struct InputPreparationGuard<'a> {
+    service: &'a SessionRuntimeService,
+    session_id: SessionId,
+    turn_id: TurnId,
+    expected_session_revision: u64,
+    expected_turn_revision: u64,
+    armed_reminder: Option<String>,
+    lease: Option<SessionLeaseGuard>,
+    cancelled_on_drop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Receipt returned when an in-memory follow-up is accepted into the session mailbox.
@@ -787,6 +808,124 @@ impl Drop for SessionLeaseGuard {
     }
 }
 
+impl ActiveCancellationGuard {
+    fn register(
+        active: &Arc<Mutex<HashMap<SessionId, Arc<CancellationToken>>>>,
+        session_id: SessionId,
+        cancelled_on_drop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> (Self, CancellationToken) {
+        let token = Arc::new(CancellationToken::new());
+        active
+            .lock()
+            .expect("active mutex poisoned")
+            .insert(session_id, Arc::clone(&token));
+        let inner = (*token).clone();
+        (
+            Self {
+                active: Arc::clone(active),
+                session_id,
+                token,
+                cancelled_on_drop,
+                disarmed: false,
+            },
+            inner,
+        )
+    }
+
+    fn finish(mut self) -> bool {
+        self.disarmed = true;
+        let mut active = self.active.lock().expect("active mutex poisoned");
+        if active
+            .get(&self.session_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.token))
+        {
+            active.remove(&self.session_id);
+        }
+        self.token.is_cancelled()
+    }
+}
+
+impl Drop for ActiveCancellationGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let was_cancelled = self.token.is_cancelled();
+            self.token.cancel();
+            let mut active = self.active.lock().expect("active mutex poisoned");
+            if active
+                .get(&self.session_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.token))
+            {
+                active.remove(&self.session_id);
+            }
+            drop(active);
+            if was_cancelled && let Some(flag) = &self.cancelled_on_drop {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+impl InputPreparationGuard<'_> {
+    fn lease(&self) -> &SessionLeaseGuard {
+        self.lease.as_ref().expect("input preparation lease active")
+    }
+
+    fn into_parts(mut self) -> (Option<String>, SessionLeaseGuard) {
+        (
+            self.armed_reminder.take(),
+            self.lease.take().expect("input preparation lease active"),
+        )
+    }
+
+    fn settle_cancelled_turn(&mut self) -> Result<(), SessionRuntimeError> {
+        self.service
+            .restore_reminder(self.session_id, self.armed_reminder.take());
+        let Some(lease) = self.lease.take() else {
+            return Ok(());
+        };
+        let interrupted = self.service.commit(
+            self.session_id,
+            self.turn_id,
+            self.expected_session_revision,
+            self.expected_turn_revision,
+            CommitSessionTurnUpdate::Interrupt {
+                source_key: format!("{}:cancel", self.turn_id),
+                reconciliation_effect_id: None,
+            },
+            &lease,
+        )?;
+        drop(lease);
+        let _ = self.service.audit_terminal_discard(&interrupted, {
+            let mut mailboxes = self
+                .service
+                .mailboxes
+                .lock()
+                .expect("mailbox mutex poisoned");
+            mailboxes.remove(&self.session_id)
+        });
+        Ok(())
+    }
+
+    fn finish_cancelled(mut self) -> Result<SessionSnapshot, SessionRuntimeError> {
+        self.settle_cancelled_turn()?;
+        Err(SessionRuntimeError::InputCancelled)
+    }
+}
+
+impl Drop for InputPreparationGuard<'_> {
+    fn drop(&mut self) {
+        if self
+            .cancelled_on_drop
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let _ = self.settle_cancelled_turn();
+        } else if let Some(reminder) = self.armed_reminder.take() {
+            self.service
+                .restore_reminder(self.session_id, Some(reminder));
+        }
+    }
+}
+
 impl SessionRuntimeService {
     #[must_use]
     pub fn new(
@@ -1068,6 +1207,7 @@ impl SessionRuntimeService {
                 &source,
                 Some((&warm_prefix, repo_idx)),
                 Some(&lease),
+                None,
             )
             .await
         {
@@ -1814,7 +1954,7 @@ impl SessionRuntimeService {
             )
         };
         let prepared = match self
-            .prepare_history(&snapshot, &prompt, &volatile, None)
+            .prepare_history(&snapshot, &prompt, &volatile, None, None)
             .await
         {
             Ok(prepared) => prepared,
@@ -2473,41 +2613,35 @@ impl SessionRuntimeService {
                 reminder,
             )
         };
-        let prepared = match self
-            .prepare_history(&snapshot, &value, &volatile, Some(&lease))
-            .await
-        {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                // The answer turn was not resumed: the armed reminder still
-                // belongs to the next successful continuation.
-                self.restore_reminder(session_id, armed_reminder);
-                return Err(error);
-            }
+        let prep_guard = InputPreparationGuard {
+            service: self,
+            session_id,
+            turn_id,
+            expected_session_revision: snapshot.session_revision,
+            expected_turn_revision: turn.turn_revision,
+            armed_reminder,
+            lease: Some(lease),
+            cancelled_on_drop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
+        let prepared = self
+            .prepare_history(
+                &snapshot,
+                &value,
+                &volatile,
+                Some(prep_guard.lease()),
+                Some(Arc::clone(&prep_guard.cancelled_on_drop)),
+            )
+            .await?;
         let messages = match &prepared {
             PreparedHistory::Complete(messages)
             | PreparedHistory::Degraded(messages)
             | PreparedHistory::Elided { messages, .. }
             | PreparedHistory::Summarized { messages, .. } => messages.clone(),
-            PreparedHistory::Cancelled => {
-                return self.interrupt_cancelled_input_turn(
-                    session_id,
-                    turn_id,
-                    snapshot.session_revision,
-                    turn.turn_revision,
-                    armed_reminder,
-                    lease,
-                );
-            }
+            PreparedHistory::Cancelled => return prep_guard.finish_cancelled(),
         };
-        let provider = match (self.provider)(&snapshot.binding) {
-            Ok(provider) => provider,
-            Err(error) => {
-                self.restore_reminder(session_id, armed_reminder);
-                return Err(SessionRuntimeError::ProviderConfiguration(error));
-            }
-        };
+        let provider = (self.provider)(&snapshot.binding)
+            .map_err(SessionRuntimeError::ProviderConfiguration)?;
+        let (armed_reminder, lease) = prep_guard.into_parts();
         // Adopt-or-create the queue intake under the lease (issue #22): the
         // prompts queued while this turn was parked survive the resume and
         // run when this turn's own drain reaches them.
@@ -2570,34 +2704,6 @@ impl SessionRuntimeService {
             }
         };
         Box::pin(self.drain_mailbox(done, runner)).await
-    }
-
-    fn interrupt_cancelled_input_turn(
-        &self,
-        session_id: SessionId,
-        turn_id: TurnId,
-        expected_session_revision: u64,
-        expected_turn_revision: u64,
-        armed_reminder: Option<String>,
-        lease: SessionLeaseGuard,
-    ) -> Result<SessionSnapshot, SessionRuntimeError> {
-        self.restore_reminder(session_id, armed_reminder);
-        let interrupted = self.commit(
-            session_id,
-            turn_id,
-            expected_session_revision,
-            expected_turn_revision,
-            CommitSessionTurnUpdate::Interrupt {
-                source_key: format!("{turn_id}:cancel"),
-                reconciliation_effect_id: None,
-            },
-            &lease,
-        )?;
-        drop(lease);
-        Ok(self.audit_terminal_discard(&interrupted, {
-            let mut mailboxes = self.mailboxes.lock().expect("mailbox mutex poisoned");
-            mailboxes.remove(&session_id)
-        }))
     }
 
     /// Resolves a durable v2 effect permission. Allow consumes the exact
@@ -3131,6 +3237,7 @@ impl SessionRuntimeService {
         prompt: &str,
         volatile: &VolatileTurnContext,
         lease: Option<&SessionLeaseGuard>,
+        cancelled_on_drop: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<PreparedHistory, SessionRuntimeError> {
         let profile = self.resolved_profile(&snapshot.binding)?;
         let system = Self::build_system_head(&profile)?;
@@ -3221,8 +3328,16 @@ impl SessionRuntimeService {
         // Tier 2: model summary over the (possibly skeletonized) shrink
         // prefix; failure or an over-budget summary degrades to the plain
         // window instead of failing the turn.
-        self.prepare_summary_tier(snapshot, &fitting, boundary, &fit_env, plain, lease)
-            .await
+        self.prepare_summary_tier(
+            snapshot,
+            &fitting,
+            boundary,
+            &fit_env,
+            plain,
+            lease,
+            cancelled_on_drop,
+        )
+        .await
     }
 
     /// Runs the deterministic elision tier of pre-turn compaction: skeletonizes
@@ -3300,6 +3415,7 @@ impl SessionRuntimeService {
     /// sendable than it was. When the retain suffix is empty the prompt is
     /// folded into the summary source: the card is appended after the user
     /// entry and therefore supersedes it positionally.
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_summary_tier(
         &self,
         snapshot: &SessionSnapshot,
@@ -3308,6 +3424,7 @@ impl SessionRuntimeService {
         env: &PreTurnFitEnv<'_>,
         plain: Vec<Message>,
         lease: Option<&SessionLeaseGuard>,
+        cancelled_on_drop: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<PreparedHistory, SessionRuntimeError> {
         let compaction = env.profile.compaction();
         let (retain_from, mut source) = Self::compaction_source(fitting, boundary, compaction);
@@ -3333,7 +3450,13 @@ impl SessionRuntimeService {
         // heartbeated; provider-side failures degrade, whereas explicit
         // cancellation propagates untouched.
         let summary = match self
-            .summarize_history(snapshot, &source, Some((&warm_prefix, repo_idx)), lease)
+            .summarize_history(
+                snapshot,
+                &source,
+                Some((&warm_prefix, repo_idx)),
+                lease,
+                cancelled_on_drop,
+            )
             .await
         {
             Ok(SummaryOutcome::Summary(summary)) => summary,
@@ -3546,6 +3669,7 @@ impl SessionRuntimeService {
         source_text: &str,
         warm_prefix: Option<(&[Message], Option<usize>)>,
         lease: Option<&SessionLeaseGuard>,
+        cancelled_on_drop: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<SummaryOutcome, SessionRuntimeError> {
         let Ok(profile) = self.resolved_profile(&snapshot.binding) else {
             return Ok(SummaryOutcome::Degraded);
@@ -3611,16 +3735,12 @@ impl SessionRuntimeService {
                 Vec::new(),
             )
         };
-        let cancellation = CancellationToken::new();
-        // Reuses the per-session active-cancellation slot: preparation is
-        // strictly serial (prepare_history completes before any main request
-        // of the same session starts), so the insert/remove cannot race a
-        // main request's token. If preparation ever becomes concurrent with
-        // a main request, this must move to a distinct key.
-        self.active
-            .lock()
-            .expect("active mutex poisoned")
-            .insert(snapshot.session_id, cancellation.clone());
+        // Reuses the per-session active-cancellation slot via an RAII guard:
+        // preparation is strictly serial, and dropping the request future
+        // (e.g. when an HTTP caller disconnects mid-summary) cancels and
+        // unregisters the token immediately so no orphan remains in `active`.
+        let (active_guard, cancellation) =
+            ActiveCancellationGuard::register(&self.active, snapshot.session_id, cancelled_on_drop);
         let output = provider.provider.complete(
             ProviderRequest {
                 messages,
@@ -3653,10 +3773,7 @@ impl SessionRuntimeService {
                         {
                             cancellation.cancel();
                             let _ = output.await;
-                            self.active
-                                .lock()
-                                .expect("active mutex poisoned")
-                                .remove(&snapshot.session_id);
+                            let _ = active_guard.finish();
                             return Err(self.recover_lease_loss(
                                 snapshot,
                                 lease,
@@ -3672,11 +3789,7 @@ impl SessionRuntimeService {
         } else {
             output.await
         };
-        let cancelled = {
-            let mut active = self.active.lock().expect("active mutex poisoned");
-            active.remove(&snapshot.session_id);
-            cancellation.is_cancelled()
-        };
+        let cancelled = active_guard.finish();
         if cancelled || matches!(completed, Err(ProviderError::Cancelled)) {
             return Ok(SummaryOutcome::Cancelled);
         }
@@ -4748,11 +4861,8 @@ impl SessionRuntimeService {
         lease: &Lease,
     ) -> Result<SessionSnapshot, SessionRuntimeError> {
         let session_id = started.snapshot.session_id;
-        let cancellation = CancellationToken::new();
-        self.active
-            .lock()
-            .expect("active mutex poisoned")
-            .insert(session_id, cancellation.clone());
+        let (active_guard, cancellation) =
+            ActiveCancellationGuard::register(&self.active, session_id, None);
         let execution = self
             .engine
             .execute_started_session_effect(&started, lease, &cancellation);
@@ -4769,7 +4879,7 @@ impl SessionRuntimeService {
                     if self.engine.renew_lease(lease, now_ms(), self.authority_ttl()).is_err() {
                         cancellation.cancel();
                         let _ = execution.await;
-                        self.active.lock().expect("active mutex poisoned").remove(&session_id);
+                        let _ = active_guard.finish();
                         return Err(self.recover_lease_loss(&started.snapshot, lease, "started effect"));
                     }
                     heartbeat
@@ -4778,11 +4888,7 @@ impl SessionRuntimeService {
                 }
             }
         };
-        let cancelled = {
-            let mut active = self.active.lock().expect("active mutex poisoned");
-            active.remove(&session_id);
-            cancellation.is_cancelled()
-        };
+        let cancelled = active_guard.finish();
         if cancelled {
             return self.mark_cancelled_started_effect_unknown(&started, lease);
         }
@@ -5215,6 +5321,7 @@ impl SessionRuntimeService {
                 &source,
                 Some((&warm_prefix, repo_idx)),
                 Some(lease),
+                None,
             )
             .await
         {
@@ -5334,11 +5441,8 @@ impl SessionRuntimeService {
             )?;
             return Ok(RoundFlow::Done(failed));
         }
-        let cancellation = CancellationToken::new();
-        self.active
-            .lock()
-            .expect("active mutex poisoned")
-            .insert(session_id, cancellation.clone());
+        let (active_guard, cancellation) =
+            ActiveCancellationGuard::register(&self.active, session_id, None);
         let output = {
             let output = provider.complete(
                 ProviderRequest {
@@ -5379,7 +5483,7 @@ impl SessionRuntimeService {
                         if self.engine.renew_lease(lease, now_ms(), self.authority_ttl()).is_err() {
                             cancellation.cancel();
                             let _ = output.await;
-                            self.active.lock().expect("active mutex poisoned").remove(&session_id);
+                            let _ = active_guard.finish();
                             return Err(self.recover_lease_loss(&snapshot, lease, "provider call"));
                         }
                         heartbeat
@@ -5389,11 +5493,7 @@ impl SessionRuntimeService {
                 }
             }
         };
-        let cancelled = {
-            let mut active = self.active.lock().expect("active mutex poisoned");
-            active.remove(&session_id);
-            cancellation.is_cancelled()
-        };
+        let cancelled = active_guard.finish();
         let output = if cancelled {
             Err(ProviderError::Cancelled)
         } else {
@@ -9727,7 +9827,7 @@ mod tests {
             .active
             .lock()
             .unwrap()
-            .insert(session_id, token.clone());
+            .insert(session_id, Arc::new(token.clone()));
         service.cancel(session_id);
         assert!(token.is_cancelled());
         let live = service.load_full(session_id).unwrap();
@@ -16659,6 +16759,7 @@ mod tests {
                 "truncated plain source",
                 Some((&warm_prefix, Some(1))),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -17566,7 +17667,15 @@ mod tests {
             .unwrap();
         assert_eq!(cancel_ack.session_id, session_id);
 
-        let settled = input_task.await.unwrap().unwrap();
+        let err = input_task
+            .await
+            .unwrap()
+            .expect_err("cancelled pre-commit input must return InputCancelled");
+        assert!(
+            matches!(err, SessionRuntimeError::InputCancelled),
+            "expected InputCancelled, got {err:?}"
+        );
+        let settled = service.load_full(session_id).unwrap();
         assert_eq!(settled.lifecycle, SessionLifecycle::Failed);
         assert_eq!(settled.turns.len(), 2);
         assert_eq!(
@@ -17873,10 +17982,14 @@ mod tests {
         service
             .cancel_durable(sid_sum, expected_session_rev, expected_turn_rev)
             .unwrap();
-        let settled_b = task_b
-            .await
-            .unwrap()
-            .expect("lease heartbeat must remain active while cancelled input summarizer drains");
+        let err_b = task_b.await.unwrap().expect_err(
+            "cancelled input summarizer must return InputCancelled after renewing lease",
+        );
+        assert!(
+            matches!(err_b, SessionRuntimeError::InputCancelled),
+            "expected InputCancelled, got {err_b:?}"
+        );
+        let settled_b = service.load_full(sid_sum).unwrap();
         assert_eq!(settled_b.lifecycle, SessionLifecycle::Failed);
         assert_eq!(
             settled_b.turns[1].failure_code,
@@ -17920,5 +18033,194 @@ mod tests {
         assert_eq!(settled_c.lifecycle, SessionLifecycle::Interrupted);
         assert_eq!(settled_c.turns.len(), 3);
         assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 9);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn abandoned_input_summary_cleans_up_active_token_so_later_cancel_settles_turn_and_queue()
+    {
+        struct HangingInputSummaryProvider {
+            calls: std::sync::atomic::AtomicUsize,
+            summary_in_flight: tokio::sync::Notify,
+        }
+
+        impl Provider for HangingInputSummaryProvider {
+            fn complete(
+                &self,
+                _request: ProviderRequest,
+                _context: ProviderContext,
+            ) -> crate::provider::ProviderFuture<'_> {
+                let idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    match idx {
+                        0 | 4 => Ok(response(Some(&"A".repeat(2_000)), Vec::new())),
+                        1 | 5 => Ok(response(Some(&"B".repeat(3_000)), Vec::new())),
+                        2 | 6 => Ok(ProviderResponse {
+                            message: None,
+                            tool_calls: Vec::new(),
+                            input_request: Some(InputRequest {
+                                id: "shape".into(),
+                                prompt: "Which shape?".into(),
+                                secret: false,
+                            }),
+                            usage: crate::provider::ProviderUsage::default(),
+                            finish_reason: None,
+                            provider_state: None,
+                        }),
+                        3 | 7 => {
+                            self.summary_in_flight.notify_one();
+                            std::future::pending::<Result<ProviderResponse, ProviderError>>().await
+                        }
+                        other => panic!("unexpected provider call {other}"),
+                    }
+                })
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(root.path())
+            .build()
+            .unwrap();
+        let provider = Arc::new(HangingInputSummaryProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            summary_in_flight: tokio::sync::Notify::new(),
+        });
+        let factory_provider = Arc::clone(&provider);
+        let service = SessionRuntimeService::new(
+            engine,
+            root.path(),
+            tight_policy(),
+            Arc::new(move |_| {
+                Ok(ResolvedProvider {
+                    provider: factory_provider.clone(),
+                    binding: crate::registry::ProviderModelBinding::direct(&[]),
+                })
+            }),
+        )
+        .with_profile_catalog(compacting_catalog());
+
+        // Case A: `/input` caller disconnects while summarizer is pending, then a second client cancels.
+        let sid_drop = SessionId::from_uuid(Uuid::now_v7());
+        let ready = service
+            .start(sid_drop, "x".repeat(3_000), binding(), None)
+            .await
+            .unwrap();
+        let waiting = service
+            .follow_up(sid_drop, ready.session_revision, "second".into())
+            .await
+            .unwrap();
+        assert_eq!(waiting.lifecycle, SessionLifecycle::WaitingInput);
+        service.restore_reminder(sid_drop, Some("keep-after-disconnect".into()));
+        service
+            .queue_follow_up_with_id(
+                sid_drop,
+                Some("q-after-disconnect".into()),
+                "must discard on second-client cancel".into(),
+                None,
+            )
+            .unwrap();
+
+        let notified_a = provider.summary_in_flight.notified();
+        tokio::pin!(notified_a);
+        let run_a = service.clone();
+        let drop_session_rev = waiting.session_revision;
+        let drop_turn_rev = test_turn_revision(&waiting);
+        let mut input_task_a = tokio::spawn(async move {
+            run_a
+                .provide_input(
+                    sid_drop,
+                    drop_session_rev,
+                    drop_turn_rev,
+                    "shape".into(),
+                    "y".repeat(2_000),
+                )
+                .await
+        });
+        tokio::select! {
+            () = &mut notified_a => {}
+            early = &mut input_task_a => panic!("provide_input settled early: {early:?}"),
+        }
+        assert!(service.active.lock().unwrap().contains_key(&sid_drop));
+        input_task_a.abort();
+        let _ = input_task_a.await;
+        assert!(
+            !service.active.lock().unwrap().contains_key(&sid_drop),
+            "dropping provide_input must unregister its active cancellation token"
+        );
+        assert_eq!(
+            service.take_reminder(sid_drop).as_deref(),
+            Some("keep-after-disconnect"),
+            "dropping provide_input before commit must restore armed reminder"
+        );
+
+        let cancelled_after_drop = service
+            .cancel_durable(sid_drop, drop_session_rev, drop_turn_rev)
+            .expect("second client cancel after abandoned input must succeed");
+        assert_eq!(cancelled_after_drop.lifecycle, SessionLifecycle::Failed);
+        assert_eq!(
+            cancelled_after_drop.turns[1].failure_code,
+            Some(FailureCode::Cancelled)
+        );
+        assert_eq!(
+            service.queued_follow_up_status(sid_drop, "q-after-disconnect"),
+            QueuedFollowUpStatus::Discarded
+        );
+
+        // Case B: second client cancels FIRST (200 OK), and `/input` caller disconnects while draining.
+        let sid_race = SessionId::from_uuid(Uuid::now_v7());
+        let ready_b = service
+            .start(sid_race, "x".repeat(3_000), binding(), None)
+            .await
+            .unwrap();
+        let waiting_b = service
+            .follow_up(sid_race, ready_b.session_revision, "second".into())
+            .await
+            .unwrap();
+        service
+            .queue_follow_up_with_id(
+                sid_race,
+                Some("q-ack-then-drop".into()),
+                "must discard when input drops after cancel ack".into(),
+                None,
+            )
+            .unwrap();
+
+        let notified_b = provider.summary_in_flight.notified();
+        tokio::pin!(notified_b);
+        let run_b = service.clone();
+        let race_session_rev = waiting_b.session_revision;
+        let race_turn_rev = test_turn_revision(&waiting_b);
+        let mut input_task_b = tokio::spawn(async move {
+            run_b
+                .provide_input(
+                    sid_race,
+                    race_session_rev,
+                    race_turn_rev,
+                    "shape".into(),
+                    "y".repeat(2_000),
+                )
+                .await
+        });
+        tokio::select! {
+            () = &mut notified_b => {}
+            early = &mut input_task_b => panic!("provide_input settled early: {early:?}"),
+        }
+        service
+            .cancel_durable(sid_race, race_session_rev, race_turn_rev)
+            .unwrap();
+        input_task_b.abort();
+        let _ = input_task_b.await;
+
+        let settled_race = service.load_full(sid_race).unwrap();
+        assert_eq!(settled_race.lifecycle, SessionLifecycle::Failed);
+        assert_eq!(
+            settled_race.turns[1].failure_code,
+            Some(FailureCode::Cancelled)
+        );
+        assert_eq!(
+            service.queued_follow_up_status(sid_race, "q-ack-then-drop"),
+            QueuedFollowUpStatus::Discarded
+        );
     }
 }

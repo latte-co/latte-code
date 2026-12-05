@@ -5991,3 +5991,214 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
     let _ = std::net::TcpStream::connect(("127.0.0.1", proxy_port));
     let _ = proxy_thread.join();
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cancelled_input_summary_unlocks_same_tui_to_answer_second_input_request() {
+    let scenario = Scenario::new();
+    let sum_gate = crate::e2e_suite::support::ReplyGate::new();
+    let provider = ScriptedProvider::start([
+        // Session A: Turn 1 + Turn 2 summary + Turn 2 `waiting_input`
+        ProviderReply::completion(&"A".repeat(2_000)),
+        ProviderReply::completion(&"B".repeat(3_700)),
+        ProviderReply::input_request("req-a", "First input?", false),
+        // Session B: Turn 1 `waiting_input`
+        ProviderReply::input_request("req-b", "Second input?", false),
+        // Session A: gated pre-continuation summarizer cancelled before commit
+        ProviderReply::completion("late cancelled summary").gated(&sum_gate),
+        // Session B: continuation after the SAME TUI answers `req-b`
+        ProviderReply::completion("second input accepted"),
+    ]);
+    let endpoint = provider.endpoint();
+    std::fs::create_dir_all(scenario.home().join(".latte")).unwrap();
+    std::fs::write(
+        scenario.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{
+                version: 1,
+                default_model: "main/mock",
+                providers: {{
+                    main: {{
+                        type: "openai-chat",
+                        models: ["mock"],
+                        endpoint: {endpoint:?},
+                        api_key: {{ source: "env", name: "TEST_OPENAI_KEY" }},
+                        compatibility_input_request: true,
+                        max_attempts: 1
+                    }}
+                }},
+                verification: {{ argv: ["/bin/pwd"] }},
+                session: {{
+                    max_request_bytes: 5600,
+                    max_input_bytes: 5600,
+                    reserved_output_bytes: 1,
+                    context_cap_bytes: 65536,
+                    provider_timeout_ms: 60000,
+                    compaction: {{
+                        enabled: true,
+                        max_summary_source_bytes: 8192
+                    }}
+                }}
+            }}"#
+        ),
+    )
+    .unwrap();
+    let server = super::checkpoint_boundary::ServeChild::start(&scenario);
+    let url = format!("http://127.0.0.1:{}", server.port);
+    let root = scenario.root().to_string_lossy().into_owned();
+    let (_, ws_body) = server.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&server.token),
+        Some(&serde_json::json!({ "path": root })),
+        &[],
+    );
+    let ws_id = ws_body["workspace_id"].as_str().unwrap().to_string();
+    let (_, bindings_body) = server.request(
+        "GET",
+        &format!("/v1/workspaces/{ws_id}/bindings"),
+        Some(&server.token),
+        None,
+        &[],
+    );
+    let binding = bindings_body["bindings"][0]["binding"].clone();
+
+    // Seed Session A (`waiting_input` with large history so answering triggers summarization).
+    let (st_a, body_a) = server.create_session(&ws_id, &"x".repeat(3_000), &binding);
+    assert_eq!(st_a, 202);
+    let sid_a = body_a["session_id"].as_str().unwrap().to_string();
+    let mut rev_a = None;
+    for _ in 0..200 {
+        let (st, b) = server.request(
+            "GET",
+            &format!("/v1/sessions/{sid_a}"),
+            Some(&server.token),
+            None,
+            &[],
+        );
+        if st == 200 && b["snapshot"]["lifecycle"].as_str() == Some("ready") {
+            rev_a = b["snapshot"]["revision"].as_u64();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let follow_cmd = "01900000-0000-7000-8000-00000000a101";
+    let (f_st, _) = server.request(
+        "POST",
+        &format!("/v1/sessions/{sid_a}/follow-up"),
+        Some(&server.token),
+        Some(&serde_json::json!({
+            "command_id": follow_cmd,
+            "prompt": "second",
+            "expected_session_revision": rev_a.unwrap(),
+        })),
+        &[("Idempotency-Key", follow_cmd)],
+    );
+    assert_eq!(f_st, 202);
+    let mut coords_a = None;
+    for _ in 0..200 {
+        let (st, b) = server.request(
+            "GET",
+            &format!("/v1/sessions/{sid_a}"),
+            Some(&server.token),
+            None,
+            &[],
+        );
+        if st == 200 && b["snapshot"]["lifecycle"].as_str() == Some("waiting_input") {
+            coords_a = Some((
+                b["snapshot"]["revision"].as_u64().unwrap(),
+                b["snapshot"]["pending"]["expected_turn_revision"]
+                    .as_u64()
+                    .unwrap(),
+            ));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (srev_a, trev_a) = coords_a.expect("sid_a never parked at waiting_input");
+
+    // Seed Session B (`waiting_input`).
+    let (st_b, body_b) = server.create_session(&ws_id, "ask second session", &binding);
+    assert_eq!(st_b, 202);
+    let sid_b = body_b["session_id"].as_str().unwrap().to_string();
+    assert!(wait_until(Duration::from_secs(10), || {
+        let (st, b) = server.request(
+            "GET",
+            &format!("/v1/sessions/{sid_b}"),
+            Some(&server.token),
+            None,
+            &[],
+        );
+        st == 200 && b["snapshot"]["lifecycle"].as_str() == Some("waiting_input")
+    }));
+    let _ = (url, srev_a, trev_a);
+    drop(server);
+
+    // Launch ONE TUI session over the durable database containing `sid_a` and `sid_b`.
+    let mut cmd = scenario.command(&["tui"]);
+    cmd.env("TEST_OPENAI_KEY", "e2e-server-secret");
+    let mut pty = PtySession::spawn_with_size(cmd, 28, 120);
+    assert!(pty.wait_for_output(TUI_READY, Duration::from_secs(10)));
+
+    // 1) Resume `sid_a` and submit an answer that triggers pre-continuation summarization.
+    pty.write(format!("/resume {sid_a}\r").as_bytes());
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "First input?",
+        Duration::from_secs(10)
+    ));
+    pty.write(b"cancelled-answer\r");
+    assert!(
+        provider.wait_for_calls(5, Duration::from_secs(10)),
+        "TUI input submission did not enter summarizer"
+    );
+
+    // Cancel `sid_a` via `Ctrl+C` while `POST /input` is summarizing (`OpenAiProvider`
+    // aborts the pending HTTP request on `context.cancellation` and `provide_input`
+    // returns 409 `InputCancelled`, clearing `pending_input_submission`).
+    pty.write(b"\x03");
+    assert!(
+        wait_for_screen_text(
+            &pty,
+            28,
+            120,
+            "Input was not submitted",
+            Duration::from_secs(10)
+        ),
+        "TUI never reported unsubmitted cancelled input; screen:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
+    sum_gate.release();
+
+    // 2) Without restarting the TUI, switch to `sid_b` and answer its `waiting_input` request!
+    pty.write(format!("/resume {sid_b}\r").as_bytes());
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "Second input?",
+        Duration::from_secs(10)
+    ));
+    pty.write(b"second-session-answer\r");
+    assert!(
+        provider.wait_for_calls(6, Duration::from_secs(10)),
+        "same TUI failed to submit answer on second session after cancelled input"
+    );
+    assert!(wait_for_screen_text(
+        &pty,
+        28,
+        120,
+        "second input accepted",
+        Duration::from_secs(10)
+    ));
+    provider.assert_consumed();
+
+    pty.write(F10);
+    if !pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(3)) {
+        pty.write(F10);
+        assert!(pty.wait_for_output(b"\x1b[?1049l", Duration::from_secs(10)));
+    }
+    assert!(pty.finish(Duration::from_secs(10)).0.success());
+}

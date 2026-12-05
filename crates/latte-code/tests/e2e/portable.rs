@@ -19175,15 +19175,37 @@ fn final_binary_cancel_during_input_summary_and_post_cancel_lease_heartbeat() {
         input_sum_gate.release();
         input_worker.join().unwrap()
     });
-    assert_eq!(p1_in_st, 200, "{p1_in_body}");
-    assert_eq!(p1_in_body["snapshot"]["lifecycle"].as_str(), Some("failed"));
-    assert_eq!(p1_in_body["snapshot"]["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(p1_in_st, 409, "{p1_in_body}");
+    assert_eq!(p1_in_body["error"]["type"].as_str(), Some("conflict"));
     assert_eq!(
-        p1_in_body["snapshot"]["turns"][1]["status"].as_str(),
+        p1_in_body["error"]["message"].as_str(),
+        Some("turn cancelled before input was committed")
+    );
+    assert!(p1_in_body["error"]["current_revision"].is_u64());
+    let (_, p1_settled_body) = p1_server.request(
+        "GET",
+        &format!("/v1/sessions/{p1_sid}"),
+        Some(&p1_server.token),
+        None,
+        &[],
+    );
+    assert_eq!(
+        p1_settled_body["snapshot"]["lifecycle"].as_str(),
         Some("failed")
     );
     assert_eq!(
-        p1_in_body["snapshot"]["turns"][1]["failure_code"].as_str(),
+        p1_settled_body["snapshot"]["turns"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        p1_settled_body["snapshot"]["turns"][1]["status"].as_str(),
+        Some("failed")
+    );
+    assert_eq!(
+        p1_settled_body["snapshot"]["turns"][1]["failure_code"].as_str(),
         Some("cancelled")
     );
     let (p1_status_code, p1_status_body) = p1_server.request(
@@ -19387,4 +19409,192 @@ fn final_binary_cancel_during_input_summary_and_post_cancel_lease_heartbeat() {
     );
     assert_eq!(p2_status_code, 200);
     assert_eq!(p2_status_body["status"].as_str(), Some("discarded"));
+    drop(p2_server);
+
+    // 3. Abandoned `/input` connection during summarization: closing the raw TCP socket
+    //    before summarization completes must clean up the session's active cancellation
+    //    token and lease so a subsequent `POST /cancel` from a second client settles the
+    //    `waiting_input` turn and discards its queued follow-up.
+    let p3_scenario = Scenario::new();
+    let p3_sum_gate = crate::support::ReplyGate::new();
+    let p3_provider = ScriptedProvider::start([
+        ProviderReply::completion(&"A".repeat(2_000)),
+        ProviderReply::completion(&"B".repeat(3_000)),
+        ProviderReply::input_request("shape", "Which shape?", false),
+        ProviderReply::completion("abandoned summary").gated(&p3_sum_gate),
+    ]);
+    let p3_ep = p3_provider.endpoint();
+    std::fs::create_dir_all(p3_scenario.home().join(".latte")).unwrap();
+    std::fs::write(
+        p3_scenario.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{
+                version: 1,
+                default_model: "main/mock",
+                providers: {{
+                    main: {{
+                        type: "openai-chat",
+                        models: ["mock"],
+                        endpoint: {p3_ep:?},
+                        api_key: {{ source: "env", name: "TEST_OPENAI_KEY" }},
+                        compatibility_input_request: true,
+                        max_attempts: 1
+                    }}
+                }},
+                verification: {{ argv: ["verification-must-not-run"] }},
+                session: {{
+                    max_request_bytes: 5600,
+                    max_input_bytes: 5600,
+                    reserved_output_bytes: 1,
+                    context_cap_bytes: 65536,
+                    provider_timeout_ms: 60000,
+                    compaction: {{
+                        enabled: true,
+                        max_summary_source_bytes: 8192
+                    }}
+                }}
+            }}"#
+        ),
+    )
+    .unwrap();
+    let p3_server = ServeChild::start_with_env(&p3_scenario, &[("TEST_OPENAI_KEY", "k")]);
+    let p3_root = p3_scenario.root().to_string_lossy().into_owned();
+    let (_, p3_ws_body) = p3_server.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&p3_server.token),
+        Some(&serde_json::json!({ "path": p3_root })),
+        &[],
+    );
+    let p3_ws_id = p3_ws_body["workspace_id"].as_str().unwrap().to_string();
+    let p3_binding = server_binding(&p3_scenario);
+    let (p3_create_st, p3_create_body) =
+        p3_server.create_session(&p3_ws_id, &"x".repeat(3_000), &p3_binding);
+    assert_eq!(p3_create_st, 202);
+    let p3_sid = p3_create_body["session_id"].as_str().unwrap().to_string();
+
+    let p3_ready = wait_session_lifecycle(&p3_server, &p3_sid, "ready");
+    let p3_ready_rev = p3_ready["snapshot"]["revision"].as_u64().unwrap();
+    let p3_follow_cmd = "01900000-0000-7000-8000-00000000f301";
+    let (p3_follow_st, _) = p3_server.request(
+        "POST",
+        &format!("/v1/sessions/{p3_sid}/follow-up"),
+        Some(&p3_server.token),
+        Some(&serde_json::json!({
+            "command_id": p3_follow_cmd,
+            "prompt": "second",
+            "expected_session_revision": p3_ready_rev,
+        })),
+        &[("Idempotency-Key", p3_follow_cmd)],
+    );
+    assert_eq!(p3_follow_st, 202);
+
+    let p3_parked = wait_session_lifecycle(&p3_server, &p3_sid, "waiting_input");
+    let p3_session_rev = p3_parked["snapshot"]["revision"].as_u64().unwrap();
+    let p3_turn_rev = p3_parked["snapshot"]["pending"]["expected_turn_revision"]
+        .as_u64()
+        .unwrap();
+
+    let (p3_queue_st, _) = p3_server.request(
+        "POST",
+        &format!("/v1/sessions/{p3_sid}/queue"),
+        Some(&p3_server.token),
+        Some(&serde_json::json!({
+            "queue_id": "q-e2e-abandoned-input",
+            "prompt": "must discard when second client cancels after disconnect",
+        })),
+        &[],
+    );
+    assert_eq!(p3_queue_st, 202);
+
+    {
+        use std::io::Write;
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "request_id": "shape",
+            "value": "y".repeat(2_000),
+            "expected_session_revision": p3_session_rev,
+            "expected_turn_revision": p3_turn_rev,
+        }))
+        .unwrap();
+        let mut raw_conn = std::net::TcpStream::connect(("127.0.0.1", p3_server.port)).unwrap();
+        write!(
+            raw_conn,
+            "POST /v1/sessions/{p3_sid}/input HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            p3_server.port,
+            p3_server.token,
+            payload.len()
+        )
+        .unwrap();
+        raw_conn.write_all(&payload).unwrap();
+        raw_conn.flush().unwrap();
+        assert!(
+            p3_provider.wait_for_calls(4, std::time::Duration::from_secs(15)),
+            "abandoned input summarizer request never arrived"
+        );
+        let _ = raw_conn.shutdown(std::net::Shutdown::Both);
+    }
+
+    // Wait briefly for Hyper to observe TCP EOF and drop the `provide_input` handler future
+    // (observable by `runtime_lease` clearing for `session:{p3_sid}`), while keeping
+    // `p3_sum_gate` unreleased until AFTER `POST /cancel` settles!
+    let p3_db_path = p3_scenario.database_path();
+    let p3_scope = format!("session:{p3_sid}");
+    let drop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut lease_released_on_disconnect = false;
+    while std::time::Instant::now() < drop_deadline {
+        let conn = rusqlite::Connection::open_with_flags(
+            &p3_db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let held: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM runtime_lease WHERE scope = ?1",
+                [&p3_scope],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if held == 0 {
+            lease_released_on_disconnect = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        lease_released_on_disconnect,
+        "disconnecting /input client never dropped the in-flight handler future"
+    );
+
+    let (p3_cancel_st, p3_cancel_body) = p3_server.request(
+        "POST",
+        &format!("/v1/sessions/{p3_sid}/cancel"),
+        Some(&p3_server.token),
+        Some(&serde_json::json!({
+            "expected_session_revision": p3_session_rev,
+            "expected_turn_revision": p3_turn_rev,
+        })),
+        &[],
+    );
+    assert_eq!(p3_cancel_st, 200, "{p3_cancel_body}");
+    assert_eq!(
+        p3_cancel_body["snapshot"]["lifecycle"].as_str(),
+        Some("failed"),
+        "second-client cancel after disconnected /input must settle waiting_input immediately"
+    );
+    assert_eq!(
+        p3_cancel_body["snapshot"]["turns"][1]["failure_code"].as_str(),
+        Some("cancelled")
+    );
+    let (p3_status_code, p3_status_body) = p3_server.request(
+        "GET",
+        &format!("/v1/sessions/{p3_sid}/queue/q-e2e-abandoned-input"),
+        Some(&p3_server.token),
+        None,
+        &[],
+    );
+    assert_eq!(p3_status_code, 200);
+    assert_eq!(p3_status_body["status"].as_str(), Some("discarded"));
+    p3_sum_gate.release();
 }

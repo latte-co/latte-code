@@ -3,16 +3,16 @@ use super::support::{ProviderReply, Scenario, ScriptedProvider};
 /// A supervised `latte-code serve` child bound to an ephemeral port. Dropping
 /// it terminates the process group so no server survives the test.
 #[cfg(unix)]
-struct ServeChild {
+pub(super) struct ServeChild {
     child: std::process::Child,
-    port: u16,
-    token: String,
+    pub(super) port: u16,
+    pub(super) token: String,
     process_group: i32,
 }
 
 #[cfg(unix)]
 impl ServeChild {
-    fn start(scenario: &Scenario) -> Self {
+    pub(super) fn start(scenario: &Scenario) -> Self {
         use std::io::{BufRead, BufReader};
         use std::os::unix::process::CommandExt;
         use std::process::Stdio;
@@ -57,7 +57,7 @@ impl ServeChild {
         }
     }
 
-    fn request(
+    pub(super) fn request(
         &self,
         method: &str,
         path: &str,
@@ -115,7 +115,7 @@ impl ServeChild {
         (status, value)
     }
 
-    fn create_session(
+    pub(super) fn create_session(
         &self,
         workspace_id: &str,
         prompt: &str,

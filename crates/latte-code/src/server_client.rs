@@ -1702,8 +1702,27 @@ impl ServerHandle {
             "expected_session_revision": session_revision,
             "expected_turn_revision": turn_revision,
         });
-        self.post(&format!("/v1/sessions/{session_id}/input"), body, None)
+        let resp = self
+            .post(&format!("/v1/sessions/{session_id}/input"), body, None)
             .await?;
+        if let Some(snapshot) = resp
+            .get("snapshot")
+            .and_then(|raw| serde_json::from_value::<SessionSnapshot>(raw.clone()).ok())
+            && !snapshot.transcript.has_more
+            && let Some(turn) = snapshot.turns.last()
+            && matches!(
+                turn.status,
+                latte_core::SessionTurnStatus::Failed | latte_core::SessionTurnStatus::Interrupted
+            )
+            && !snapshot.transcript.entries.iter().any(|entry| {
+                entry.kind == latte_core::TranscriptKind::User
+                    && entry.source_key == format!("{}:input:{request_id}:card", turn.turn_id)
+            })
+        {
+            return Err(ClientError::Conflict(
+                "turn cancelled before input was committed".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -4484,6 +4503,62 @@ mod tests {
             .await;
         assert!(matches!(result, Err(ClientError::NotFound(_))));
         embedded.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tui_provide_input_rejects_legacy_200_snapshot_when_turn_cancelled_without_input_card()
+    {
+        let sid = SessionId::from_uuid(Uuid::now_v7());
+        let tid = TurnId::from_uuid(Uuid::now_v7());
+        let snap = SessionSnapshot {
+            session_id: sid,
+            session_revision: 3,
+            sequence: 2,
+            lifecycle: SessionLifecycle::Failed,
+            permission_mode: latte_core::PermissionMode::Ask,
+            permission_mode_version: 0,
+            binding: binding(),
+            latest_turn_id: Some(tid),
+            active_turn_id: None,
+            pending: None,
+            turns: vec![latte_core::SessionTurnSummary {
+                turn_id: tid,
+                parent_turn_id: None,
+                turn_ordinal: 1,
+                status: latte_core::SessionTurnStatus::Failed,
+                turn_revision: 2,
+                completed_at_ms: Some(10),
+                failure_code: Some(latte_core::FailureCode::Cancelled),
+            }],
+            transcript: latte_core::TranscriptPage {
+                entries: Vec::new(),
+                next_after: None,
+                has_more: false,
+            },
+            focus: None,
+        };
+        let app = axum::Router::new().route(
+            "/v1/sessions/{id}/input",
+            axum::routing::post(move || {
+                let snap = snap.clone();
+                async move { axum::Json(json!({ "snapshot": snap })) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let handle = ServerClient::new(url, "tok".into()).handle();
+        let err = handle
+            .provide_input(&sid, 2, 1, "req-1", "answer")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::Conflict(ref msg) if msg.contains("turn cancelled before input was committed")),
+            "expected Conflict, got {err:?}"
+        );
+        server_task.abort();
     }
 
     #[tokio::test]

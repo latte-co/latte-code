@@ -1600,19 +1600,37 @@ async fn cancel_during_waiting_input_summarization_interrupts_and_discards_queue
     assert_eq!(cancel_st, StatusCode::OK);
 
     let (input_st, input_body) = input_task.await.unwrap();
-    assert_eq!(input_st, StatusCode::OK, "{input_body}");
-    assert_eq!(input_body["snapshot"]["lifecycle"].as_str(), Some("failed"));
+    assert_eq!(input_st, StatusCode::CONFLICT, "{input_body}");
+    assert_eq!(input_body["error"]["type"].as_str(), Some("conflict"));
     assert_eq!(
-        input_body["snapshot"]["turns"].as_array().unwrap().len(),
+        input_body["error"]["message"].as_str(),
+        Some("turn cancelled before input was committed")
+    );
+    assert!(input_body["error"]["current_revision"].is_u64());
+
+    let (settled_st, settled_body) = call(
+        &state,
+        Method::GET,
+        &format!("/v1/sessions/{session_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(settled_st, StatusCode::OK);
+    assert_eq!(
+        settled_body["snapshot"]["lifecycle"].as_str(),
+        Some("failed")
+    );
+    assert_eq!(
+        settled_body["snapshot"]["turns"].as_array().unwrap().len(),
         2,
         "cancelled input turn must not advance or dispatch queued follow-up"
     );
     assert_eq!(
-        input_body["snapshot"]["turns"][1]["status"].as_str(),
+        settled_body["snapshot"]["turns"][1]["status"].as_str(),
         Some("failed")
     );
     assert_eq!(
-        input_body["snapshot"]["turns"][1]["failure_code"].as_str(),
+        settled_body["snapshot"]["turns"][1]["failure_code"].as_str(),
         Some("cancelled")
     );
     assert_eq!(
@@ -1625,6 +1643,269 @@ async fn cancel_during_waiting_input_summarization_interrupts_and_discards_queue
         &state,
         Method::GET,
         &format!("/v1/sessions/{session_id}/queue/q-input-cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(q_get_st, StatusCode::OK);
+    assert_eq!(q_get_body["status"].as_str(), Some("discarded"));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn disconnected_input_summarization_releases_token_so_cancel_settles_turn_and_queue() {
+    struct HangingSummaryHttpProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        summary_started: Arc<tokio::sync::Notify>,
+    }
+
+    impl Provider for HangingSummaryHttpProvider {
+        fn complete(&self, _req: ProviderRequest, _context: ProviderContext) -> ProviderFuture<'_> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let summary_started = Arc::clone(&self.summary_started);
+            Box::pin(async move {
+                match call {
+                    0 => Ok(ProviderResponse {
+                        message: Some("A".repeat(2_000)),
+                        tool_calls: Vec::new(),
+                        input_request: None,
+                        usage: latte_headless::provider::ProviderUsage::default(),
+                        finish_reason: Some(latte_headless::provider::FinishReason::Stop),
+                        provider_state: None,
+                    }),
+                    1 => Ok(ProviderResponse {
+                        message: Some("B".repeat(3_000)),
+                        tool_calls: Vec::new(),
+                        input_request: None,
+                        usage: latte_headless::provider::ProviderUsage::default(),
+                        finish_reason: Some(latte_headless::provider::FinishReason::Stop),
+                        provider_state: None,
+                    }),
+                    2 => Ok(ProviderResponse {
+                        message: None,
+                        tool_calls: Vec::new(),
+                        input_request: Some(latte_headless::provider::InputRequest {
+                            id: "shape".to_string(),
+                            prompt: "Which shape?".to_string(),
+                            secret: false,
+                        }),
+                        usage: latte_headless::provider::ProviderUsage::default(),
+                        finish_reason: None,
+                        provider_state: None,
+                    }),
+                    3 => {
+                        summary_started.notify_one();
+                        std::future::pending::<
+                            Result<ProviderResponse, latte_headless::provider::ProviderError>,
+                        >()
+                        .await
+                    }
+                    other => panic!("unexpected provider call: {other}"),
+                }
+            })
+        }
+    }
+
+    let summary_started = Arc::new(tokio::sync::Notify::new());
+    let provider = Arc::new(HangingSummaryHttpProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        summary_started: Arc::clone(&summary_started),
+    });
+    let factory_provider = Arc::clone(&provider);
+    let factory: latte_headless::session::SessionProviderFactory =
+        Arc::new(move |binding: &SessionProviderBinding| {
+            Ok(ResolvedProvider {
+                provider: Arc::clone(&factory_provider) as Arc<dyn Provider>,
+                binding: ProviderModelBinding {
+                    binding_version: binding.binding_version,
+                    provider_name: binding.provider_name.clone(),
+                    provider_type: binding.provider_type.clone(),
+                    protocol: binding.protocol.clone(),
+                    model: binding.model.clone(),
+                    config_fingerprint: binding.config_fingerprint.clone(),
+                    tools_fingerprint: binding.tools_fingerprint.clone(),
+                    aliases: binding.aliases.clone(),
+                },
+            })
+        });
+    let builder: WorkspaceRuntimeBuilder = Arc::new(move |root: &std::path::Path| {
+        let db = root.join(".latte/state.db");
+        std::fs::create_dir_all(db.parent().unwrap()).map_err(|e| e.to_string())?;
+        let engine = latte_engine::EngineBuilder::new()
+            .workspace_root(root)
+            .database_path(&db)
+            .conversation_root(root.join(".latte/sessions"))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let policy = latte_headless::session::SessionHistoryPolicy {
+            max_request_bytes: 5_600,
+            max_input_bytes: 5_600,
+            reserved_output_bytes: 1,
+            context_cap_bytes: 64 * 1024,
+            ..Default::default()
+        };
+        let mut ctx_policy = latte_core::ContextPolicy::from(policy.clone());
+        ctx_policy.compaction.strategy = latte_core::CompactionStrategy::SummarizeOnDiscard;
+        let catalog = Arc::new(latte_headless::profile::ProfileCatalog::without_registry(
+            ctx_policy,
+        ));
+        let runtime = latte_headless::session::SessionRuntimeService::new(
+            engine.clone(),
+            root,
+            policy,
+            factory.clone(),
+        )
+        .with_profile_catalog(catalog);
+        let registry = Arc::new(
+            latte_headless::registry::ProviderRegistry::parse_jsonc(
+                r#"{version:1,default_model:'p/m',providers:{p:{type:'openai-chat',models:['m'],base_url:'https://api.example/v1',api_key:{source:'env',name:'KEY'}}}}"#,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        Ok(latte_server::BuiltWorkspace {
+            engine,
+            runtime,
+            registry,
+        })
+    });
+    let state = new_state(TOKEN.to_string(), builder, Arc::new(|_| None));
+    let workspace = tempfile::tempdir().unwrap();
+    let workspace_id = create_workspace(&state, &workspace.path().to_string_lossy()).await;
+
+    let session_id = uuid::Uuid::now_v7().to_string();
+    let create_cmd = uuid::Uuid::now_v7().to_string();
+    let (create_st, _) = call_with_headers(
+        &state,
+        Method::POST,
+        &format!("/v1/workspaces/{workspace_id}/sessions"),
+        Some(serde_json::json!({
+            "session_id": session_id,
+            "command_id": create_cmd,
+            "prompt": "x".repeat(3_000),
+            "binding": valid_binding(),
+        })),
+        &[("idempotency-key", &create_cmd)],
+    )
+    .await;
+    assert_eq!(create_st, StatusCode::ACCEPTED);
+
+    let mut ready_rev = None;
+    for _ in 0..200 {
+        let (st, b) = call(
+            &state,
+            Method::GET,
+            &format!("/v1/sessions/{session_id}"),
+            None,
+        )
+        .await;
+        if st == StatusCode::OK && b["snapshot"]["lifecycle"].as_str() == Some("ready") {
+            ready_rev = b["snapshot"]["revision"].as_u64();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    let ready_rev = ready_rev.expect("turn 1 did not reach ready");
+
+    let follow_cmd = uuid::Uuid::now_v7().to_string();
+    let (follow_st, _) = call_with_headers(
+        &state,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/follow-up"),
+        Some(serde_json::json!({
+            "command_id": follow_cmd,
+            "prompt": "second",
+            "expected_session_revision": ready_rev,
+        })),
+        &[("idempotency-key", &follow_cmd)],
+    )
+    .await;
+    assert_eq!(follow_st, StatusCode::ACCEPTED);
+
+    let mut waiting_coords = None;
+    for _ in 0..200 {
+        let (st, b) = call(
+            &state,
+            Method::GET,
+            &format!("/v1/sessions/{session_id}"),
+            None,
+        )
+        .await;
+        if st == StatusCode::OK && b["snapshot"]["lifecycle"].as_str() == Some("waiting_input") {
+            waiting_coords = Some((
+                b["snapshot"]["revision"].as_u64().unwrap(),
+                b["snapshot"]["pending"]["expected_turn_revision"]
+                    .as_u64()
+                    .unwrap(),
+            ));
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    let (expected_session_rev, expected_turn_rev) =
+        waiting_coords.expect("turn 2 did not reach waiting_input");
+
+    let (q_st, _) = call(
+        &state,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/queue"),
+        Some(serde_json::json!({
+            "queue_id": "q-abandoned-input",
+            "prompt": "must discard when second client cancels",
+        })),
+    )
+    .await;
+    assert_eq!(q_st, StatusCode::ACCEPTED);
+
+    let notified = summary_started.notified();
+    tokio::pin!(notified);
+    let input_state = state.clone();
+    let input_sid = session_id.clone();
+    let mut input_task = tokio::spawn(async move {
+        call(
+            &input_state,
+            Method::POST,
+            &format!("/v1/sessions/{input_sid}/input"),
+            Some(serde_json::json!({
+                "request_id": "shape",
+                "value": "y".repeat(2_000),
+                "expected_session_revision": expected_session_rev,
+                "expected_turn_revision": expected_turn_rev,
+            })),
+        )
+        .await
+    });
+    tokio::select! {
+        () = &mut notified => {}
+        early = &mut input_task => panic!("POST /input returned before summary started: {early:?}"),
+    }
+
+    // Abandon the in-flight `/input` HTTP request while summarization is pending.
+    input_task.abort();
+    let _ = input_task.await;
+
+    let (cancel_st, cancel_body) = call(
+        &state,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/cancel"),
+        Some(serde_json::json!({
+            "expected_session_revision": expected_session_rev,
+            "expected_turn_revision": expected_turn_rev,
+        })),
+    )
+    .await;
+    assert_eq!(cancel_st, StatusCode::OK, "{cancel_body}");
+    assert_eq!(
+        cancel_body["snapshot"]["lifecycle"].as_str(),
+        Some("failed")
+    );
+    assert_eq!(
+        cancel_body["snapshot"]["turns"][1]["failure_code"].as_str(),
+        Some("cancelled")
+    );
+
+    let (q_get_st, q_get_body) = call(
+        &state,
+        Method::GET,
+        &format!("/v1/sessions/{session_id}/queue/q-abandoned-input"),
         None,
     )
     .await;

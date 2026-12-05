@@ -3216,19 +3216,60 @@ fn reconcile_pending_input_submission(model: &mut SessionUiModel) {
         return;
     };
     let source_key = format!("{}:input:{}:card", pending.turn_id, pending.request_id);
-    let durable = model.sessions.iter().any(|session| {
-        session.session_id == pending.session_id
-            && session.transcript.entries.iter().any(|entry| {
-                entry.kind == TranscriptKind::User
-                    && entry.sequence > pending.after_sequence
-                    && entry.source_key == source_key
-                    && entry.text == redact_session_text(&pending.value)
-            })
+    let Some(session) = model
+        .sessions
+        .iter()
+        .find(|session| session.session_id == pending.session_id)
+    else {
+        return;
+    };
+    let durable = session.transcript.entries.iter().any(|entry| {
+        entry.kind == TranscriptKind::User
+            && entry.sequence > pending.after_sequence
+            && entry.source_key == source_key
+            && entry.text == redact_session_text(&pending.value)
     });
     if durable {
         model.pending_input_submission = None;
         model.submission_refresh.input = false;
+        model.last_input_submission_error = None;
         model.input.clear();
+        return;
+    }
+    let closed_without_commit = (!session.transcript.has_more)
+        .then(|| {
+            session
+                .turns
+                .iter()
+                .find(|turn| turn.turn_id == pending.turn_id)
+                .filter(|turn| {
+                    matches!(
+                        turn.status,
+                        SessionTurnStatus::Completed
+                            | SessionTurnStatus::Failed
+                            | SessionTurnStatus::Interrupted
+                    )
+                })
+        })
+        .flatten();
+    if let Some(turn) = closed_without_commit {
+        let cancelled = turn.failure_code == Some(latte_core::FailureCode::Cancelled)
+            || turn.status == SessionTurnStatus::Interrupted;
+        model.pending_input_submission = None;
+        model.submission_refresh.input = false;
+        let detail = model
+            .last_input_submission_error
+            .take()
+            .map(|err| presentation_text(err.trim(), 160))
+            .filter(|err| !err.is_empty());
+        let notice = match detail {
+            Some(detail) => format!("Input was not submitted ({detail})."),
+            None if cancelled => {
+                "Input was not submitted: turn cancelled before answer was committed.".into()
+            }
+            None => "Input was not submitted because the input request ended.".into(),
+        };
+        set_notice(model, notice);
     }
 }
 
@@ -3258,21 +3299,40 @@ fn finalize_failed_submissions_after_snapshot(model: &mut SessionUiModel) {
     if model.submission_refresh.input
         && let Some(pending) = model.pending_input_submission.take()
     {
-        model.input = pending.value;
-        model.input_tail_offset = 0;
-        model.input_target = Some((pending.session_id, pending.request_id));
+        let still_waiting_same_request = model.sessions.iter().any(|session| {
+            session.session_id == pending.session_id
+                && matches!(
+                    session.pending.as_ref(),
+                    Some(SessionPendingRequest::Input {
+                        turn_id,
+                        request_id,
+                        ..
+                    }) if *turn_id == pending.turn_id && request_id == &pending.request_id
+                )
+        });
         model.submission_refresh.input = false;
         let detail = model
             .last_input_submission_error
             .take()
             .map(|err| presentation_text(err.trim(), 160))
             .filter(|err| !err.is_empty());
-        model.status = match detail {
-            Some(detail) => {
-                format!("Unable to persist input ({detail}). Input restored for retry.")
-            }
-            None => "Unable to persist input. Input restored for retry.".into(),
-        };
+        if still_waiting_same_request {
+            model.input = pending.value;
+            model.input_tail_offset = 0;
+            model.input_target = Some((pending.session_id, pending.request_id));
+            model.status = match detail {
+                Some(detail) => {
+                    format!("Unable to persist input ({detail}). Input restored for retry.")
+                }
+                None => "Unable to persist input. Input restored for retry.".into(),
+            };
+        } else {
+            let notice = match detail {
+                Some(detail) => format!("Input was not submitted ({detail})."),
+                None => "Input was not submitted because the input request ended.".into(),
+            };
+            set_notice(model, notice);
+        }
     }
 }
 
@@ -6651,7 +6711,13 @@ fn drain_runtime_updates(
                 submission_id,
                 result: Err(error),
             } => {
-                model.last_input_submission_error = Some(redact_session_text(&error));
+                if model
+                    .pending_input_submission
+                    .as_ref()
+                    .is_some_and(|pending| pending.submission_id == submission_id)
+                {
+                    model.last_input_submission_error = Some(redact_session_text(&error));
+                }
                 reduce(
                     model,
                     SessionUiInput::InputSubmissionError { submission_id },
@@ -14530,6 +14596,178 @@ mod tests {
                 uncertain_queue_id: None,
                 prompt: "next submission after compaction".into(),
             }]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cancelled_input_submission_clears_pending_state_and_allows_answering_second_session() {
+        let mut session_a = running_snapshot();
+        let turn_a = session_a.active_turn_id.unwrap();
+        session_a.lifecycle = SessionLifecycle::WaitingInput;
+        session_a.pending = Some(SessionPendingRequest::Input {
+            turn_id: turn_a,
+            request_id: "req-a".into(),
+            prompt: "First question?".into(),
+            expected_turn_revision: 1,
+        });
+
+        let mut session_b = running_snapshot();
+        let turn_b = session_b.active_turn_id.unwrap();
+        session_b.lifecycle = SessionLifecycle::WaitingInput;
+        session_b.pending = Some(SessionPendingRequest::Input {
+            turn_id: turn_b,
+            request_id: "req-b".into(),
+            prompt: "Second question?".into(),
+            expected_turn_revision: 1,
+        });
+
+        let (feedback_tx, feedback_rx) = std::sync::mpsc::channel();
+        let (_progress_tx, progress_rx) = std::sync::mpsc::channel();
+        let mut model = SessionUiModel::default();
+        reduce(
+            &mut model,
+            SessionUiInput::Snapshot(vec![session_a.clone(), session_b.clone()]),
+        );
+        reduce(
+            &mut model,
+            SessionUiInput::SessionOpened(Box::new(session_a.clone())),
+        );
+        for ch in "first answer".chars() {
+            reduce(&mut model, key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let first_actions = reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            first_actions,
+            vec![SessionUiAction::ProvideInput {
+                submission_id: 1,
+                session_id: session_a.session_id,
+                request_id: "req-a".into(),
+                value: "first answer".into(),
+            }]
+        );
+        assert!(model.pending_input_submission.is_some());
+
+        // Path 1: 409 conflict arrives from `POST /input`, triggering snapshot reload.
+        feedback_tx
+            .send(SessionUiFeedback::input_submission(
+                1,
+                Err("turn cancelled before input was committed".into()),
+            ))
+            .unwrap();
+        let (_, err_actions) = drain_runtime_updates(&mut model, &feedback_rx, &progress_rx);
+        assert_eq!(err_actions, vec![SessionUiAction::RefreshSnapshots]);
+
+        let mut cancelled_a = session_a.clone();
+        cancelled_a.session_revision += 1;
+        cancelled_a.lifecycle = SessionLifecycle::Failed;
+        cancelled_a.active_turn_id = None;
+        cancelled_a.pending = None;
+        cancelled_a.turns[0].status = SessionTurnStatus::Failed;
+        cancelled_a.turns[0].failure_code = Some(latte_core::FailureCode::Cancelled);
+
+        reduce(
+            &mut model,
+            SessionUiInput::SessionOpened(Box::new(cancelled_a.clone())),
+        );
+        assert!(model.pending_input_submission.is_none());
+        assert!(model.input.is_empty());
+        assert!(
+            model.status.contains("Input was not submitted")
+                && model
+                    .status
+                    .contains("turn cancelled before input was committed"),
+            "unexpected status: {}",
+            model.status
+        );
+        assert_eq!(model.command_notice.as_deref(), Some(model.status.as_str()));
+
+        // Switch to `session_b` in the SAME TUI model and answer its input request!
+        reduce(
+            &mut model,
+            SessionUiInput::SessionOpened(Box::new(session_b.clone())),
+        );
+        for ch in "second answer".chars() {
+            reduce(&mut model, key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let second_actions = reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            second_actions,
+            vec![SessionUiAction::ProvideInput {
+                submission_id: 2,
+                session_id: session_b.session_id,
+                request_id: "req-b".into(),
+                value: "second answer".into(),
+            }]
+        );
+
+        // Path 2: SSE snapshot arrives BEFORE `InputSubmissionError` (no error detail yet),
+        // followed by a paged (`has_more == true`) closed-request error path.
+        let mut cancelled_b = session_b.clone();
+        cancelled_b.session_revision += 1;
+        cancelled_b.lifecycle = SessionLifecycle::Failed;
+        cancelled_b.active_turn_id = None;
+        cancelled_b.pending = None;
+        cancelled_b.turns[0].status = SessionTurnStatus::Failed;
+        cancelled_b.turns[0].failure_code = Some(latte_core::FailureCode::Cancelled);
+        reduce(
+            &mut model,
+            SessionUiInput::Snapshot(vec![cancelled_a, cancelled_b]),
+        );
+        assert!(model.pending_input_submission.is_none());
+        assert!(
+            model
+                .status
+                .contains("turn cancelled before answer was committed")
+        );
+        // Late `InputSubmissionResult` after snapshot already cleared `pending_input_submission` is ignored.
+        feedback_tx
+            .send(SessionUiFeedback::input_submission(
+                2,
+                Err("late 409".into()),
+            ))
+            .unwrap();
+        let (_, late_actions) = drain_runtime_updates(&mut model, &feedback_rx, &progress_rx);
+        assert!(late_actions.is_empty());
+        assert!(model.last_input_submission_error.is_none());
+
+        // Path 3: Paged transcript (`has_more == true`) where input request ended before retry refresh.
+        let mut session_c = running_snapshot();
+        let turn_c = session_c.active_turn_id.unwrap();
+        session_c.lifecycle = SessionLifecycle::WaitingInput;
+        session_c.transcript.has_more = true;
+        session_c.pending = Some(SessionPendingRequest::Input {
+            turn_id: turn_c,
+            request_id: "req-c".into(),
+            prompt: "Third?".into(),
+            expected_turn_revision: 1,
+        });
+        reduce(
+            &mut model,
+            SessionUiInput::SessionOpened(Box::new(session_c.clone())),
+        );
+        reduce(&mut model, key(KeyCode::Char('z'), KeyModifiers::NONE));
+        let _ = reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE));
+        feedback_tx
+            .send(SessionUiFeedback::input_submission(
+                3,
+                Err("request closed".into()),
+            ))
+            .unwrap();
+        let _ = drain_runtime_updates(&mut model, &feedback_rx, &progress_rx);
+        session_c.lifecycle = SessionLifecycle::Failed;
+        session_c.pending = None;
+        session_c.turns[0].status = SessionTurnStatus::Failed;
+        reduce(
+            &mut model,
+            SessionUiInput::SessionOpened(Box::new(session_c)),
+        );
+        assert!(model.pending_input_submission.is_none());
+        assert!(model.input.is_empty());
+        assert!(
+            model
+                .status
+                .contains("Input was not submitted (request closed).")
         );
     }
 }
