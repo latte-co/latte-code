@@ -1074,18 +1074,25 @@ fn vt100_markdown_tables_code_cards_and_tool_phase_folding() {
         "| Crate | Lines | Notes |\n",
         "| --- | --- | --- |\n",
         "| `latte-tui` | 15k | 界面渲染 |\n",
-        "| `latte-code` | 4k | 命令行入口 |\n\n",
+        "| `latte-code` | 4k | 命令行入口 |\n",
+        "| ragged |\n\n",
+        "| not a table |\n",
+        "| missing separator |\n\n",
         "### Key Checks\n\n",
-        "- First bullet with `inline_symbol`\n",
-        "- Second bullet with **emphasis**\n\n",
+        "- First bullet with `inline_symbol` and superlongunbreakableidentifierwithoutspaces1234567890\n",
+        "* Second bullet with **emphasis** and *italic*\n",
+        "+ Third bullet with `unclosed inline\n\n",
         "1. Ordered step one\n",
-        "2. Ordered step two\n\n",
+        "2) Ordered step two\n\n",
         "> Quiet editorial note without heavy bars.\n\n",
         "---\n\n",
         "```rust\n",
+        "// code comment\n",
         "fn verify_stage(ok: bool) {\n",
         "    println!(\"stage={ok}\");\n",
         "}\n",
+        "```\n\n",
+        "```sh\n",
         "```\n\n",
         "```\n",
         "plain fenced block\n",
@@ -1111,7 +1118,7 @@ fn vt100_markdown_tables_code_cards_and_tool_phase_folding() {
 
     let mut command = scenario.command(&["tui"]);
     command.env("TEST_OPENAI_KEY", "markdown-e2e-secret");
-    let mut pty = PtySession::spawn_with_size(command, 52, 130);
+    let mut pty = PtySession::spawn_with_size(command, 66, 130);
 
     assert!(pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
     assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
@@ -1263,6 +1270,7 @@ fn vt100_mouse_tabs_split_drag_diff_hunks_and_streaming_markdown() {
         "pub const DEEP: u32 = 7;\n",
     )
     .expect("write src/nested/deep.rs");
+    std::fs::write(scenario.root().join("empty.txt"), "").expect("write empty.txt");
     std::fs::write(scenario.root().join("removed.txt"), "gone soon\n").expect("write removed.txt");
     std::fs::write(scenario.root().join("old.txt"), "rename source\n").expect("write old.txt");
     run_git(&[
@@ -1270,6 +1278,7 @@ fn vt100_mouse_tabs_split_drag_diff_hunks_and_streaming_markdown() {
         "README.md",
         "src/lib.rs",
         "src/nested/deep.rs",
+        "empty.txt",
         "removed.txt",
         "old.txt",
     ]);
@@ -1418,7 +1427,7 @@ fn vt100_mouse_tabs_split_drag_diff_hunks_and_streaming_markdown() {
         "clicking Files tab did not open file tree:\n{}",
         pty.screen().frame_dump()
     );
-    // Click `nested` to trigger lazy `LensWorker::expand_directory` (depth >= 2).
+    // Click `nested` to trigger lazy `LensWorker::expand_directory` (depth >= 2), then click again to collapse.
     let (nested_row, nested_col) = pty.screen().find("nested").expect("nested dir row");
     pty.click(nested_col, nested_row);
     assert!(
@@ -1426,7 +1435,28 @@ fn vt100_mouse_tabs_split_drag_diff_hunks_and_streaming_markdown() {
         "clicking nested/ did not lazily load deep.rs via expand_directory:\n{}",
         pty.screen().frame_dump()
     );
-    // Click `lib.rs` to preview syntax-highlighted Rust code, scroll & pan, then click `← Files`.
+    pty.click(nested_col, nested_row);
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| !screen.contains("deep.rs")),
+        "second click on nested/ did not collapse directory:\n{}",
+        pty.screen().frame_dump()
+    );
+    // Click `empty.txt` to exercise `(empty file)` code well branch, then return.
+    let (empty_row, empty_col) = pty.screen().find("empty.txt").expect("empty.txt row");
+    pty.click(empty_col, empty_row);
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.contains("← Files") && screen.contains("(empty file)")
+        }),
+        "empty file preview did not render (empty file):\n{}",
+        pty.screen().frame_dump()
+    );
+    pty.write(ALT_LEFT);
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+        !screen.contains("← Files") && screen.contains("lib.rs")
+    }));
+    // Click `lib.rs` to preview syntax-highlighted Rust code, scroll & pan, jump to its clean Diff
+    // via the header `Diff` chip, then switch back to Files and click `← Files`.
     let (lib_row, lib_col) = pty.screen().find("lib.rs").expect("lib.rs row");
     pty.click(lib_col, lib_row);
     assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
@@ -1436,6 +1466,27 @@ fn vt100_mouse_tabs_split_drag_diff_hunks_and_streaming_markdown() {
     pty.scroll_up(files_col, 10);
     pty.write(ALT_RIGHT);
     assert!(pty.wait_for_screen_text("col +6", Duration::from_secs(5)));
+    let (back_row, _) = pty.screen().find("← Files").expect("← Files breadcrumb");
+    let diff_chip_col = pty
+        .screen()
+        .row(back_row)
+        .rfind("Diff")
+        .and_then(|byte_idx| {
+            u16::try_from(pty.screen().row(back_row)[..byte_idx].chars().count()).ok()
+        })
+        .expect("Diff chip in preview header");
+    pty.click(diff_chip_col, back_row);
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.contains("has no uncommitted changes") || screen.contains("No uncommitted")
+        }),
+        "clicking preview header Diff chip on clean lib.rs did not open empty diff:\n{}",
+        pty.screen().frame_dump()
+    );
+    pty.click(files_col, 0);
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+        screen.contains("← Files") && screen.contains("Answer(42)")
+    }));
     let (back_row, back_col) = pty.screen().find("← Files").expect("← Files breadcrumb");
     pty.click(back_col, back_row);
     assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
