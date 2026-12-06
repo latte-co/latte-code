@@ -3091,20 +3091,15 @@ fn tui_compacted_projection_live_permission_mode_multiline_editor_and_sigint() {
         pty_screen_text(&pty.output(), 40, 120)
     );
 
-    // 5. Deliver OS `SIGINT` signals: once composer clears and `again to exit` is armed,
-    //    one more `SIGINT` exits 0 via `tui/session.rs:5946..5948`!
-    for _ in 0..10 {
-        if pty_screen_text(&pty.output(), 40, 120).contains("again to exit") {
-            break;
-        }
-        pty.send_sigint();
-        std::thread::sleep(Duration::from_millis(120));
-    }
+    // 5. Deliver OS `SIGINT` signals: once `again to exit` is armed, wait past the 200 ms
+    //    double-press debounce window and deliver the confirming `SIGINT` to exit 0 cleanly.
+    pty.send_sigint();
     assert!(
         wait_for_screen_text(&pty, 40, 120, "again to exit", Duration::from_secs(5)),
         "expected Ctrl+C exit arm prompt:\n{}",
         pty_screen_text(&pty.output(), 40, 120)
     );
+    std::thread::sleep(Duration::from_millis(250));
     pty.send_sigint();
     let (status, _) = pty.finish(Duration::from_secs(5));
     assert!(status.success());
@@ -4855,15 +4850,11 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
         .unwrap();
     pty.write(b"/mode full-auto\r");
     assert!(
-        wait_for_screen_text(
-            &pty,
-            28,
-            120,
-            "Ready for follow-up · mock",
-            Duration::from_secs(10)
-        ),
+        pty.wait_for_screen(Duration::from_secs(10), |screen| {
+            screen.contains("mode:  Ask") && screen.contains("Ready for follow-up · mock")
+        }),
         "TUI must preserve newer v7 Ask snapshot over v6 FullAuto receipt:\n{}",
-        pty_screen_text(&pty.output(), 28, 120)
+        pty.screen().frame_dump()
     );
     pty.write(b"/mode auto-edit\r");
     assert!(

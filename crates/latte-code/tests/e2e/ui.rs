@@ -1200,3 +1200,291 @@ fn vt100_markdown_tables_code_cards_and_tool_phase_folding() {
     );
     provider.assert_consumed();
 }
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn vt100_mouse_tabs_split_drag_diff_hunks_and_streaming_markdown() {
+    const F3: &[u8] = b"\x1bOR";
+    const SHIFT_TAB: &[u8] = b"\x1b[Z";
+    const ALT_UP: &[u8] = b"\x1b[1;3A";
+    const ALT_DOWN: &[u8] = b"\x1b[1;3B";
+    const ALT_LEFT: &[u8] = b"\x1b[1;3D";
+    const ALT_RIGHT: &[u8] = b"\x1b[1;3C";
+    const CTRL_RIGHT: &[u8] = b"\x1b[1;5C";
+
+    let scenario = Scenario::new();
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(scenario.root())
+            .env("GIT_AUTHOR_NAME", "Latte Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Latte Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("spawn git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    std::fs::create_dir_all(scenario.root().join("src/nested")).expect("create src/nested");
+    std::fs::create_dir_all(scenario.root().join("assets")).expect("create assets");
+    std::fs::write(
+        scenario.root().join("README.md"),
+        "# Latte\n\n> quote line\n\n- list with [link](https://example.com), **bold**, *italic*, `code`\n\n---\nold summary line\nkeep context line\n",
+    )
+    .expect("write README.md");
+    std::fs::write(
+        scenario.root().join("src/lib.rs"),
+        "// sample rust file\npub struct Answer(pub u32);\npub fn answer() -> Answer {\n\tlet label = \"ok\";\n\tlet _ = label;\n\tAnswer(42)\n}\n",
+    )
+    .expect("write src/lib.rs");
+    std::fs::write(
+        scenario.root().join("src/nested/deep.rs"),
+        "pub const DEEP: u32 = 7;\n",
+    )
+    .expect("write src/nested/deep.rs");
+    std::fs::write(scenario.root().join("removed.txt"), "gone soon\n").expect("write removed.txt");
+    std::fs::write(scenario.root().join("old.txt"), "rename source\n").expect("write old.txt");
+    run_git(&[
+        "add",
+        "README.md",
+        "src/lib.rs",
+        "src/nested/deep.rs",
+        "removed.txt",
+        "old.txt",
+    ]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    // Produce Modified (with @@ hunk), Staged Added, Deleted, Renamed, and Untracked binary changes.
+    std::fs::write(
+        scenario.root().join("README.md"),
+        "# Latte\n\n> quote line\n\n- list with [link](https://example.com), **bold**, *italic*, `code`\n\n---\nnew summary line with horizontal overflow content for diff panning\nkeep context line\n",
+    )
+    .expect("modify README.md");
+    std::fs::write(scenario.root().join("staged.txt"), "newly staged\n").expect("write staged.txt");
+    run_git(&["add", "staged.txt"]);
+    std::fs::remove_file(scenario.root().join("removed.txt")).expect("remove removed.txt");
+    run_git(&["mv", "old.txt", "renamed.txt"]);
+    std::fs::write(
+        scenario.root().join("assets/bin.dat"),
+        [0_u8, 1, 2, 3, 255, 254, 0, 42],
+    )
+    .expect("write binary file");
+
+    let write_args = serde_json::json!({
+        "path": "notes.txt",
+        "content": "before edit\n",
+        "create_intent": true
+    });
+    let edit_args = serde_json::json!({
+        "path": "notes.txt",
+        "before": "before edit",
+        "after": "after edit"
+    });
+    let proc_args = serde_json::json!({
+        "argv": ["/bin/echo", "ok"],
+        "cwd": ".",
+        "env": {},
+        "timeout_ms": 5000,
+        "grace_ms": 50,
+        "stdout_cap": 1024,
+        "stderr_cap": 1024
+    });
+
+    let provider = ScriptedProvider::start([
+        ProviderReply::tool_call("w-1", "write_file", &write_args),
+        ProviderReply::tool_call("e-1", "edit_file", &edit_args),
+        ProviderReply::tool_call("p-1", "process", &proc_args),
+        ProviderReply::raw(
+            200,
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"## Streamed Summary\\n\\n\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"| File | Status | Notes |\\n| --- | --- | --- |\\n| `notes.txt` | ok | 中文宽度自适应表格测试 |\\n\\nUpdated `notes.txt` with **streaming** Markdown:\\n\\n```rust\\n// done\\nlet v = 1;\\n```\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes()
+            .to_vec(),
+        ),
+    ]);
+    scenario.write_config_with_provider_fields(
+        provider.endpoint(),
+        r#"["/usr/bin/true"]"#,
+        ".latte/latte-code.db",
+        ",streaming:true",
+    );
+
+    let mut command = scenario.command(&["tui"]);
+    command
+        .env("TEST_OPENAI_KEY", "mouse-e2e-secret")
+        .env("LATTE_TUI_MOUSE_CAPTURE", "1");
+    let mut pty = PtySession::spawn_with_size(command, 36, 130);
+
+    assert!(pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+        screen.row(0).contains("Overview")
+            && screen.row(0).contains("Files")
+            && screen.row(0).contains("Diff")
+            && screen.contains("README.md")
+    }));
+
+    // Switch to Full-auto so write_file + edit_file + process execute and fold into a cluster.
+    pty.write(SHIFT_TAB);
+    assert!(pty.wait_for_screen_text("Auto-edit", Duration::from_secs(5)));
+    pty.write(SHIFT_TAB);
+    assert!(pty.wait_for_screen_text("Full-auto", Duration::from_secs(5)));
+
+    pty.write(b"Update notes and run echo\r");
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(10), |screen| {
+            screen.contains("Streamed Summary")
+                && screen.contains("Ready for follow-up")
+                && screen.contains("▸ ")
+                && screen.contains("Ctrl+O details")
+        }),
+        "streaming Markdown + Full-auto tool cluster did not settle:\n{}",
+        pty.screen().frame_dump()
+    );
+
+    // Click an entry in Overview CHANGES to jump straight into Diff tab.
+    let (readme_change_row, readme_change_col) = pty
+        .screen()
+        .find("README.md")
+        .expect("README.md in Overview CHANGES");
+    pty.click(readme_change_col, readme_change_row);
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.contains("-old summary") || screen.contains("+new summary")
+        }),
+        "clicking README.md in Overview CHANGES did not open its Diff:\n{}",
+        pty.screen().frame_dump()
+    );
+    // Pan Diff horizontally and cycle across modified, staged, deleted, renamed, and binary diffs.
+    pty.write(ALT_RIGHT);
+    pty.write(ALT_LEFT);
+    for _ in 0..4 {
+        pty.write(ALT_DOWN);
+    }
+    pty.write(ALT_UP);
+
+    // Click the `Files` tab via SGR 1006 mouse input; lazily expand depth-2 `nested/`, preview
+    // `src/lib.rs`, `README.md` (Markdown highlights), and `assets/bin.dat` (unsupported binary).
+    let (_, files_col) = pty.screen().find("Files").expect("Files tab coordinates");
+    pty.click(files_col, 0);
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.contains("assets") && screen.contains("src") && screen.contains("README.md")
+        }),
+        "clicking Files tab did not open file tree:\n{}",
+        pty.screen().frame_dump()
+    );
+    // Click `nested` to trigger lazy `LensWorker::expand_directory` (depth >= 2).
+    if let Some((nested_row, nested_col)) = pty.screen().find("nested") {
+        pty.click(nested_col, nested_row);
+        assert!(
+            pty.wait_for_screen(Duration::from_secs(5), |screen| screen.contains("deep.rs")),
+            "clicking nested/ did not lazily load deep.rs via expand_directory:\n{}",
+            pty.screen().frame_dump()
+        );
+    }
+    // Click `lib.rs` to preview syntax-highlighted Rust code, scroll & pan, then click `← Files`.
+    if let Some((lib_row, lib_col)) = pty.screen().find("lib.rs") {
+        pty.click(lib_col, lib_row);
+        assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.contains("← Files") && screen.contains("Answer(42)")
+        }));
+        pty.scroll_down(files_col, 10);
+        pty.scroll_up(files_col, 10);
+        pty.write(ALT_RIGHT);
+        assert!(pty.wait_for_screen_text("col +6", Duration::from_secs(5)));
+        let (back_row, back_col) = pty.screen().find("← Files").expect("← Files breadcrumb");
+        pty.click(back_col, back_row);
+        assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            !screen.contains("← Files") && screen.contains("README.md")
+        }));
+    }
+    // Click `README.md` to exercise Markdown preview highlights, then return via Alt+Left.
+    if let Some((md_row, md_col)) = pty.screen().find("README.md") {
+        pty.click(md_col, md_row);
+        assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.contains("← Files") && screen.contains("quote line")
+        }));
+        pty.write(ALT_LEFT);
+        assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            !screen.contains("← Files") && screen.contains("bin.dat")
+        }));
+    }
+    // Click `bin.dat` to exercise unsupported binary preview handling, then return.
+    if let Some((bin_row, bin_col)) = pty.screen().find("bin.dat") {
+        pty.click(bin_col, bin_row);
+        assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.contains("← Files")
+        }));
+        pty.write(ALT_LEFT);
+        assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            !screen.contains("← Files") && screen.contains("README.md")
+        }));
+    }
+    // Scroll transcript pane via mouse wheel.
+    pty.scroll_up(10, 10);
+    pty.scroll_down(10, 10);
+
+    // Drag the vertical divider left via mouse drag, narrow via Ctrl+Right, then click `×`.
+    let before_div_col = u16::try_from(
+        pty.screen()
+            .row(2)
+            .chars()
+            .position(|ch| ch == '│')
+            .expect("vertical pane divider"),
+    )
+    .expect("divider col fits u16");
+    pty.drag(before_div_col, 6, before_div_col.saturating_sub(6), 6);
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen
+                .row(2)
+                .chars()
+                .position(|ch| ch == '│')
+                .is_some_and(|col| col < usize::from(before_div_col))
+        }),
+        "mouse drag did not widen right workspace pane:\n{}",
+        pty.screen().frame_dump()
+    );
+    pty.write(CTRL_RIGHT);
+    let (_, close_col) = pty.screen().find("×").expect("close button coordinates");
+    pty.click(close_col, 0);
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.row(0).contains("F3 Panel") && !screen.row(0).contains("Overview")
+        }),
+        "clicking × did not collapse right workspace pane:\n{}",
+        pty.screen().frame_dump()
+    );
+    pty.write(F3);
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+        screen.row(0).contains("Overview")
+    }));
+    // Narrow resize exercises compact Markdown table column shrinking and non-split composer.
+    pty.resize(24, 54);
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+        screen.size() == (24, 54) && screen.contains("let v = 1;")
+    }));
+
+    // Exit cleanly and assert full paired DEC (including mouse capture) + Kitty restoration.
+    pty.write(F10);
+    let report = pty.finish_report(Duration::from_secs(5));
+    assert!(report.status.success());
+    assert!(report.cleanup.process_group_reaped);
+    assert!(
+        report.modes.restored,
+        "terminal modes (including mouse capture) leaked on exit: {:?}",
+        report.modes
+    );
+    assert!(report.modes.disabled_private_modes.contains(&1049));
+    assert!(report.modes.disabled_private_modes.contains(&1000));
+    assert!(report.modes.disabled_private_modes.contains(&1006));
+    assert!(report.modes.disabled_private_modes.contains(&2004));
+    provider.assert_consumed();
+}

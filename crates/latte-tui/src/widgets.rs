@@ -2080,4 +2080,203 @@ cargo run -p latte-code -- tui\n\
             let _ = status.color();
         }
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn markdown_wells_and_tool_helpers_cover_boundary_paths() {
+        // Zero-width and empty/streaming/narrow-table/long-token Markdown edge cases.
+        assert!(!render_markdown_lines("hello", 0).is_empty());
+        assert!(render_markdown_lines("   \n\n  ", 40).is_empty());
+        let tricky = concat!(
+            "#### Deep Heading\n\n",
+            "***\n___\n\n",
+            "* Star item with `unclosed code and **unclosed bold and *unclosed italic\n",
+            "+ Plus item with superlongunbreakableidentifierwithoutspaces1234567890\n",
+            "12) Paren numbered item\n\n",
+            "| ColA | ColB | ColC |\n",
+            "| --- | --- | --- |\n",
+            "| `very_long_cell_one` | **very_long_cell_two** | 中英文很长单元格 |\n",
+            "| ragged |\n\n",
+            "| not a table |\n",
+            "| missing separator |\n\n",
+            "```rust\n",
+            "```\n\n",
+            "```rust\n",
+            "// comment line\n",
+            "\tlet long_indented_value = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\";\n",
+            "        deeply_indented_when_width_is_very_small_token_here\n",
+            "```",
+            "\n\n```sh\n# streaming unclosed fence\necho hi"
+        );
+        let narrow_lines = render_markdown_lines(tricky, 26);
+        let narrow_text = narrow_lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(narrow_text.contains("Deep Heading"));
+        assert!(narrow_text.contains("• Star item"));
+        assert!(narrow_text.contains("12) Paren numbered"));
+        assert!(narrow_text.contains('╭'));
+        assert!(narrow_text.contains("not a table"));
+        assert!(narrow_text.contains("// comment line"));
+        assert!(narrow_text.contains("echo hi"));
+
+        // Tool label cleaning & cluster summary singular/plural branches.
+        assert_eq!(
+            clean_tool_label_and_summary("process", "Run shell command: ls -la (cwd: .)"),
+            ("Bash".into(), "ls -la".into())
+        );
+        assert_eq!(
+            clean_tool_label_and_summary("read_file", "Read src/lib.rs"),
+            ("Read".into(), "src/lib.rs".into())
+        );
+        assert_eq!(
+            clean_tool_label_and_summary(
+                "read_project_manifest",
+                "Run read_project_manifest invocation"
+            ),
+            ("Read manifest".into(), String::new())
+        );
+        assert_eq!(
+            clean_tool_label_and_summary("edit_file", "src/lib.rs"),
+            ("Edit".into(), "src/lib.rs".into())
+        );
+        assert_eq!(
+            clean_tool_label_and_summary("write_file", "new.txt"),
+            ("Write".into(), "new.txt".into())
+        );
+        assert_eq!(
+            clean_tool_label_and_summary("list_directory", "crates"),
+            ("List".into(), "crates".into())
+        );
+        assert_eq!(
+            clean_tool_label_and_summary("search_files", "needle"),
+            ("Search".into(), "needle".into())
+        );
+        assert_eq!(
+            clean_tool_label_and_summary("custom_tool", "  "),
+            ("custom_tool".into(), String::new())
+        );
+        assert_eq!(summarize_tool_cluster(&[]), "Worked");
+        assert_eq!(
+            summarize_tool_cluster(&["process", "read_file", "edit_file", "search", "git_diff"]),
+            "Edited 1 file · ran 1 command · read 1 file · searched workspace · 1 tool step"
+        );
+        assert_eq!(
+            summarize_tool_cluster(&[
+                "process",
+                "process",
+                "read_file",
+                "read_project_manifest",
+                "write_file",
+                "edit_file",
+                "list_directory",
+                "search",
+                "search",
+                "git_diff",
+                "git_status"
+            ]),
+            "Edited 2 files · ran 2 commands · read 3 files · 2 searches · 2 tool steps"
+        );
+
+        // Code well & diff well & tab bar boundary rendering (zero area, empty, unsupported, meta, h_scroll).
+        let mut term = Terminal::new(TestBackend::new(24, 6)).unwrap();
+        let unsupported = ViewerFilePreview {
+            path: "bin.dat".into(),
+            lines: Vec::new(),
+            highlights: Vec::new(),
+            truncated: false,
+            show_line_numbers: false,
+            unsupported_reason: Some("binary preview unavailable".into()),
+        };
+        let empty_preview = ViewerFilePreview {
+            path: "empty.txt".into(),
+            lines: Vec::new(),
+            highlights: Vec::new(),
+            truncated: false,
+            show_line_numbers: false,
+            unsupported_reason: None,
+        };
+        let plain_preview = ViewerFilePreview {
+            path: "plain.txt".into(),
+            lines: vec!["\tabcdefghijklmnopqrstuvwxyz".into()],
+            highlights: vec![vec![
+                ViewerHighlightSpan {
+                    start: 2,
+                    end: 5,
+                    kind: ViewerHighlightKind::String,
+                },
+                ViewerHighlightSpan {
+                    start: 100,
+                    end: 120,
+                    kind: ViewerHighlightKind::Number,
+                },
+            ]],
+            truncated: false,
+            show_line_numbers: false,
+            unsupported_reason: None,
+        };
+        let empty_diff = ViewerFileDiff {
+            path: "clean.rs".into(),
+            status: None,
+            lines: Vec::new(),
+            added: 0,
+            deleted: 0,
+        };
+        let meta_diff = ViewerFileDiff {
+            path: "meta.rs".into(),
+            status: Some(ViewerGitStatus::Renamed),
+            lines: vec![
+                ViewerDiffLine {
+                    text: "diff --git a/old.rs b/meta.rs".into(),
+                    kind: ViewerDiffLineKind::Metadata,
+                    old_line: None,
+                    new_line: None,
+                },
+                ViewerDiffLine {
+                    text: String::new(),
+                    kind: ViewerDiffLineKind::Context,
+                    old_line: None,
+                    new_line: None,
+                },
+            ],
+            added: 0,
+            deleted: 0,
+        };
+        term.draw(|f| {
+            let zero = Rect::new(0, 0, 0, 0);
+            let _ = render_tab_bar(f, zero, &[], false, palette::PANE);
+            render_code_well(f, zero, &unsupported, 0, 0);
+            render_diff_well(f, zero, &empty_diff, 0, 0);
+            let _ = render_tab_bar(
+                f,
+                Rect::new(0, 0, 12, 1),
+                &[
+                    TabItem {
+                        label: "Overview",
+                        badge: None,
+                        active: true,
+                    },
+                    TabItem {
+                        label: "VeryLongTabName",
+                        badge: Some(99),
+                        active: false,
+                    },
+                ],
+                false,
+                palette::PANE,
+            );
+            render_code_well(f, Rect::new(0, 1, 24, 1), &unsupported, 0, 0);
+            render_code_well(f, Rect::new(0, 2, 24, 1), &empty_preview, 0, 0);
+            render_code_well(f, Rect::new(0, 3, 24, 1), &plain_preview, 0, 4);
+            render_diff_well(f, Rect::new(0, 4, 24, 1), &empty_diff, 0, 0);
+            render_diff_well(f, Rect::new(0, 5, 24, 1), &meta_diff, 0, 4);
+        })
+        .unwrap();
+        let rendered = buffer_text(&term);
+        assert!(rendered.contains("binary preview"));
+        assert!(rendered.contains("(empty file)"));
+        assert!(rendered.contains("No uncommitted"));
+    }
 }

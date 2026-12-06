@@ -826,6 +826,32 @@ impl PtySession {
             .expect("write bracketed paste to test PTY");
     }
 
+    #[allow(dead_code)]
+    pub fn click(&mut self, col: u16, row: u16) {
+        self.inner.click(col, row).expect("send mouse click to PTY");
+    }
+
+    #[allow(dead_code)]
+    pub fn drag(&mut self, start_col: u16, start_row: u16, end_col: u16, end_row: u16) {
+        self.inner
+            .drag(start_col, start_row, end_col, end_row)
+            .expect("send mouse drag to PTY");
+    }
+
+    #[allow(dead_code)]
+    pub fn scroll_up(&mut self, col: u16, row: u16) {
+        self.inner
+            .scroll_up(col, row)
+            .expect("send mouse scroll up to PTY");
+    }
+
+    #[allow(dead_code)]
+    pub fn scroll_down(&mut self, col: u16, row: u16) {
+        self.inner
+            .scroll_down(col, row)
+            .expect("send mouse scroll down to PTY");
+    }
+
     pub fn resize(&mut self, rows: u16, columns: u16) {
         self.inner
             .resize(rows, columns)
