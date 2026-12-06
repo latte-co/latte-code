@@ -2049,10 +2049,13 @@ fn decode_anthropic_message(wire: AnthropicWireMessage) -> Result<ProviderRespon
                 if !thought.is_empty() {
                     reasoning_parts.push(thought.clone());
                 }
-                thinking_blocks.push(ThinkingBlock::Thinking {
-                    thinking: thought,
-                    signature: block.signature.filter(|sig| !sig.is_empty()),
-                });
+                let signature = block.signature.filter(|sig| !sig.is_empty());
+                if !thought.is_empty() || signature.is_some() {
+                    thinking_blocks.push(ThinkingBlock::Thinking {
+                        thinking: thought,
+                        signature,
+                    });
+                }
             }
             "redacted_thinking" => {
                 if let Some(data) = block.data.filter(|d| !d.is_empty()) {
@@ -2078,6 +2081,19 @@ fn decode_anthropic_message(wire: AnthropicWireMessage) -> Result<ProviderRespon
         }
     }
     validate_tool_calls(&tool_calls)?;
+    // Anthropic-compatible gateways (e.g. seed-evolving) may emit purely unsigned
+    // `thinking` blocks. Keep `reasoning_content` for display while omitting
+    // unsigned-only blocks from `thinking_blocks` so Round 2 replay succeeds,
+    // yet preserve mixed signed+unsigned blocks so integrity checks fail closed.
+    let has_signed_thinking = thinking_blocks.iter().any(|block| match block {
+        ThinkingBlock::Thinking { signature, .. } => {
+            signature.as_deref().is_some_and(|sig| !sig.is_empty())
+        }
+        ThinkingBlock::RedactedThinking { .. } => true,
+    });
+    if !has_signed_thinking {
+        thinking_blocks.clear();
+    }
     let provider_state = build_anthropic_provider_state(&reasoning_parts, &thinking_blocks);
     Ok(ProviderResponse {
         message: (!text.is_empty()).then_some(text),
@@ -2152,10 +2168,13 @@ async fn parse_anthropic_sse(
                 if !thinking.is_empty() {
                     reasoning_parts.push(thinking.clone());
                 }
-                thinking_blocks.push(ThinkingBlock::Thinking {
-                    thinking,
-                    signature: (!signature.is_empty()).then_some(signature),
-                });
+                let sig = (!signature.is_empty()).then_some(signature);
+                if !thinking.is_empty() || sig.is_some() {
+                    thinking_blocks.push(ThinkingBlock::Thinking {
+                        thinking,
+                        signature: sig,
+                    });
+                }
             }
             AnthropicStreamBlock::RedactedThinking { data } => {
                 if !data.is_empty() {
@@ -2184,6 +2203,19 @@ async fn parse_anthropic_sse(
         }
     }
     validate_tool_calls(&tool_calls)?;
+    // Anthropic-compatible gateways (e.g. seed-evolving) may emit purely unsigned
+    // `thinking` blocks. Keep `reasoning_content` for display while omitting
+    // unsigned-only blocks from `thinking_blocks` so Round 2 replay succeeds,
+    // yet preserve mixed signed+unsigned blocks so integrity checks fail closed.
+    let has_signed_thinking = thinking_blocks.iter().any(|block| match block {
+        ThinkingBlock::Thinking { signature, .. } => {
+            signature.as_deref().is_some_and(|sig| !sig.is_empty())
+        }
+        ThinkingBlock::RedactedThinking { .. } => true,
+    });
+    if !has_signed_thinking {
+        thinking_blocks.clear();
+    }
     let provider_state = build_anthropic_provider_state(&reasoning_parts, &thinking_blocks);
     Ok(ProviderResponse {
         message: (!text.is_empty()).then_some(text),
@@ -5432,6 +5464,140 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn anthropic_unsigned_thinking_gateway_blocks_preserve_reasoning_without_failing_round2_replay()
+     {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // Regression test: Anthropic-compatible gateways (e.g. seed-evolving) may emit
+        // unsigned `thinking` blocks without a `signature` field. They must still populate
+        // `reasoning_content` while leaving `thinking_blocks` absent so Round 2 tool
+        // continuation does not trip the signed-thinking redaction guard.
+        let wire: AnthropicWireMessage = serde_json::from_value(serde_json::json!({
+            "content": [
+                { "type": "thinking", "thinking": "Inspect repository state first." },
+                { "type": "tool_use", "id": "call_u1", "name": "Read", "input": { "file_path": "README.md" } }
+            ],
+            "stop_reason": "tool_use",
+            "usage": { "input_tokens": 10, "output_tokens": 20 }
+        }))
+        .expect("deserialize unsigned wire message");
+        let parsed_json = decode_anthropic_message(wire).expect("decode unsigned json thinking");
+        let json_state = parsed_json
+            .provider_state
+            .as_ref()
+            .expect("reasoning_content should be preserved in provider_state");
+        assert_eq!(
+            json_state.get("reasoning_content").and_then(Value::as_str),
+            Some("Inspect repository state first.")
+        );
+        assert!(json_state.get("thinking_blocks").is_none());
+        assert_eq!(parsed_json.tool_calls.len(), 1);
+
+        // Also test SSE streaming path via a mock Anthropic-compatible HTTP server.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sse_body = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Streamed reasoning\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_u2\",\"name\":\"Read\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"a.txt\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":12}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let sse_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(sse_resp.as_bytes());
+            }
+        });
+
+        let prov = AnthropicProvider::new(
+            format!("http://{addr}/v1/messages"),
+            "claude-sonnet",
+            "k",
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_reasoning_effort(Some("high".into()));
+
+        let parsed_sse = prov
+            .complete(
+                ProviderRequest {
+                    session_ref: "s".into(),
+                    tools: vec![],
+                    messages: vec![Message::User {
+                        content: "inspect readme".into(),
+                    }],
+                },
+                ProviderContext {
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    cancellation: latte_engine::CancellationToken::new(),
+                    events: None,
+                },
+            )
+            .await
+            .expect("parse unsigned sse thinking");
+        let sse_state = parsed_sse
+            .provider_state
+            .as_ref()
+            .expect("sse reasoning_content should be preserved");
+        assert_eq!(
+            sse_state.get("reasoning_content").and_then(Value::as_str),
+            Some("Streamed reasoning")
+        );
+        assert!(sse_state.get("thinking_blocks").is_none());
+
+        let (payload, _) = build_anthropic_payload(
+            &prov,
+            &ProviderRequest {
+                session_ref: "s".into(),
+                tools: vec![],
+                messages: vec![
+                    Message::User {
+                        content: "inspect readme".into(),
+                    },
+                    Message::Assistant {
+                        content: parsed_sse.message,
+                        reasoning_content: sse_state
+                            .get("reasoning_content")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        thinking_blocks: vec![],
+                        tool_calls: parsed_sse.tool_calls,
+                    },
+                    Message::Tool {
+                        tool_call_id: "call_u2".into(),
+                        name: Some("Read".into()),
+                        content: "contents".into(),
+                    },
+                ],
+            },
+        )
+        .expect("round 2 continuation with unsigned gateway thinking must succeed");
+        assert!(payload.get("messages").is_some());
     }
 
     #[tokio::test]
