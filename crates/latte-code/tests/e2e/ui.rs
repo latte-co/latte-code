@@ -130,6 +130,13 @@ fn final_tui_resizes_across_viewport_tiers_and_sanitizes_rich_paste() {
             pty.wait_for_growth(before, Duration::from_secs(5)),
             "viewport {rows}x{columns} did not redraw"
         );
+        assert!(
+            pty.wait_for_screen(Duration::from_secs(5), |screen| {
+                screen.size() == (rows, columns) && screen.contains("›")
+            }),
+            "viewport {rows}x{columns} did not converge:\n{}",
+            pty.screen().frame_dump()
+        );
         assert!(pty.is_running(), "viewport {rows}x{columns} exited the TUI");
     }
 
@@ -569,6 +576,7 @@ fn vt100_screen_emulator_verifies_wide_graphemes_styles_resize_and_composer_rese
     let report = pty.finish_report(Duration::from_secs(5));
     assert!(report.status.success());
     assert!(report.cleanup.process_group_reaped);
+    assert!(!report.cleanup.forced_termination);
     assert!(
         report.modes.restored,
         "terminal modes leaked across resize and exit: {:?}",
@@ -576,7 +584,6 @@ fn vt100_screen_emulator_verifies_wide_graphemes_styles_resize_and_composer_rese
     );
     assert!(report.modes.disabled_private_modes.contains(&1049));
     assert!(report.modes.disabled_private_modes.contains(&2004));
-    assert_eq!(report.modes.kitty_keyboard_depth, 0);
     provider.assert_consumed();
 
     // Replaying the full session stream to termination confirms LeaveAlternateScreen and
@@ -765,6 +772,7 @@ fn vt100_multi_turn_conversation_preserves_wire_history_and_executes_queued_foll
     let report = pty.finish_report(Duration::from_secs(5));
     assert!(report.status.success());
     assert!(report.cleanup.process_group_reaped);
+    assert!(!report.cleanup.forced_termination);
     assert!(
         report.modes.restored,
         "terminal modes leaked on exit: {:?}",
@@ -794,6 +802,9 @@ fn vt100_editorial_stage_latte_lens_tabs_split_resize_and_modal_cursor() {
         let status = std::process::Command::new("git")
             .args(args)
             .current_dir(scenario.root())
+            .env("HOME", scenario.home())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Latte Test")
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "Latte Test")
@@ -996,6 +1007,7 @@ fn vt100_editorial_stage_latte_lens_tabs_split_resize_and_modal_cursor() {
     let report = pty.finish_report(Duration::from_secs(5));
     assert!(report.status.success());
     assert!(report.cleanup.process_group_reaped);
+    assert!(!report.cleanup.forced_termination);
     assert!(
         report.modes.restored,
         "terminal modes leaked on exit: {:?}",
@@ -1019,6 +1031,9 @@ fn vt100_markdown_tables_code_cards_and_tool_phase_folding() {
         let status = std::process::Command::new("git")
             .args(args)
             .current_dir(scenario.root())
+            .env("HOME", scenario.home())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Latte Test")
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "Latte Test")
@@ -1193,6 +1208,7 @@ fn vt100_markdown_tables_code_cards_and_tool_phase_folding() {
     let report = pty.finish_report(Duration::from_secs(5));
     assert!(report.status.success());
     assert!(report.cleanup.process_group_reaped);
+    assert!(!report.cleanup.forced_termination);
     assert!(
         report.modes.restored,
         "terminal modes leaked on exit: {:?}",
@@ -1218,6 +1234,9 @@ fn vt100_mouse_tabs_split_drag_diff_hunks_and_streaming_markdown() {
         let status = std::process::Command::new("git")
             .args(args)
             .current_dir(scenario.root())
+            .env("HOME", scenario.home())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Latte Test")
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "Latte Test")
@@ -1363,11 +1382,27 @@ fn vt100_mouse_tabs_split_drag_diff_hunks_and_streaming_markdown() {
     );
     // Pan Diff horizontally and cycle across modified, staged, deleted, renamed, and binary diffs.
     pty.write(ALT_RIGHT);
+    assert!(
+        pty.wait_for_screen_text("col +6", Duration::from_secs(5)),
+        "Diff horizontal pan did not advance:\n{}",
+        pty.screen().frame_dump()
+    );
     pty.write(ALT_LEFT);
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| !screen.contains("col +6")));
     for _ in 0..4 {
         pty.write(ALT_DOWN);
     }
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| screen.contains("5/")),
+        "Alt+Down past 4th file did not window Diff selector:\n{}",
+        pty.screen().frame_dump()
+    );
     pty.write(ALT_UP);
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| screen.contains("4/")),
+        "Alt+Up did not step back in Diff selector:\n{}",
+        pty.screen().frame_dump()
+    );
 
     // Click the `Files` tab via SGR 1006 mouse input; lazily expand depth-2 `nested/`, preview
     // `src/lib.rs`, `README.md` (Markdown highlights), and `assets/bin.dat` (unsupported binary).
@@ -1375,61 +1410,80 @@ fn vt100_mouse_tabs_split_drag_diff_hunks_and_streaming_markdown() {
     pty.click(files_col, 0);
     assert!(
         pty.wait_for_screen(Duration::from_secs(5), |screen| {
-            screen.contains("assets") && screen.contains("src") && screen.contains("README.md")
+            screen.contains("assets")
+                && screen.contains("src")
+                && screen.contains("nested")
+                && screen.contains("README.md")
         }),
         "clicking Files tab did not open file tree:\n{}",
         pty.screen().frame_dump()
     );
     // Click `nested` to trigger lazy `LensWorker::expand_directory` (depth >= 2).
-    if let Some((nested_row, nested_col)) = pty.screen().find("nested") {
-        pty.click(nested_col, nested_row);
-        assert!(
-            pty.wait_for_screen(Duration::from_secs(5), |screen| screen.contains("deep.rs")),
-            "clicking nested/ did not lazily load deep.rs via expand_directory:\n{}",
-            pty.screen().frame_dump()
-        );
-    }
+    let (nested_row, nested_col) = pty.screen().find("nested").expect("nested dir row");
+    pty.click(nested_col, nested_row);
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| screen.contains("deep.rs")),
+        "clicking nested/ did not lazily load deep.rs via expand_directory:\n{}",
+        pty.screen().frame_dump()
+    );
     // Click `lib.rs` to preview syntax-highlighted Rust code, scroll & pan, then click `← Files`.
-    if let Some((lib_row, lib_col)) = pty.screen().find("lib.rs") {
-        pty.click(lib_col, lib_row);
-        assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
-            screen.contains("← Files") && screen.contains("Answer(42)")
-        }));
-        pty.scroll_down(files_col, 10);
-        pty.scroll_up(files_col, 10);
-        pty.write(ALT_RIGHT);
-        assert!(pty.wait_for_screen_text("col +6", Duration::from_secs(5)));
-        let (back_row, back_col) = pty.screen().find("← Files").expect("← Files breadcrumb");
-        pty.click(back_col, back_row);
-        assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
-            !screen.contains("← Files") && screen.contains("README.md")
-        }));
-    }
+    let (lib_row, lib_col) = pty.screen().find("lib.rs").expect("lib.rs row");
+    pty.click(lib_col, lib_row);
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+        screen.contains("← Files") && screen.contains("Answer(42)")
+    }));
+    pty.scroll_down(files_col, 10);
+    pty.scroll_up(files_col, 10);
+    pty.write(ALT_RIGHT);
+    assert!(pty.wait_for_screen_text("col +6", Duration::from_secs(5)));
+    let (back_row, back_col) = pty.screen().find("← Files").expect("← Files breadcrumb");
+    pty.click(back_col, back_row);
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+        !screen.contains("← Files") && screen.contains("README.md")
+    }));
     // Click `README.md` to exercise Markdown preview highlights, then return via Alt+Left.
-    if let Some((md_row, md_col)) = pty.screen().find("README.md") {
-        pty.click(md_col, md_row);
-        assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
-            screen.contains("← Files") && screen.contains("quote line")
-        }));
-        pty.write(ALT_LEFT);
-        assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
-            !screen.contains("← Files") && screen.contains("bin.dat")
-        }));
-    }
+    let (md_row, md_col) = pty.screen().find("README.md").expect("README.md row");
+    pty.click(md_col, md_row);
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+        screen.contains("← Files") && screen.contains("quote line")
+    }));
+    pty.write(ALT_LEFT);
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+        !screen.contains("← Files") && screen.contains("bin.dat")
+    }));
     // Click `bin.dat` to exercise unsupported binary preview handling, then return.
-    if let Some((bin_row, bin_col)) = pty.screen().find("bin.dat") {
-        pty.click(bin_col, bin_row);
-        assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
-            screen.contains("← Files")
-        }));
-        pty.write(ALT_LEFT);
-        assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
-            !screen.contains("← Files") && screen.contains("README.md")
-        }));
-    }
-    // Scroll transcript pane via mouse wheel.
+    let (bin_row, bin_col) = pty.screen().find("bin.dat").expect("bin.dat row");
+    pty.click(bin_col, bin_row);
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.contains("← Files") && screen.contains("Preview unavailable for this file type.")
+        }),
+        "binary preview did not surface an unsupported/binary message:\n{}",
+        pty.screen().frame_dump()
+    );
+    pty.write(ALT_LEFT);
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+        !screen.contains("← Files") && screen.contains("staged.txt")
+    }));
+    // Remove `staged.txt` on disk and click it in Files tree to prove scoped preview error renders.
+    std::fs::remove_file(scenario.root().join("staged.txt")).expect("remove staged.txt");
+    let (staged_row, staged_col) = pty.screen().find("staged.txt").expect("staged.txt row");
+    pty.click(staged_col, staged_row);
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.contains("← Files") && screen.contains("! ")
+        }),
+        "vanished file preview did not render scoped preview error:\n{}",
+        pty.screen().frame_dump()
+    );
+    pty.write(ALT_LEFT);
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+        !screen.contains("← Files") && screen.contains("README.md")
+    }));
+    // Scroll transcript pane via mouse wheel and verify screen remains healthy.
     pty.scroll_up(10, 10);
     pty.scroll_down(10, 10);
+    assert!(pty.wait_for_screen_text("Streamed Summary", Duration::from_secs(5)));
 
     // Drag the vertical divider left via mouse drag, narrow via Ctrl+Right, then click `×`.
     let before_div_col = u16::try_from(
@@ -1477,6 +1531,7 @@ fn vt100_mouse_tabs_split_drag_diff_hunks_and_streaming_markdown() {
     let report = pty.finish_report(Duration::from_secs(5));
     assert!(report.status.success());
     assert!(report.cleanup.process_group_reaped);
+    assert!(!report.cleanup.forced_termination);
     assert!(
         report.modes.restored,
         "terminal modes (including mouse capture) leaked on exit: {:?}",

@@ -862,6 +862,11 @@ impl PtySession {
         self.inner.screen()
     }
 
+    #[allow(dead_code)]
+    pub fn export_screen(&self) -> PtyScreen {
+        self.inner.export_screen()
+    }
+
     pub fn wait_for_screen(
         &self,
         timeout: Duration,

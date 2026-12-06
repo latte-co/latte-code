@@ -1802,34 +1802,26 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                     }
                 }
                 SessionUiAction::ViewerRefresh { request_id } => {
-                    let worker = lens_worker.clone();
                     let feedback = feedback_tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let update = worker.refresh(request_id);
+                    lens_worker.dispatch_refresh(request_id, move |update| {
                         let _ = feedback.send(SessionUiFeedback::viewer_update(update));
                     });
                 }
                 SessionUiAction::ViewerExpandDir { refresh_gen, path } => {
-                    let worker = lens_worker.clone();
                     let feedback = feedback_tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let update = worker.expand_directory(refresh_gen, &path);
+                    lens_worker.dispatch_expand_dir(refresh_gen, path, move |update| {
                         let _ = feedback.send(SessionUiFeedback::viewer_update(update));
                     });
                 }
                 SessionUiAction::ViewerLoadPreview { request_id, path } => {
-                    let worker = lens_worker.clone();
                     let feedback = feedback_tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let update = worker.load_preview(request_id, &path);
+                    lens_worker.dispatch_preview(request_id, path, move |update| {
                         let _ = feedback.send(SessionUiFeedback::viewer_update(update));
                     });
                 }
                 SessionUiAction::ViewerLoadDiff { request_id, path } => {
-                    let worker = lens_worker.clone();
                     let feedback = feedback_tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let update = worker.load_diff(request_id, &path);
+                    lens_worker.dispatch_diff(request_id, path, move |update| {
                         let _ = feedback.send(SessionUiFeedback::viewer_update(update));
                     });
                 }

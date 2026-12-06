@@ -818,7 +818,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn harness_verifies_three_panel_folding_and_console_view_tabs() {
+    fn harness_verifies_editorial_stage_right_pane_and_tabs() {
         let ids = SystemIdSource::default();
         let entry1 = make_entry(&ids, 1, TranscriptKind::User, "Inspect workspace");
         let handoff = latte_core::Handoff {

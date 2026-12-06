@@ -3091,7 +3091,7 @@ fn tui_compacted_projection_live_permission_mode_multiline_editor_and_sigint() {
         pty_screen_text(&pty.output(), 40, 120)
     );
 
-    // 5. Deliver OS `SIGINT` signals: once `again to exit` is armed, wait past the 200 ms
+    // 5. Deliver OS `SIGINT` signals: once `again to exit` is armed, wait past the 120 ms
     //    double-press debounce window and deliver the confirming `SIGINT` to exit 0 cleanly.
     pty.send_sigint();
     assert!(

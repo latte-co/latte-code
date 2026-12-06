@@ -215,6 +215,17 @@ pub struct ViewerFileDiff {
     pub deleted: usize,
 }
 
+/// Scoped request identifier carried by [`WorkspaceViewerUpdate::Error`] so
+/// stale failures from superseded requests are ignored and active errors render
+/// in the exact pane well that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewerErrorScope {
+    Refresh { request_id: u64 },
+    ExpandDir { refresh_gen: u64 },
+    Preview { request_id: u64 },
+    Diff { request_id: u64 },
+}
+
 /// Asynchronous updates pushed from the background `latte-lens` worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceViewerUpdate {
@@ -241,7 +252,10 @@ pub enum WorkspaceViewerUpdate {
         request_id: u64,
         diff: ViewerFileDiff,
     },
-    Error(String),
+    Error {
+        scope: ViewerErrorScope,
+        message: String,
+    },
 }
 
 /// Pure UI projection of workspace files, previews, and Git diffs.
@@ -256,6 +270,8 @@ pub struct WorkspaceViewerProjection {
     pub active_preview: Option<ViewerFilePreview>,
     pub active_diff: Option<ViewerFileDiff>,
     pub error: Option<String>,
+    pub preview_error: Option<String>,
+    pub diff_error: Option<String>,
     /// Monotonic generation for tree/Git refreshes; stale snapshots and
     /// expansions from earlier generations are discarded.
     pub last_refresh_gen: u64,
@@ -267,8 +283,9 @@ pub struct WorkspaceViewerProjection {
 
 impl WorkspaceViewerProjection {
     /// Advances and returns the next refresh generation.
-    pub const fn begin_refresh(&mut self) -> u64 {
+    pub fn begin_refresh(&mut self) -> u64 {
         self.last_refresh_gen = self.last_refresh_gen.saturating_add(1);
+        self.error = None;
         self.last_refresh_gen
     }
 
@@ -279,15 +296,21 @@ impl WorkspaceViewerProjection {
         self.last_refresh_gen
     }
 
-    /// Advances and returns the next file-preview request ID.
-    pub const fn begin_preview(&mut self) -> u64 {
+    /// Advances and returns the next file-preview request ID, clearing any
+    /// previous preview payload or error.
+    pub fn begin_preview(&mut self) -> u64 {
         self.last_preview_request_id = self.last_preview_request_id.saturating_add(1);
+        self.active_preview = None;
+        self.preview_error = None;
         self.last_preview_request_id
     }
 
-    /// Advances and returns the next file-diff request ID.
-    pub const fn begin_diff(&mut self) -> u64 {
+    /// Advances and returns the next file-diff request ID, clearing any
+    /// previous diff payload or error.
+    pub fn begin_diff(&mut self) -> u64 {
         self.last_diff_request_id = self.last_diff_request_id.saturating_add(1);
+        self.active_diff = None;
+        self.diff_error = None;
         self.last_diff_request_id
     }
 
@@ -316,6 +339,10 @@ impl WorkspaceViewerProjection {
                 self.is_git_repo = is_git_repo;
                 self.branch = branch;
                 self.git_changes = git_changes;
+                self.active_preview = None;
+                self.active_diff = None;
+                self.preview_error = None;
+                self.diff_error = None;
                 self.error = git_error;
                 true
             }
@@ -355,7 +382,7 @@ impl WorkspaceViewerProjection {
                 }
                 self.last_preview_request_id = request_id;
                 self.active_preview = Some(preview);
-                self.error = None;
+                self.preview_error = None;
                 true
             }
             WorkspaceViewerUpdate::FileDiff { request_id, diff } => {
@@ -364,11 +391,46 @@ impl WorkspaceViewerProjection {
                 }
                 self.last_diff_request_id = request_id;
                 self.active_diff = Some(diff);
-                self.error = None;
+                self.diff_error = None;
                 true
             }
-            WorkspaceViewerUpdate::Error(message) => {
+            WorkspaceViewerUpdate::Error { scope, message } => self.apply_error(scope, message),
+        }
+    }
+
+    fn apply_error(&mut self, scope: ViewerErrorScope, message: String) -> bool {
+        match scope {
+            ViewerErrorScope::Refresh { request_id } => {
+                if request_id < self.last_refresh_gen {
+                    return false;
+                }
+                self.last_refresh_gen = request_id;
                 self.error = Some(message);
+                true
+            }
+            ViewerErrorScope::ExpandDir { refresh_gen } => {
+                if refresh_gen < self.last_refresh_gen {
+                    return false;
+                }
+                self.error = Some(message);
+                true
+            }
+            ViewerErrorScope::Preview { request_id } => {
+                if request_id < self.last_preview_request_id {
+                    return false;
+                }
+                self.last_preview_request_id = request_id;
+                self.active_preview = None;
+                self.preview_error = Some(message);
+                true
+            }
+            ViewerErrorScope::Diff { request_id } => {
+                if request_id < self.last_diff_request_id {
+                    return false;
+                }
+                self.last_diff_request_id = request_id;
+                self.active_diff = None;
+                self.diff_error = Some(message);
                 true
             }
         }
@@ -411,9 +473,16 @@ pub fn word_wrap(text: &str, width: u16) -> Vec<String> {
             out.push(String::new());
             continue;
         }
+        let expanded_tab;
+        let line = if raw_line.contains('\t') {
+            expanded_tab = raw_line.replace('\t', "    ");
+            expanded_tab.as_str()
+        } else {
+            raw_line
+        };
         let mut current = String::new();
         let mut current_width = 0usize;
-        for token in split_wrap_tokens(raw_line) {
+        for token in split_wrap_tokens(line) {
             let token_width = UnicodeWidthStr::width(token);
             let is_space = token.chars().all(char::is_whitespace);
             if current_width == 0 && is_space {
@@ -912,7 +981,7 @@ pub fn clean_tool_label_and_summary(name: &str, summary: &str) -> (String, Strin
         "edit_file" | "Edit" => ("Edit".into(), normalized),
         "write_file" | "Write" => ("Write".into(), normalized),
         "list_directory" | "List" => ("List".into(), normalized),
-        "search_files" | "grep" | "Grep" => ("Search".into(), normalized),
+        "search" | "search_files" | "grep" | "Grep" => ("Search".into(), normalized),
         other => (other.to_owned(), normalized),
     }
 }
@@ -1380,18 +1449,28 @@ fn render_inline_cell_spans(
 ) -> Vec<Span<'static>> {
     let mut out = Vec::new();
     let mut used = 0usize;
+    let truncated = plain_inline_width(cell) > col_width && col_width >= 2;
+    let content_limit = if truncated {
+        col_width.saturating_sub(1)
+    } else {
+        col_width
+    };
     for (seg_text, kind) in parse_inline_segments(cell) {
-        if used >= col_width {
+        if used >= content_limit {
             break;
         }
         let style = inline_style(kind, base);
-        let avail = col_width.saturating_sub(used);
+        let avail = content_limit.saturating_sub(used);
         let clipped = horizontal_slice(&seg_text, 0, avail);
         let w = UnicodeWidthStr::width(clipped.as_str());
         if w > 0 {
             out.push(Span::styled(clipped, style));
             used = used.saturating_add(w);
         }
+    }
+    if truncated {
+        out.push(Span::styled("…", Style::default().fg(palette::MUTED)));
+        used = used.saturating_add(1);
     }
     let pad = col_width.saturating_sub(used);
     if center && pad > 0 {
@@ -1628,6 +1707,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn viewer_projection_applies_snapshots_expansion_collapse_and_rejects_stale() {
         let mut proj = WorkspaceViewerProjection::default();
         let gen1 = proj.begin_refresh();
@@ -1691,8 +1771,56 @@ mod tests {
         assert!(!proj.tree[0].is_expanded);
         assert!(!proj.collapse_directory("src"));
         assert!(!proj.collapse_directory("missing"));
-        assert!(proj.apply(WorkspaceViewerUpdate::Error("boom".into())));
+        let cur_gen = proj.refresh_gen();
+        assert!(proj.apply(WorkspaceViewerUpdate::Error {
+            scope: ViewerErrorScope::Refresh {
+                request_id: cur_gen,
+            },
+            message: "boom".into(),
+        }));
         assert_eq!(proj.error.as_deref(), Some("boom"));
+        // Stale refresh/expand/preview/diff errors are ignored; current ones populate scoped fields.
+        assert!(!proj.apply(WorkspaceViewerUpdate::Error {
+            scope: ViewerErrorScope::Refresh { request_id: 0 },
+            message: "stale refresh".into(),
+        }));
+        let p_id = proj.begin_preview();
+        assert!(!proj.apply(WorkspaceViewerUpdate::Error {
+            scope: ViewerErrorScope::Preview {
+                request_id: p_id - 1,
+            },
+            message: "stale preview".into(),
+        }));
+        assert!(proj.apply(WorkspaceViewerUpdate::Error {
+            scope: ViewerErrorScope::Preview { request_id: p_id },
+            message: "preview failed".into(),
+        }));
+        assert_eq!(proj.preview_error.as_deref(), Some("preview failed"));
+        let d_id = proj.begin_diff();
+        assert!(!proj.apply(WorkspaceViewerUpdate::Error {
+            scope: ViewerErrorScope::Diff {
+                request_id: d_id - 1,
+            },
+            message: "stale diff".into(),
+        }));
+        assert!(proj.apply(WorkspaceViewerUpdate::Error {
+            scope: ViewerErrorScope::Diff { request_id: d_id },
+            message: "diff failed".into(),
+        }));
+        assert_eq!(proj.diff_error.as_deref(), Some("diff failed"));
+        assert!(!proj.apply(WorkspaceViewerUpdate::Error {
+            scope: ViewerErrorScope::ExpandDir {
+                refresh_gen: cur_gen.saturating_sub(1),
+            },
+            message: "stale expand".into(),
+        }));
+        assert!(proj.apply(WorkspaceViewerUpdate::Error {
+            scope: ViewerErrorScope::ExpandDir {
+                refresh_gen: cur_gen,
+            },
+            message: "expand failed".into(),
+        }));
+        assert_eq!(proj.error.as_deref(), Some("expand failed"));
     }
 
     #[test]
@@ -1827,7 +1955,7 @@ mod tests {
             ("List".into(), "src".into())
         );
         assert_eq!(
-            clean_tool_label_and_summary("search_files", "needle"),
+            clean_tool_label_and_summary("search", "needle"),
             ("Search".into(), "needle".into())
         );
         assert_eq!(
@@ -2118,6 +2246,7 @@ cargo run -p latte-code -- tui\n\
         assert!(narrow_text.contains("• Star item"));
         assert!(narrow_text.contains("12) Paren numbered"));
         assert!(narrow_text.contains('╭'));
+        assert!(narrow_text.contains('…'));
         assert!(narrow_text.contains("not a table"));
         assert!(narrow_text.contains("// comment line"));
         assert!(narrow_text.contains("echo hi"));
@@ -2151,7 +2280,7 @@ cargo run -p latte-code -- tui\n\
             ("List".into(), "crates".into())
         );
         assert_eq!(
-            clean_tool_label_and_summary("search_files", "needle"),
+            clean_tool_label_and_summary("search", "needle"),
             ("Search".into(), "needle".into())
         );
         assert_eq!(

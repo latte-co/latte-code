@@ -9,7 +9,11 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 use latte_lens::{
@@ -23,15 +27,24 @@ use latte_lens::{
     tree::FileEntry,
 };
 use latte_tui::widgets::{
-    ViewerDiffLine, ViewerDiffLineKind, ViewerDiffStat, ViewerFileDiff, ViewerFilePreview,
-    ViewerGitChange, ViewerGitStatus, ViewerHighlightKind, ViewerHighlightSpan, ViewerTreeEntry,
-    WorkspaceViewerUpdate,
+    ViewerDiffLine, ViewerDiffLineKind, ViewerDiffStat, ViewerErrorScope, ViewerFileDiff,
+    ViewerFilePreview, ViewerGitChange, ViewerGitStatus, ViewerHighlightKind, ViewerHighlightSpan,
+    ViewerTreeEntry, WorkspaceViewerUpdate,
 };
 
-/// Cloneable handle to one workspace's read-only `latte-lens` engine.
+/// Upper bound on annotated unified diff lines transferred to the TUI per file.
+const MAX_VIEWER_DIFF_LINES: usize = 2_000;
+/// Upper bound for any single background workspace viewer request.
+const VIEWER_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Cloneable handle to one workspace's read-only `latte-lens` engine with
+/// per-channel latest-request coalescing.
 #[derive(Clone, Debug)]
 pub struct LensWorker {
     workspace: Arc<HeadlessWorkspace>,
+    latest_refresh: Arc<AtomicU64>,
+    latest_preview: Arc<AtomicU64>,
+    latest_diff: Arc<AtomicU64>,
 }
 
 impl LensWorker {
@@ -40,7 +53,114 @@ impl LensWorker {
     pub fn new(root: PathBuf) -> Self {
         Self {
             workspace: Arc::new(HeadlessWorkspace::new(root)),
+            latest_refresh: Arc::new(AtomicU64::new(0)),
+            latest_preview: Arc::new(AtomicU64::new(0)),
+            latest_diff: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    fn dispatch_bounded<W, F>(
+        latest: Arc<AtomicU64>,
+        guard_id: u64,
+        scope: ViewerErrorScope,
+        work: W,
+        deliver: F,
+    ) where
+        W: FnOnce() -> WorkspaceViewerUpdate + Send + 'static,
+        F: FnOnce(WorkspaceViewerUpdate) + Send + 'static,
+    {
+        tokio::spawn(async move {
+            if latest.load(Ordering::Acquire) > guard_id {
+                return;
+            }
+            let latest_inner = Arc::clone(&latest);
+            let result = tokio::time::timeout(
+                VIEWER_REQUEST_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    if latest_inner.load(Ordering::Acquire) > guard_id {
+                        return None;
+                    }
+                    Some(work())
+                }),
+            )
+            .await;
+            match result {
+                Ok(Ok(Some(update))) => deliver(update),
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => deliver(WorkspaceViewerUpdate::Error {
+                    scope,
+                    message: format!("Workspace viewer task failed: {error}"),
+                }),
+                Err(_) => deliver(WorkspaceViewerUpdate::Error {
+                    scope,
+                    message: "Workspace viewer request timed out".into(),
+                }),
+            }
+        });
+    }
+
+    /// Dispatches a coalesced, timeout-bounded workspace refresh onto the
+    /// blocking pool and forwards the resulting update via `deliver`.
+    pub fn dispatch_refresh<F>(&self, request_id: u64, deliver: F)
+    where
+        F: FnOnce(WorkspaceViewerUpdate) + Send + 'static,
+    {
+        self.latest_refresh.fetch_max(request_id, Ordering::AcqRel);
+        let worker = self.clone();
+        Self::dispatch_bounded(
+            Arc::clone(&self.latest_refresh),
+            request_id,
+            ViewerErrorScope::Refresh { request_id },
+            move || worker.refresh(request_id),
+            deliver,
+        );
+    }
+
+    /// Dispatches a generation-checked, timeout-bounded lazy directory expansion.
+    pub fn dispatch_expand_dir<F>(&self, refresh_gen: u64, dir_path: String, deliver: F)
+    where
+        F: FnOnce(WorkspaceViewerUpdate) + Send + 'static,
+    {
+        let worker = self.clone();
+        Self::dispatch_bounded(
+            Arc::clone(&self.latest_refresh),
+            refresh_gen,
+            ViewerErrorScope::ExpandDir { refresh_gen },
+            move || worker.expand_directory(refresh_gen, &dir_path),
+            deliver,
+        );
+    }
+
+    /// Dispatches a coalesced, timeout-bounded file preview request.
+    pub fn dispatch_preview<F>(&self, request_id: u64, path: String, deliver: F)
+    where
+        F: FnOnce(WorkspaceViewerUpdate) + Send + 'static,
+    {
+        self.latest_preview.fetch_max(request_id, Ordering::AcqRel);
+        let worker = self.clone();
+        Self::dispatch_bounded(
+            Arc::clone(&self.latest_preview),
+            request_id,
+            ViewerErrorScope::Preview { request_id },
+            move || worker.load_preview(request_id, &path),
+            deliver,
+        );
+    }
+
+    /// Dispatches a coalesced, timeout-bounded file diff request.
+    pub fn dispatch_diff<F>(&self, request_id: u64, path: String, deliver: F)
+    where
+        F: FnOnce(WorkspaceViewerUpdate) + Send + 'static,
+    {
+        self.latest_diff.fetch_max(request_id, Ordering::AcqRel);
+        let worker = self.clone();
+        Self::dispatch_bounded(
+            Arc::clone(&self.latest_diff),
+            request_id,
+            ViewerErrorScope::Diff { request_id },
+            move || worker.load_diff(request_id, &path),
+            deliver,
+        );
     }
 
     /// Loads the bounded workspace tree and read-only Git change summary.
@@ -48,7 +168,12 @@ impl LensWorker {
     pub fn refresh(&self, request_id: u64) -> WorkspaceViewerUpdate {
         let tree_snap = match self.workspace.list_tree() {
             Ok(snap) => snap,
-            Err(error) => return WorkspaceViewerUpdate::Error(error.to_string()),
+            Err(error) => {
+                return WorkspaceViewerUpdate::Error {
+                    scope: ViewerErrorScope::Refresh { request_id },
+                    message: error.to_string(),
+                };
+            }
         };
         let (git_snap, git_error) = match self.workspace.load_git_changes() {
             Ok(snap) => (snap, None),
@@ -74,7 +199,10 @@ impl LensWorker {
                     truncated: snap.truncated,
                 }
             }
-            Err(error) => WorkspaceViewerUpdate::Error(error.to_string()),
+            Err(error) => WorkspaceViewerUpdate::Error {
+                scope: ViewerErrorScope::ExpandDir { refresh_gen },
+                message: error.to_string(),
+            },
         }
     }
 
@@ -86,7 +214,10 @@ impl LensWorker {
                 request_id,
                 preview: map_preview(snap),
             },
-            Err(error) => WorkspaceViewerUpdate::Error(error.to_string()),
+            Err(error) => WorkspaceViewerUpdate::Error {
+                scope: ViewerErrorScope::Preview { request_id },
+                message: error.to_string(),
+            },
         }
     }
 
@@ -98,7 +229,10 @@ impl LensWorker {
                 request_id,
                 diff: map_diff(snap),
             },
-            Err(error) => WorkspaceViewerUpdate::Error(error.to_string()),
+            Err(error) => WorkspaceViewerUpdate::Error {
+                scope: ViewerErrorScope::Diff { request_id },
+                message: error.to_string(),
+            },
         }
     }
 }
@@ -190,10 +324,12 @@ fn map_preview(snap: FilePreviewSnapshot) -> ViewerFilePreview {
 }
 
 fn map_diff(snap: FileDiffSnapshot) -> ViewerFileDiff {
-    let lines = snap
+    let total_lines = snap.lines.len();
+    let mut lines: Vec<ViewerDiffLine> = snap
         .lines
         .into_iter()
         .zip(snap.annotations)
+        .take(MAX_VIEWER_DIFF_LINES)
         .map(|(text, ann)| ViewerDiffLine {
             text,
             kind: map_diff_line_kind(ann.kind),
@@ -201,6 +337,14 @@ fn map_diff(snap: FileDiffSnapshot) -> ViewerFileDiff {
             new_line: ann.new_line,
         })
         .collect();
+    if total_lines > MAX_VIEWER_DIFF_LINES {
+        lines.push(ViewerDiffLine {
+            text: format!("… diff truncated at {MAX_VIEWER_DIFF_LINES} of {total_lines} lines"),
+            kind: ViewerDiffLineKind::Metadata,
+            old_line: None,
+            new_line: None,
+        });
+    }
     ViewerFileDiff {
         path: display_rel_path(&snap.path),
         status: snap.status.map(map_git_status),
@@ -329,9 +473,21 @@ mod tests {
         assert!(!preview.highlights.is_empty());
 
         let traversal = worker.load_preview(3, "../etc/passwd");
-        assert!(matches!(traversal, WorkspaceViewerUpdate::Error(_)));
+        assert!(matches!(
+            traversal,
+            WorkspaceViewerUpdate::Error {
+                scope: ViewerErrorScope::Preview { request_id: 3 },
+                ..
+            }
+        ));
         let traversal_dir = worker.expand_directory(1, "../outside");
-        assert!(matches!(traversal_dir, WorkspaceViewerUpdate::Error(_)));
+        assert!(matches!(
+            traversal_dir,
+            WorkspaceViewerUpdate::Error {
+                scope: ViewerErrorScope::ExpandDir { refresh_gen: 1 },
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -342,6 +498,9 @@ mod tests {
             let status = Command::new("git")
                 .args(args)
                 .current_dir(dir.path())
+                .env("HOME", dir.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_AUTHOR_NAME", "Test")
                 .env("GIT_AUTHOR_EMAIL", "test@example.com")
                 .env("GIT_COMMITTER_NAME", "Test")
@@ -532,5 +691,94 @@ mod tests {
             map_diff_line_kind(DiffLineKind::Context),
             ViewerDiffLineKind::Context
         );
+    }
+
+    #[tokio::test]
+    async fn lens_worker_dispatch_coalesces_requests_and_truncates_large_diffs() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("src/deep")).unwrap();
+        fs::write(
+            dir.path().join("src/deep/file.rs"),
+            "pub const N: u8 = 1;\n",
+        )
+        .unwrap();
+        let worker = LensWorker::new(dir.path().to_path_buf());
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // Dispatch refresh, expand_dir, preview, and diff through the bounded async path.
+        let tx1 = tx.clone();
+        worker.dispatch_refresh(1, move |u| {
+            let _ = tx1.send(u);
+        });
+        assert!(matches!(
+            rx.recv().await,
+            Some(WorkspaceViewerUpdate::Snapshot { request_id: 1, .. })
+        ));
+
+        let tx2 = tx.clone();
+        worker.dispatch_expand_dir(1, "src/deep".into(), move |u| {
+            let _ = tx2.send(u);
+        });
+        assert!(matches!(
+            rx.recv().await,
+            Some(WorkspaceViewerUpdate::DirectoryExpanded { refresh_gen: 1, .. })
+        ));
+
+        let tx3 = tx.clone();
+        worker.dispatch_preview(1, "src/deep/file.rs".into(), move |u| {
+            let _ = tx3.send(u);
+        });
+        assert!(matches!(
+            rx.recv().await,
+            Some(WorkspaceViewerUpdate::FilePreview { request_id: 1, .. })
+        ));
+
+        let tx4 = tx.clone();
+        worker.dispatch_diff(1, "src/deep/file.rs".into(), move |u| {
+            let _ = tx4.send(u);
+        });
+        assert!(matches!(
+            rx.recv().await,
+            Some(WorkspaceViewerUpdate::FileDiff { request_id: 1, .. })
+        ));
+
+        // Coalescing: mark latest_preview ahead of an older request_id so it short-circuits.
+        worker.latest_preview.store(10, Ordering::Release);
+        let tx_stale = tx.clone();
+        worker.dispatch_preview(5, "src/deep/file.rs".into(), move |u| {
+            let _ = tx_stale.send(u);
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "stale coalesced request must not deliver"
+        );
+
+        // Large diff truncation at MAX_VIEWER_DIFF_LINES.
+        let total = MAX_VIEWER_DIFF_LINES + 50;
+        let snap = FileDiffSnapshot {
+            path: PathBuf::from("big.txt"),
+            status: Some(FileStatus {
+                index: ' ',
+                worktree: 'M',
+            }),
+            lines: (0..total).map(|i| format!("+line {i}")).collect(),
+            annotations: (0..total)
+                .map(|i| latte_lens::diff::DiffLineAnnotation {
+                    kind: DiffLineKind::Addition,
+                    old_line: None,
+                    new_line: Some(i + 1),
+                })
+                .collect(),
+            added: total,
+            deleted: 0,
+        };
+        let mapped = map_diff(snap);
+        assert_eq!(mapped.lines.len(), MAX_VIEWER_DIFF_LINES + 1);
+        assert_eq!(
+            mapped.lines.last().unwrap().kind,
+            ViewerDiffLineKind::Metadata
+        );
+        assert!(mapped.lines.last().unwrap().text.contains("truncated"));
     }
 }

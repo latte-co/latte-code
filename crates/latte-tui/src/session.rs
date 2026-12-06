@@ -1545,6 +1545,7 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
         SessionUiInput::Mouse(mouse) => return reduce_mouse(model, mouse),
         SessionUiInput::Paste(value) => reduce_paste(model, &value),
         SessionUiInput::ViewerUpdate(update) => {
+            let is_snapshot = matches!(*update, WorkspaceViewerUpdate::Snapshot { .. });
             if !model.viewer.apply(*update) {
                 return Vec::new();
             }
@@ -1562,14 +1563,29 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                 model.viewer_diff_index = model
                     .viewer_diff_index
                     .min(diff_paths.len().saturating_sub(1));
+            }
+            if is_snapshot {
                 if model.right_pane_tab == RightPaneTab::Diff
                     && model.viewer.active_diff.is_none()
+                    && model.viewer.diff_error.is_none()
                     && let Some((target, _, _)) = diff_paths.get(model.viewer_diff_index)
                 {
                     let target = target.clone();
                     model.viewer_selected_file = Some(target.clone());
                     let request_id = model.viewer.begin_diff();
                     return vec![SessionUiAction::ViewerLoadDiff {
+                        request_id,
+                        path: target,
+                    }];
+                }
+                if model.right_pane_tab == RightPaneTab::Files
+                    && model.viewer_files_in_preview
+                    && model.viewer.active_preview.is_none()
+                    && model.viewer.preview_error.is_none()
+                    && let Some(target) = model.viewer_selected_file.clone()
+                {
+                    let request_id = model.viewer.begin_preview();
+                    return vec![SessionUiAction::ViewerLoadPreview {
                         request_id,
                         path: target,
                     }];
@@ -1643,6 +1659,23 @@ fn open_file_in_diff(model: &mut SessionUiModel, path: String) -> Vec<SessionUiA
     }
     let request_id = model.viewer.begin_diff();
     vec![SessionUiAction::ViewerLoadDiff { request_id, path }]
+}
+
+fn right_pane_visible(model: &SessionUiModel) -> bool {
+    let area = app_rect(Rect::new(0, 0, model.size.0, model.size.1));
+    model.right_pane_open && area.width >= 104 && area.height >= 12
+}
+
+fn diff_selector_window_start(selected: usize, total: usize, window: usize) -> usize {
+    if total <= window || window == 0 {
+        0
+    } else if selected >= window {
+        selected
+            .saturating_sub(window.saturating_sub(1))
+            .min(total.saturating_sub(window))
+    } else {
+        0
+    }
 }
 
 fn adjust_right_pane_width(model: &mut SessionUiModel, delta: i16) {
@@ -1780,8 +1813,10 @@ fn reduce_mouse(model: &mut SessionUiModel, mouse: MouseEvent) -> Vec<SessionUiA
                 RightPaneTab::Diff => {
                     let changed = merged_changed_files(model);
                     let selector_rows = changed.len().min(4);
+                    let selected = model.viewer_diff_index.min(changed.len().saturating_sub(1));
+                    let start = diff_selector_window_start(selected, changed.len(), selector_rows);
                     if rel_row < selector_rows
-                        && let Some((path, _, _)) = changed.get(rel_row)
+                        && let Some((path, _, _)) = changed.get(start + rel_row)
                     {
                         return open_file_in_diff(model, path.clone());
                     }
@@ -2028,7 +2063,7 @@ fn reduce_key_at(model: &mut SessionUiModel, key: KeyEvent, now: Instant) -> Vec
         let next_tab = model.right_pane_tab.next();
         return switch_right_pane_tab(model, next_tab);
     }
-    if key.modifiers == KeyModifiers::CONTROL {
+    if key.modifiers == KeyModifiers::CONTROL && right_pane_visible(model) {
         match key.code {
             KeyCode::Left => {
                 adjust_right_pane_width(model, 4);
@@ -2046,75 +2081,67 @@ fn reduce_key_at(model: &mut SessionUiModel, key: KeyEvent, now: Instant) -> Vec
             KeyCode::Char('1') => return switch_right_pane_tab(model, RightPaneTab::Overview),
             KeyCode::Char('2') => return switch_right_pane_tab(model, RightPaneTab::Files),
             KeyCode::Char('3') => return switch_right_pane_tab(model, RightPaneTab::Diff),
-            KeyCode::Up => {
-                if model.right_pane_open {
-                    match model.right_pane_tab {
-                        RightPaneTab::Files if model.viewer_files_in_preview => {
-                            model.viewer_v_scroll = model.viewer_v_scroll.saturating_sub(3);
-                        }
-                        RightPaneTab::Files => {
-                            model.viewer_tree_index = model.viewer_tree_index.saturating_sub(1);
-                        }
-                        RightPaneTab::Diff => {
-                            let changed = merged_changed_files(model);
-                            if !changed.is_empty() {
-                                model.viewer_diff_index = model.viewer_diff_index.saturating_sub(1);
-                                if let Some((path, _, _)) = changed.get(model.viewer_diff_index) {
-                                    return open_file_in_diff(model, path.clone());
-                                }
+            KeyCode::Up if right_pane_visible(model) => {
+                match model.right_pane_tab {
+                    RightPaneTab::Files if model.viewer_files_in_preview => {
+                        model.viewer_v_scroll = model.viewer_v_scroll.saturating_sub(3);
+                    }
+                    RightPaneTab::Files => {
+                        model.viewer_tree_index = model.viewer_tree_index.saturating_sub(1);
+                    }
+                    RightPaneTab::Diff => {
+                        let changed = merged_changed_files(model);
+                        if !changed.is_empty() {
+                            model.viewer_diff_index = model.viewer_diff_index.saturating_sub(1);
+                            if let Some((path, _, _)) = changed.get(model.viewer_diff_index) {
+                                return open_file_in_diff(model, path.clone());
                             }
                         }
-                        RightPaneTab::Overview => {}
                     }
-                    return Vec::new();
+                    RightPaneTab::Overview => {}
                 }
+                return Vec::new();
             }
-            KeyCode::Down => {
-                if model.right_pane_open {
-                    match model.right_pane_tab {
-                        RightPaneTab::Files if model.viewer_files_in_preview => {
-                            model.viewer_v_scroll = model.viewer_v_scroll.saturating_add(3);
-                        }
-                        RightPaneTab::Files if !model.viewer.tree.is_empty() => {
-                            model.viewer_tree_index = (model.viewer_tree_index + 1)
-                                .min(model.viewer.tree.len().saturating_sub(1));
-                        }
-                        RightPaneTab::Diff => {
-                            let changed = merged_changed_files(model);
-                            if !changed.is_empty() {
-                                model.viewer_diff_index = (model.viewer_diff_index + 1)
-                                    .min(changed.len().saturating_sub(1));
-                                if let Some((path, _, _)) = changed.get(model.viewer_diff_index) {
-                                    return open_file_in_diff(model, path.clone());
-                                }
+            KeyCode::Down if right_pane_visible(model) => {
+                match model.right_pane_tab {
+                    RightPaneTab::Files if model.viewer_files_in_preview => {
+                        model.viewer_v_scroll = model.viewer_v_scroll.saturating_add(3);
+                    }
+                    RightPaneTab::Files if !model.viewer.tree.is_empty() => {
+                        model.viewer_tree_index = (model.viewer_tree_index + 1)
+                            .min(model.viewer.tree.len().saturating_sub(1));
+                    }
+                    RightPaneTab::Diff => {
+                        let changed = merged_changed_files(model);
+                        if !changed.is_empty() {
+                            model.viewer_diff_index =
+                                (model.viewer_diff_index + 1).min(changed.len().saturating_sub(1));
+                            if let Some((path, _, _)) = changed.get(model.viewer_diff_index) {
+                                return open_file_in_diff(model, path.clone());
                             }
                         }
-                        RightPaneTab::Files | RightPaneTab::Overview => {}
                     }
-                    return Vec::new();
+                    RightPaneTab::Files | RightPaneTab::Overview => {}
                 }
+                return Vec::new();
             }
-            KeyCode::Left => {
-                if model.right_pane_open {
-                    if model.viewer_h_scroll > 0 {
-                        model.viewer_h_scroll = model.viewer_h_scroll.saturating_sub(6);
-                    } else if model.right_pane_tab == RightPaneTab::Files
-                        && model.viewer_files_in_preview
-                    {
-                        model.viewer_files_in_preview = false;
-                        model.viewer_v_scroll = 0;
-                    }
-                    return Vec::new();
+            KeyCode::Left if right_pane_visible(model) => {
+                if model.viewer_h_scroll > 0 {
+                    model.viewer_h_scroll = model.viewer_h_scroll.saturating_sub(6);
+                } else if model.right_pane_tab == RightPaneTab::Files
+                    && model.viewer_files_in_preview
+                {
+                    model.viewer_files_in_preview = false;
+                    model.viewer_v_scroll = 0;
                 }
+                return Vec::new();
             }
-            KeyCode::Right => {
-                if model.right_pane_open {
-                    model.viewer_h_scroll = model.viewer_h_scroll.saturating_add(6);
-                    return Vec::new();
-                }
+            KeyCode::Right if right_pane_visible(model) => {
+                model.viewer_h_scroll = model.viewer_h_scroll.saturating_add(6);
+                return Vec::new();
             }
             KeyCode::Enter
-                if model.right_pane_open && model.right_pane_tab == RightPaneTab::Files =>
+                if right_pane_visible(model) && model.right_pane_tab == RightPaneTab::Files =>
             {
                 if let Some(entry) = model.viewer.tree.get(model.viewer_tree_index).cloned() {
                     if entry.is_dir {
@@ -4947,8 +4974,9 @@ fn viewport_layout(area: Rect, state: VisualState, model: &SessionUiModel) -> Vi
     // Unified rounded composer cockpit: 2+ prompt rows plus integrated inner
     // action bar on standard viewports; compact fallback on tiny screens.
     let mut base_composer_height: u16 = match (state, center_tier) {
-        (_, ViewportTier::Narrow) => 6,
         (VisualState::Permission | VisualState::Reconciliation, _) if center.height < 18 => 3,
+        (VisualState::Permission | VisualState::Reconciliation, _) => 4,
+        (_, ViewportTier::Narrow) => 6,
         _ if center.height >= 16 => 6,
         _ => 5,
     };
@@ -5618,6 +5646,15 @@ fn render_files_tab(frame: &mut Frame<'_>, model: &SessionUiModel, area: Rect) {
                 model.viewer_v_scroll,
                 model.viewer_h_scroll,
             );
+        } else if let Some(error) = model.viewer.preview_error.as_deref() {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    format!(" ! {}", clip_to_width(error, inner.saturating_sub(2))),
+                    Style::default().fg(RED).bg(palette::WELL),
+                )))
+                .style(Style::default().bg(palette::WELL)),
+                well_area,
+            );
         } else {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
@@ -5777,12 +5814,17 @@ fn render_diff_tab(frame: &mut Frame<'_>, model: &SessionUiModel, area: Rect) {
 
     let selector_rows = u16::try_from(changed.len().min(4)).unwrap_or(4);
     let show_selector = selector_rows > 0 && area.height >= selector_rows + 3;
+    let selected = model.viewer_diff_index.min(changed.len().saturating_sub(1));
     let mut y = area.y;
     if show_selector {
         let mut selector_lines = Vec::new();
-        let selected = model.viewer_diff_index.min(changed.len().saturating_sub(1));
-        for (idx, (path, status, diff_stat)) in
-            changed.iter().enumerate().take(usize::from(selector_rows))
+        let window_start =
+            diff_selector_window_start(selected, changed.len(), usize::from(selector_rows));
+        for (idx, (path, status, diff_stat)) in changed
+            .iter()
+            .enumerate()
+            .skip(window_start)
+            .take(usize::from(selector_rows))
         {
             let is_selected = idx == selected;
             let row_bg = if is_selected {
@@ -5846,6 +5888,15 @@ fn render_diff_tab(frame: &mut Frame<'_>, model: &SessionUiModel, area: Rect) {
             model.viewer_v_scroll,
             model.viewer_h_scroll,
         );
+    } else if let Some(error) = model.viewer.diff_error.as_deref() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" ! {}", clip_to_width(error, inner.saturating_sub(2))),
+                Style::default().fg(RED).bg(palette::WELL),
+            )))
+            .style(Style::default().bg(palette::WELL)),
+            well_area,
+        );
     } else {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -5857,13 +5908,26 @@ fn render_diff_tab(frame: &mut Frame<'_>, model: &SessionUiModel, area: Rect) {
         );
     }
     if reserve_footer > 0 {
+        let pos_prefix = if changed.len() > usize::from(selector_rows) || !show_selector {
+            let active_name = changed
+                .get(selected)
+                .map_or("", |(path, _, _)| path.as_str());
+            format!(
+                "{}/{} {} · ",
+                selected + 1,
+                changed.len().max(1),
+                clip_path_left(active_name, 16)
+            )
+        } else {
+            String::new()
+        };
         let pan_hint = if model.viewer_h_scroll > 0 {
             format!(
-                "col +{} · Alt+←/→ pan · Alt+↑/↓ file",
+                "{pos_prefix}col +{} · Alt+←/→ pan · Alt+↑/↓ file",
                 model.viewer_h_scroll
             )
         } else {
-            "Alt+↑/↓ file · Alt+←/→ pan · Ctrl+←/→ size".into()
+            format!("{pos_prefix}Alt+↑/↓ file · Alt+←/→ pan · Ctrl+←/→ size")
         };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -7334,7 +7398,7 @@ fn render_composer(
         1
     };
     let box_height = area.height.saturating_sub(footer_rows);
-    let framed = box_height >= 4 && inner.width >= 16;
+    let framed = box_height >= 3 && inner.width >= 16;
     let prompt_height = if integrated_toolbar {
         box_height.saturating_sub(4).max(1)
     } else if framed {
@@ -7877,52 +7941,57 @@ fn format_verification_evidence(evidence: &latte_core::Evidence) -> String {
     } else {
         evidence.name.as_str()
     };
-    let stripped = evidence
-        .summary
+    let raw_trimmed = evidence.summary.trim();
+    let stripped = raw_trimmed
         .split("; verified_manifest_sha256=")
         .next()
-        .unwrap_or(evidence.summary.as_str())
+        .unwrap_or(raw_trimmed)
         .split(" (verified_manifest_sha256=")
         .next()
-        .unwrap_or(evidence.summary.as_str())
+        .unwrap_or(raw_trimmed)
         .split("(verified_manifest_sha256=")
         .next()
-        .unwrap_or(evidence.summary.as_str())
+        .unwrap_or(raw_trimmed)
         .split(" verified_manifest_sha256=")
         .next()
-        .unwrap_or(evidence.summary.as_str())
+        .unwrap_or(raw_trimmed)
         .trim();
-    let summary = if stripped.starts_with('{') {
-        serde_json::from_str::<serde_json::Value>(stripped)
-            .ok()
-            .and_then(|value| value.as_object().cloned())
-            .map_or_else(
-                || stripped.to_owned(),
-                |map| {
-                    if map.get("timed_out").and_then(serde_json::Value::as_bool) == Some(true) {
-                        return "timed out".into();
+    let parsed_json = raw_trimmed
+        .starts_with('{')
+        .then(|| serde_json::from_str::<serde_json::Value>(raw_trimmed).ok())
+        .flatten()
+        .or_else(|| {
+            stripped
+                .starts_with('{')
+                .then(|| serde_json::from_str::<serde_json::Value>(stripped).ok())
+                .flatten()
+        });
+    let summary = parsed_json
+        .and_then(|value| value.as_object().cloned())
+        .map_or_else(
+            || stripped.to_owned(),
+            |map| {
+                if map.get("timed_out").and_then(serde_json::Value::as_bool) == Some(true) {
+                    return "timed out".into();
+                }
+                if let Some(code) = map.get("exit_code").and_then(serde_json::Value::as_i64) {
+                    if code == 0 {
+                        return "exit 0".into();
                     }
-                    if let Some(code) = map.get("exit_code").and_then(serde_json::Value::as_i64) {
-                        if code == 0 {
-                            return "exit 0".into();
-                        }
-                        let snippet = ["stderr", "error", "stdout"]
-                            .into_iter()
-                            .filter_map(|key| map.get(key).and_then(serde_json::Value::as_str))
-                            .flat_map(str::lines)
-                            .map(str::trim)
-                            .find(|line| !line.is_empty());
-                        return match snippet {
-                            Some(line) => format!("exit {code} · {}", clip_to_width(line, 120)),
-                            None => format!("exit {code}"),
-                        };
-                    }
-                    stripped.to_owned()
-                },
-            )
-    } else {
-        stripped.to_owned()
-    };
+                    let snippet = ["stderr", "error", "stdout"]
+                        .into_iter()
+                        .filter_map(|key| map.get(key).and_then(serde_json::Value::as_str))
+                        .flat_map(str::lines)
+                        .map(str::trim)
+                        .find(|line| !line.is_empty());
+                    return match snippet {
+                        Some(line) => format!("exit {code} · {}", clip_to_width(line, 120)),
+                        None => format!("exit {code}"),
+                    };
+                }
+                stripped.to_owned()
+            },
+        );
     if summary.is_empty() {
         name.to_owned()
     } else {
@@ -12797,8 +12866,12 @@ mod tests {
                     "╮",
                     "{name} {width}x{height}"
                 );
-                let bottom_border_y = if center_tier == ViewportTier::Narrow {
+                let bottom_border_y = if center_tier == ViewportTier::Narrow
+                    && !matches!(state, VisualState::Permission | VisualState::Reconciliation)
+                {
                     height - 3
+                } else if matches!(state, VisualState::Permission | VisualState::Reconciliation) {
+                    height - 2
                 } else {
                     height - 1
                 };
@@ -17073,5 +17146,140 @@ mod tests {
             "{expanded}"
         );
         assert!(expanded.contains("Read docs/README.md"), "{expanded}");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn viewer_diff_error_halts_retries_windows_selector_and_gates_hidden_pane_keys() {
+        // 1. M2 + S3: Diff error must NOT re-emit ViewerLoadDiff and must render in the Diff well.
+        let mut model = SessionUiModel {
+            size: (130, 36),
+            right_pane_open: true,
+            right_pane_tab: RightPaneTab::Diff,
+            ..Default::default()
+        };
+        let gen1 = model.viewer.begin_refresh();
+        let changes: Vec<crate::widgets::ViewerGitChange> = (1..=6)
+            .map(|i| crate::widgets::ViewerGitChange {
+                path: format!("src/file_{i}.rs"),
+                original_path: None,
+                status: crate::widgets::ViewerGitStatus::Modified,
+                diff_stat: Some(crate::widgets::ViewerDiffStat {
+                    added: i,
+                    deleted: 1,
+                    binary: false,
+                }),
+            })
+            .collect();
+        let actions = reduce(
+            &mut model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::Snapshot {
+                request_id: gen1,
+                tree: vec![crate::widgets::ViewerTreeEntry {
+                    path: "src/file_1.rs".into(),
+                    name: "file_1.rs".into(),
+                    depth: 0,
+                    is_dir: false,
+                    is_expanded: false,
+                    status: Some(crate::widgets::ViewerGitStatus::Modified),
+                }],
+                tree_truncated: false,
+                is_git_repo: true,
+                branch: Some("main".into()),
+                git_changes: changes,
+                git_error: None,
+            })),
+        );
+        let diff_req_id = match actions.as_slice() {
+            [SessionUiAction::ViewerLoadDiff { request_id, path }] => {
+                assert_eq!(path, "src/file_1.rs");
+                *request_id
+            }
+            other => panic!("expected one initial ViewerLoadDiff, got {other:?}"),
+        };
+        let retry_actions = reduce(
+            &mut model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::Error {
+                scope: crate::widgets::ViewerErrorScope::Diff {
+                    request_id: diff_req_id,
+                },
+                message: "permission denied reading diff".into(),
+            })),
+        );
+        assert!(
+            retry_actions.is_empty(),
+            "failed diff load must halt instead of auto-retrying: {retry_actions:?}"
+        );
+        let diff_screen = rendered(&model, 130, 36);
+        assert!(diff_screen.contains("! permission denied reading diff"));
+
+        // 2. S10: Navigating past the 4th changed file windows the selector and shows 5/6.
+        for _ in 0..4 {
+            let _ = reduce(
+                &mut model,
+                SessionUiInput::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)),
+            );
+        }
+        assert_eq!(model.viewer_diff_index, 4);
+        let windowed = rendered(&model, 130, 36);
+        assert!(windowed.contains("file_5.rs"), "{windowed}");
+        assert!(windowed.contains("5/6"), "{windowed}");
+
+        // 3. S3: Preview error renders inside the Files preview well cleanly.
+        let _ = reduce(
+            &mut model,
+            SessionUiInput::Key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT)),
+        );
+        let preview_actions = reduce(
+            &mut model,
+            SessionUiInput::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
+        );
+        let preview_req_id = match preview_actions.as_slice() {
+            [SessionUiAction::ViewerLoadPreview { request_id, .. }] => *request_id,
+            other => panic!("expected ViewerLoadPreview, got {other:?}"),
+        };
+        assert!(
+            reduce(
+                &mut model,
+                SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::Error {
+                    scope: crate::widgets::ViewerErrorScope::Preview {
+                        request_id: preview_req_id,
+                    },
+                    message: "cannot preview symlink".into(),
+                })),
+            )
+            .is_empty()
+        );
+        let preview_screen = rendered(&model, 130, 36);
+        assert!(preview_screen.contains("! cannot preview symlink"));
+
+        // 4. S2: On narrow terminals where the right pane is hidden, Alt+Enter inserts a newline
+        //    in Composer and Alt+Down / Ctrl+Left do not mutate hidden viewer state.
+        model.size = (80, 24);
+        model.viewer_files_in_preview = false;
+        let tree_idx_before = model.viewer_tree_index;
+        let width_before = model.right_pane_width;
+        assert!(
+            reduce(
+                &mut model,
+                SessionUiInput::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL)),
+            )
+            .is_empty()
+        );
+        assert_eq!(model.right_pane_width, width_before);
+        assert!(
+            reduce(
+                &mut model,
+                SessionUiInput::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)),
+            )
+            .is_empty()
+        );
+        assert_eq!(model.viewer_tree_index, tree_idx_before);
+        model.composer = "line1".into();
+        let _ = reduce(
+            &mut model,
+            SessionUiInput::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
+        );
+        assert_eq!(model.composer, "line1\n");
     }
 }
