@@ -783,153 +783,24 @@ fn write_provider_reply(
     }
 }
 
+/// Complete post-exit PTY report (exit status, paired DEC/Kitty modes, cleanup receipt, final screen).
 #[cfg(unix)]
-struct TerminalCapture {
-    bytes: Vec<u8>,
-    parser: vt100::Parser,
-}
-
+#[allow(unused_imports)]
+pub use latte_term_test::PtyExitReport;
+/// Immutable 2D VT100/TrueColor screen snapshot provided by the shared `latte-term-test` crate.
 #[cfg(unix)]
-struct Capture {
-    state: Mutex<TerminalCapture>,
-    changed: Condvar,
-}
-
-/// Immutable 2D VT100 screen snapshot reconstructed from the PTY output stream.
+#[allow(unused_imports)]
+pub use latte_term_test::TerminalScreen as PtyScreen;
+/// Re-export shared Unix process-group exit assertion from `latte-term-test`.
 #[cfg(unix)]
-#[derive(Clone, Debug)]
-pub struct PtyScreen {
-    screen: vt100::Screen,
-}
+#[allow(unused_imports)]
+pub use latte_term_test::assert_process_group_gone;
 
-#[cfg(unix)]
-impl PtyScreen {
-    pub fn from_bytes(bytes: &[u8], rows: u16, cols: u16) -> Self {
-        let nz_rows = std::num::NonZeroU16::new(rows).expect("screen rows must be non-zero");
-        let nz_cols = std::num::NonZeroU16::new(cols).expect("screen cols must be non-zero");
-        let mut parser = vt100::Parser::new(nz_rows, nz_cols, 256);
-        parser.process(bytes);
-        Self {
-            screen: parser.screen().clone(),
-        }
-    }
-
-    pub fn size(&self) -> (u16, u16) {
-        let (rows, cols) = self.screen.size();
-        (rows.get(), cols.get())
-    }
-
-    pub fn is_alternate_screen(&self) -> bool {
-        self.screen.alternate_screen()
-    }
-
-    pub fn bracketed_paste_enabled(&self) -> bool {
-        self.screen.bracketed_paste()
-    }
-
-    pub fn cursor_visible(&self) -> bool {
-        !self.screen.hide_cursor()
-    }
-
-    pub fn cursor_position(&self) -> (u16, u16) {
-        self.screen.cursor_position()
-    }
-
-    pub fn cell(&self, row: u16, col: u16) -> Option<&vt100::Cell> {
-        self.screen.cell(row, col)
-    }
-
-    pub fn row(&self, row: u16) -> String {
-        let (_, cols) = self.size();
-        self.screen
-            .rows(0, cols)
-            .nth(usize::from(row))
-            .unwrap_or_default()
-            .trim_end_matches(' ')
-            .to_owned()
-    }
-
-    pub fn rows(&self) -> Vec<String> {
-        let (_, cols) = self.size();
-        self.screen
-            .rows(0, cols)
-            .map(|line| line.trim_end_matches(' ').to_owned())
-            .collect()
-    }
-
-    pub fn text(&self) -> String {
-        self.rows().join("\n")
-    }
-
-    pub fn region_text(&self, start_row: u16, start_col: u16, height: u16, width: u16) -> String {
-        let (rows, cols) = self.size();
-        if start_row >= rows || start_col >= cols || height == 0 || width == 0 {
-            return String::new();
-        }
-        let clamped_width = width.min(cols - start_col);
-        let row_count = usize::from(height.min(rows - start_row));
-        self.screen
-            .rows(start_col, clamped_width)
-            .skip(usize::from(start_row))
-            .take(row_count)
-            .map(|line| line.trim_end_matches(' ').to_owned())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    pub fn contains(&self, needle: &str) -> bool {
-        self.text().contains(needle)
-    }
-
-    pub fn count_occurrences(&self, needle: &str) -> usize {
-        self.text().matches(needle).count()
-    }
-
-    pub fn find_rows(&self, needle: &str) -> Vec<(u16, String)> {
-        self.rows()
-            .into_iter()
-            .enumerate()
-            .filter_map(|(idx, line)| {
-                line.contains(needle)
-                    .then(|| (u16::try_from(idx).unwrap_or(u16::MAX), line))
-            })
-            .collect()
-    }
-
-    pub fn row_has_cell(&self, row: u16, mut predicate: impl FnMut(&vt100::Cell) -> bool) -> bool {
-        let (rows, cols) = self.size();
-        if row >= rows {
-            return false;
-        }
-        (0..cols).any(|col| self.screen.cell(row, col).is_some_and(&mut predicate))
-    }
-
-    pub fn frame_dump(&self) -> String {
-        use std::fmt::Write as _;
-
-        let (rows, cols) = self.size();
-        let (cursor_row, cursor_col) = self.cursor_position();
-        let mut dump = String::new();
-        let _ = writeln!(
-            dump,
-            "pty_screen {rows}x{cols} alt={} cursor_visible={} cursor=({cursor_row},{cursor_col})",
-            self.is_alternate_screen(),
-            self.cursor_visible()
-        );
-        for (idx, line) in self.rows().into_iter().enumerate() {
-            let _ = writeln!(dump, "{idx:02} | {line}");
-        }
-        dump
-    }
-}
-
+/// Ergonomic test-suite adapter over [`latte_term_test::PtySession`] preserving `40x120` defaults
+/// and panic-on-I/O-error helpers for `latte-code` E2E journeys.
 #[cfg(unix)]
 pub struct PtySession {
-    input: Option<std::fs::File>,
-    output: Arc<Capture>,
-    child: Option<std::process::Child>,
-    reader: Option<thread::JoinHandle<()>>,
-    process_group: i32,
+    inner: latte_term_test::PtySession,
 }
 
 #[cfg(unix)]
@@ -938,285 +809,80 @@ impl PtySession {
         Self::spawn_with_size(command, 40, 120)
     }
 
-    pub fn spawn_with_size(mut command: Command, rows: u16, columns: u16) -> Self {
-        use std::os::unix::process::CommandExt;
-        static DETACH_HOST_TTY: std::sync::Once = std::sync::Once::new();
-
-        // Detach the test runner from any interactive caller's controlling `/dev/tty` so
-        // Crossterm queries the test PTY slave (`STDOUT_FILENO`) rather than the host shell.
-        DETACH_HOST_TTY.call_once(|| {
-            let _ = nix::unistd::setsid();
-        });
-
-        let nz_rows = std::num::NonZeroU16::new(rows).expect("PTY rows must be non-zero");
-        let nz_cols = std::num::NonZeroU16::new(columns).expect("PTY columns must be non-zero");
-        let pty = nix::pty::openpty(
-            Some(&nix::pty::Winsize {
-                ws_row: rows,
-                ws_col: columns,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
-            }),
-            None::<&nix::sys::termios::Termios>,
-        )
-        .unwrap();
-        let master = std::fs::File::from(pty.master);
-        let input = master.try_clone().unwrap();
-        let slave_stdout = pty.slave.try_clone().unwrap();
-        let slave_stderr = pty.slave.try_clone().unwrap();
-        command
-            .stdin(Stdio::from(pty.slave))
-            .stdout(Stdio::from(slave_stdout))
-            .stderr(Stdio::from(slave_stderr));
-        command.process_group(0);
-        let child = command.spawn().unwrap();
-        let process_group = i32::try_from(child.id()).unwrap();
-        let output = Arc::new(Capture {
-            state: Mutex::new(TerminalCapture {
-                bytes: Vec::new(),
-                parser: vt100::Parser::new(nz_rows, nz_cols, 256),
-            }),
-            changed: Condvar::new(),
-        });
-        let reader_output = Arc::clone(&output);
-        let reader = thread::spawn(move || {
-            let mut stream = master;
-            let mut buffer = [0_u8; 4096];
-            loop {
-                match stream.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => {
-                        let mut state = reader_output
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        state.bytes.extend_from_slice(&buffer[..count]);
-                        state.parser.process(&buffer[..count]);
-                        drop(state);
-                        reader_output.changed.notify_all();
-                    }
-                }
-            }
-            reader_output.changed.notify_all();
-        });
+    pub fn spawn_with_size(command: Command, rows: u16, columns: u16) -> Self {
         Self {
-            input: Some(input),
-            output,
-            child: Some(child),
-            reader: Some(reader),
-            process_group,
+            inner: latte_term_test::PtySession::spawn_with_size(command, rows, columns)
+                .expect("spawn test PTY session"),
         }
     }
 
     pub fn write(&mut self, bytes: &[u8]) {
-        self.input.as_mut().unwrap().write_all(bytes).unwrap();
+        self.inner.write(bytes).expect("write to test PTY");
     }
 
     pub fn paste_bracketed(&mut self, text: &str) {
-        let mut frame = Vec::with_capacity(text.len() + 12);
-        frame.extend_from_slice(b"\x1b[200~");
-        frame.extend_from_slice(text.as_bytes());
-        frame.extend_from_slice(b"\x1b[201~");
-        self.write(&frame);
+        self.inner
+            .paste_bracketed(text)
+            .expect("write bracketed paste to test PTY");
     }
 
     pub fn resize(&mut self, rows: u16, columns: u16) {
-        let nz_rows = std::num::NonZeroU16::new(rows).expect("PTY rows must be non-zero");
-        let nz_cols = std::num::NonZeroU16::new(columns).expect("PTY columns must be non-zero");
-        {
-            let mut state = self
-                .output
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.parser.set_size(nz_rows, nz_cols);
-        }
-        self.output.changed.notify_all();
-        let status = Command::new("stty")
-            .args(["rows", &rows.to_string(), "cols", &columns.to_string()])
-            .stdin(Stdio::from(
-                self.input.as_ref().unwrap().try_clone().unwrap(),
-            ))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "failed to resize test PTY");
-        nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(self.process_group),
-            nix::sys::signal::Signal::SIGWINCH,
-        )
-        .unwrap();
+        self.inner
+            .resize(rows, columns)
+            .expect("failed to resize test PTY");
     }
 
     pub fn screen(&self) -> PtyScreen {
-        let state = self
-            .output
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        PtyScreen {
-            screen: state.parser.screen().clone(),
-        }
+        self.inner.screen()
     }
 
     pub fn wait_for_screen(
         &self,
         timeout: Duration,
-        mut predicate: impl FnMut(&PtyScreen) -> bool,
+        predicate: impl FnMut(&PtyScreen) -> bool,
     ) -> bool {
-        let deadline = Instant::now() + timeout;
-        let mut state = self
-            .output
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            let snapshot = PtyScreen {
-                screen: state.parser.screen().clone(),
-            };
-            if predicate(&snapshot) {
-                return true;
-            }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
-            let waited = self.output.changed.wait_timeout(state, remaining).unwrap();
-            state = waited.0;
-            if waited.1.timed_out() {
-                let final_snapshot = PtyScreen {
-                    screen: state.parser.screen().clone(),
-                };
-                return predicate(&final_snapshot);
-            }
-        }
+        self.inner.wait_for_screen(timeout, predicate)
     }
 
     pub fn wait_for_screen_text(&self, needle: &str, timeout: Duration) -> bool {
-        self.wait_for_screen(timeout, |screen| screen.contains(needle))
+        self.inner.wait_for_screen_text(&[needle], &[], timeout)
     }
 
     pub fn wait_for_output(&self, needle: &[u8], timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let mut state = self
-            .output
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if state
-                .bytes
-                .windows(needle.len())
-                .any(|window| window == needle)
-            {
-                return true;
-            }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
-            let waited = self.output.changed.wait_timeout(state, remaining).unwrap();
-            state = waited.0;
-            if waited.1.timed_out() {
-                return state
-                    .bytes
-                    .windows(needle.len())
-                    .any(|window| window == needle);
-            }
-        }
+        self.inner.wait_for_output(needle, timeout)
     }
 
     pub fn wait_for_visible_text(&self, needle: &str, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let mut state = self
-            .output
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if terminal_visible_text(&state.bytes).contains(needle) {
-                return true;
-            }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
-            let waited = self.output.changed.wait_timeout(state, remaining).unwrap();
-            state = waited.0;
-            if waited.1.timed_out() {
-                return terminal_visible_text(&state.bytes).contains(needle);
-            }
-        }
+        wait_until(timeout, || {
+            terminal_visible_text(&self.inner.output()).contains(needle)
+        })
     }
 
     pub fn output(&self) -> Vec<u8> {
-        self.output
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .bytes
-            .clone()
+        self.inner.output()
     }
 
     pub fn wait_for_growth(&self, previous_len: usize, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let mut state = self
-            .output
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while state.bytes.len() <= previous_len {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
-            let waited = self.output.changed.wait_timeout(state, remaining).unwrap();
-            state = waited.0;
-            if waited.1.timed_out() {
-                return state.bytes.len() > previous_len;
-            }
-        }
-        true
+        self.inner.wait_for_growth(previous_len, timeout)
     }
 
     pub fn is_running(&mut self) -> bool {
-        self.child.as_mut().unwrap().try_wait().unwrap().is_none()
+        self.inner.is_running().expect("poll test PTY child status")
     }
 
     pub fn send_sigint(&self) {
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(self.process_group),
-            nix::sys::signal::Signal::SIGINT,
-        )
-        .unwrap();
+        self.inner.send_sigint().expect("send SIGINT to test PTY");
     }
 
-    pub fn finish(mut self, timeout: Duration) -> (std::process::ExitStatus, Vec<u8>) {
-        self.input.take();
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let group = nix::unistd::Pid::from_raw(self.process_group);
-                let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
-                let child = self.child.as_mut().unwrap();
-                let _ = child.kill();
-                let _ = child.wait();
-                self.child.take();
-                if let Some(reader) = self.reader.take() {
-                    let _ = reader.join();
-                }
-                panic!(
-                    "PTY child exceeded {timeout:?}: {}",
-                    String::from_utf8_lossy(&self.output())
-                );
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
-        self.child.take();
-        if let Some(reader) = self.reader.take() {
-            reader.join().unwrap();
-        }
-        (status, self.output())
+    pub fn finish_report(self, timeout: Duration) -> PtyExitReport {
+        self.inner
+            .finish(timeout)
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    pub fn finish(self, timeout: Duration) -> (std::process::ExitStatus, Vec<u8>) {
+        let report = self.finish_report(timeout);
+        (report.status, report.output)
     }
 }
 
@@ -1260,24 +926,6 @@ fn terminal_visible_text(output: &[u8]) -> String {
     String::from_utf8_lossy(&visible).into_owned()
 }
 
-#[cfg(unix)]
-impl Drop for PtySession {
-    fn drop(&mut self) {
-        self.input.take();
-        if let Some(mut child) = self.child.take()
-            && child.try_wait().ok().flatten().is_none()
-        {
-            let group = nix::unistd::Pid::from_raw(self.process_group);
-            let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-    }
-}
-
 pub fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -1287,21 +935,4 @@ pub fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> boo
         thread::sleep(Duration::from_millis(20));
     }
     predicate()
-}
-
-#[cfg(unix)]
-pub fn assert_process_group_gone(pgid: i32, timeout: Duration) {
-    let gone = wait_until(timeout, || {
-        matches!(
-            nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), None),
-            Err(nix::errno::Errno::ESRCH)
-        )
-    });
-    if !gone {
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(pgid),
-            nix::sys::signal::Signal::SIGKILL,
-        );
-    }
-    assert!(gone, "process group {pgid} survived its terminal boundary");
 }

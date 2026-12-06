@@ -1332,6 +1332,7 @@ dependencies = [
  "latte-headless",
  "latte-lens",
  "latte-server",
+ "latte-term-test",
  "latte-tui",
  "nix 0.30.1",
  "ratatui",
@@ -1345,7 +1346,6 @@ dependencies = [
  "tokio",
  "urlencoding",
  "uuid",
- "vt100",
 ]
 
 [[package]]
@@ -1401,7 +1401,7 @@ dependencies = [
 [[package]]
 name = "latte-lens"
 version = "0.3.0"
-source = "git+https://github.com/latte-co/latte-lens?rev=0f928f02eae92990de49d9574d1603a538a5db59#0f928f02eae92990de49d9574d1603a538a5db59"
+source = "git+https://github.com/latte-co/latte-lens?rev=9d4f490c40d4519dc239a82588a884b7bfabc1c5#9d4f490c40d4519dc239a82588a884b7bfabc1c5"
 dependencies = [
  "anyhow",
  "base64",
@@ -1445,6 +1445,17 @@ dependencies = [
  "tower-http",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "latte-term-test"
+version = "0.1.0"
+source = "git+https://github.com/latte-co/latte-lens?rev=9d4f490c40d4519dc239a82588a884b7bfabc1c5#9d4f490c40d4519dc239a82588a884b7bfabc1c5"
+dependencies = [
+ "nix 0.30.1",
+ "serde",
+ "serde_json",
+ "vt100",
 ]
 
 [[package]]

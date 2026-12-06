@@ -158,16 +158,16 @@ Never substitute "the mock was called" for wire-contract assertions, and never l
 
 ### 5.3 PTY and VT100 Screen Emulation
 
-Use `PtySession` and `PtyScreen` (`crates/latte-code/tests/e2e/support.rs`) for TUI E2E scenarios:
+Use `PtySession` and `PtyScreen` (`crates/latte-code/tests/e2e/support.rs`, backed by the shared `latte-term-test` crate from `latte-lens`) for TUI E2E scenarios:
 
-- Prefer `pty.wait_for_screen(timeout, |screen| ...)` and `pty.screen()` over raw byte substring matching whenever asserting 2D layout, cleared regions (`region_text`), exact occurrence counts (`count_occurrences`), cursor coordinates/visibility, wide CJK/Emoji graphemes, or cell attributes (`row_has_cell`); `PtySession` feeds output incrementally into a live `vt100::Parser` whose dimensions stay synchronized across `pty.resize(rows, cols)`;
+- Prefer `pty.wait_for_screen(timeout, |screen| ...)` and `pty.screen()` over raw byte substring matching whenever asserting 2D layout, cleared regions (`region_text`), exact occurrence counts (`count_occurrences`), cursor coordinates/visibility, wide CJK/Emoji graphemes, or TrueColor/SGR cell styles (`find_styled`, `style_at`, `row_has_cell`); `PtySession` feeds output incrementally into `latte_term_test::TerminalEmulator`, preserving both dimensions and the paired terminal-mode ledger across `pty.resize(rows, cols)`;
 - Include `pty.screen().frame_dump()` in assertion failure messages so any failed TUI scenario prints the numbered 2D viewport and cursor state;
 - Wait for explicit TUI readiness or rendered screen text before sending keystrokes;
 - Encode keys using real Crossterm key sequences and bracketed paste payloads via `pty.paste_bracketed(...)`;
 - For guarded actions such as permission approvals and `Unknown` reconciliation, first prove that inert keys cause zero state transitions before sending the explicit confirmation key;
-- After exit, verify paired restoration of terminal modes including alternate screen and bracketed paste (`PtyScreen::from_bytes` reporting `!is_alternate_screen()` and `!bracketed_paste_enabled()`) as well as keyboard enhancement;
+- After exit, prefer `pty.finish_report(timeout)` to assert paired DEC/Kitty mode restoration (`report.modes.restored`, `report.modes.kitty_keyboard_depth == 0`, `report.modes.disabled_private_modes`) and reaped process-group teardown (`report.cleanup.process_group_reaped`);
 - Continuously drain the PTY reader until EOF rather than stopping reads as soon as the child exits;
-- Terminate the entire process group and reap the child on both `Drop` and timeout paths.
+- Terminate the entire process group (`SIGTERM` -> `SIGKILL` -> `ESRCH`) and reap the child on both `Drop` and timeout paths.
 
 Never use fixed `sleep` calls to prove readiness or event ordering. Fixed waits with explanatory comments are permitted only when testing a time window defined by the product protocol itself, such as the double-`Ctrl+C` quit debounce window.
 

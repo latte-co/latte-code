@@ -476,24 +476,21 @@ fn vt100_screen_emulator_verifies_wide_graphemes_styles_resize_and_composer_rese
         pty.screen().frame_dump()
     );
     let popup = pty.screen();
-    let (new_row, _) = popup
-        .find_rows("/new")
-        .into_iter()
-        .next()
-        .expect("/new row present");
-    let (sessions_row, _) = popup
-        .find_rows("/sessions")
-        .into_iter()
-        .next()
-        .expect("/sessions row present");
-    assert!(popup.row_has_cell(new_row, vt100::Cell::bold));
-    assert!(!popup.row_has_cell(sessions_row, vt100::Cell::bold));
+    let (new_row, _, new_styles) = popup.find_styled("/new").expect("/new styled cells");
+    let (sessions_row, _, sessions_styles) = popup
+        .find_styled("/sessions")
+        .expect("/sessions styled cells");
+    assert!(new_row < sessions_row);
+    assert!(new_styles.iter().all(|style| style.bold));
+    assert!(sessions_styles.iter().all(|style| !style.bold));
 
     pty.write(b"\x1b[B");
     assert!(
         pty.wait_for_screen(Duration::from_secs(5), |screen| {
             screen.row(sessions_row).contains("› /sessions")
-                && screen.row_has_cell(sessions_row, vt100::Cell::bold)
+                && screen
+                    .find_styled("/sessions")
+                    .is_some_and(|(_, _, styles)| styles.iter().all(|style| style.bold))
         }),
         "Down arrow did not move bold highlight to /sessions:\n{}",
         pty.screen().frame_dump()
@@ -569,13 +566,22 @@ fn vt100_screen_emulator_verifies_wide_graphemes_styles_resize_and_composer_rese
     assert!(!pty.screen().row_has_cell(99, |_| true));
 
     pty.write(F10);
-    let (status, raw_bytes) = pty.finish(Duration::from_secs(5));
-    assert!(status.success());
+    let report = pty.finish_report(Duration::from_secs(5));
+    assert!(report.status.success());
+    assert!(report.cleanup.process_group_reaped);
+    assert!(
+        report.modes.restored,
+        "terminal modes leaked across resize and exit: {:?}",
+        report.modes
+    );
+    assert!(report.modes.disabled_private_modes.contains(&1049));
+    assert!(report.modes.disabled_private_modes.contains(&2004));
+    assert_eq!(report.modes.kitty_keyboard_depth, 0);
     provider.assert_consumed();
 
     // Replaying the full session stream to termination confirms LeaveAlternateScreen and
     // DisableBracketedPaste restored the primary terminal state cleanly.
-    let post_exit = PtyScreen::from_bytes(&raw_bytes, 24, 76);
+    let post_exit = PtyScreen::from_bytes(&report.output, 24, 76);
     assert!(!post_exit.is_alternate_screen());
     assert!(!post_exit.bracketed_paste_enabled());
 }
@@ -756,8 +762,14 @@ fn vt100_multi_turn_conversation_preserves_wire_history_and_executes_queued_foll
     );
 
     pty.write(F10);
-    let (status, _) = pty.finish(Duration::from_secs(5));
-    assert!(status.success());
+    let report = pty.finish_report(Duration::from_secs(5));
+    assert!(report.status.success());
+    assert!(report.cleanup.process_group_reaped);
+    assert!(
+        report.modes.restored,
+        "terminal modes leaked on exit: {:?}",
+        report.modes
+    );
     provider.assert_consumed();
 }
 
@@ -981,8 +993,14 @@ fn vt100_editorial_stage_latte_lens_tabs_split_resize_and_modal_cursor() {
     }));
 
     pty.write(F10);
-    let (status, _) = pty.finish(Duration::from_secs(5));
-    assert!(status.success());
+    let report = pty.finish_report(Duration::from_secs(5));
+    assert!(report.status.success());
+    assert!(report.cleanup.process_group_reaped);
+    assert!(
+        report.modes.restored,
+        "terminal modes leaked on exit: {:?}",
+        report.modes
+    );
     provider.assert_consumed();
 }
 
@@ -1121,6 +1139,19 @@ fn vt100_markdown_tables_code_cards_and_tool_phase_folding() {
         rendered.frame_dump()
     );
 
+    // Inline code uses clean foreground-only ice-blue (#7fb7d7) without literal backticks.
+    let (_, _, inline_styles) = rendered
+        .find_styled("crates/latte-tui")
+        .expect("styled inline code span");
+    assert!(inline_styles.iter().all(|style| {
+        style.fg
+            == latte_term_test::TerminalColor::Rgb {
+                r: 127,
+                g: 183,
+                b: 215,
+            }
+    }));
+
     // Ctrl+O expands the folded tool phase cluster and folds it back cleanly.
     pty.write(CTRL_O);
     assert!(
@@ -1159,7 +1190,13 @@ fn vt100_markdown_tables_code_cards_and_tool_phase_folding() {
     }));
 
     pty.write(F10);
-    let (status, _) = pty.finish(Duration::from_secs(5));
-    assert!(status.success());
+    let report = pty.finish_report(Duration::from_secs(5));
+    assert!(report.status.success());
+    assert!(report.cleanup.process_group_reaped);
+    assert!(
+        report.modes.restored,
+        "terminal modes leaked on exit: {:?}",
+        report.modes
+    );
     provider.assert_consumed();
 }
