@@ -9,9 +9,15 @@ use crate::{
         ArgumentPolicy, BUILTINS, BuiltinCommand, CommandAvailability, CommandContext,
         CommandDescriptor, SlashResolution, command_availability, resolve_slash, slash_suggestions,
     },
+    widgets::{
+        TabBarHitboxes, TabItem, ViewerGitStatus, WorkspaceViewerProjection, WorkspaceViewerUpdate,
+        clean_tool_label_and_summary, palette, render_code_well, render_diff_well,
+        render_markdown_lines, render_tab_bar, summarize_tool_cluster, word_wrap,
+    },
 };
 use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use latte_core::{
     ContextUsage, EffectId, FailureCode, IdSource, QueuedFollowUpStatus, SessionId,
@@ -155,6 +161,9 @@ pub enum SessionUiInput {
         session_id: SessionId,
         usage: Box<ContextUsage>,
     },
+    /// Read-only workspace file tree, syntax-highlighted preview, or Git diff
+    /// pushed asynchronously from the background `latte-lens` worker.
+    ViewerUpdate(Box<WorkspaceViewerUpdate>),
 }
 
 /// Runtime completion delivered back to the terminal adapter. Submission
@@ -200,6 +209,7 @@ pub enum SessionUiFeedback {
     Command(Result<String, String>),
     Compaction(Result<String, String>),
     SessionManagement(Result<SessionManagementOutcome, String>),
+    ViewerUpdate(Box<WorkspaceViewerUpdate>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -296,6 +306,11 @@ impl SessionUiFeedback {
             result,
         }
     }
+
+    #[must_use]
+    pub fn viewer_update(update: WorkspaceViewerUpdate) -> Self {
+        Self::ViewerUpdate(Box::new(update))
+    }
 }
 
 /// UI commands are session-level requests. The caller maps them to the
@@ -387,6 +402,29 @@ pub enum SessionUiAction {
         mode: latte_core::PermissionMode,
     },
     RefreshSnapshots,
+    /// Request a bounded background refresh of the workspace tree and Git
+    /// changes via `latte-lens`.
+    ViewerRefresh {
+        request_id: u64,
+    },
+    /// Request lazy expansion of one relative directory in the right pane's
+    /// `Files` tree via `latte-lens`.
+    ViewerExpandDir {
+        refresh_gen: u64,
+        path: String,
+    },
+    /// Request a content-safe, syntax-highlighted file preview via
+    /// `latte-lens`.
+    ViewerLoadPreview {
+        request_id: u64,
+        path: String,
+    },
+    /// Request an annotated unified diff for one relative path via
+    /// `latte-lens`.
+    ViewerLoadDiff {
+        request_id: u64,
+        path: String,
+    },
     Quit,
 }
 
@@ -477,6 +515,37 @@ struct ModelPickerState {
 /// Alias for [`latte_core::PermissionMode`] kept on the TUI session surface.
 pub type SessionPermissionMode = latte_core::PermissionMode;
 
+/// Active tab inside the right-hand workspace pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RightPaneTab {
+    #[default]
+    Overview,
+    Files,
+    Diff,
+}
+
+impl RightPaneTab {
+    const ALL: [Self; 3] = [Self::Overview, Self::Files, Self::Diff];
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Overview => Self::Files,
+            Self::Files => Self::Diff,
+            Self::Diff => Self::Overview,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Files => "Files",
+            Self::Diff => "Diff",
+        }
+    }
+}
+
 /// The composer is the default and owns every printable character. Transcript
 /// shortcuts are reachable only after an explicit mode switch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -508,6 +577,7 @@ struct SubmissionRefreshState {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SessionUiModel {
     /// Environment metadata resolved by the startup composition root. This is
     /// display-only and intentionally excludes every credential-bearing
@@ -626,6 +696,36 @@ pub struct SessionUiModel {
     /// selected one; refreshes piggyback on authoritative snapshot reloads, so
     /// it is display-only and never an authority source.
     pub context_usage: Option<(SessionId, ContextUsage)>,
+    /// Whether the right tabbed workspace pane (`Overview` / `Files` / `Diff`)
+    /// is visible on wide viewports (`width >= 104 && height >= 12`).
+    pub right_pane_open: bool,
+    /// Active tab inside the right workspace pane.
+    pub right_pane_tab: RightPaneTab,
+    /// Optional user-resized width for the right workspace pane (`Ctrl+Left` /
+    /// `Ctrl+Right` or dragging the vertical divider). When `None`, the pane
+    /// auto-sizes to its active tab (compact for `Overview`, wider for code
+    /// preview and `Diff`).
+    pub right_pane_width: Option<u16>,
+    /// Whether inline tool metadata and result wells are expanded in the
+    /// transcript (`Ctrl+O`).
+    pub tools_expanded: bool,
+    /// Pure read-only workspace projection fed asynchronously by `latte-lens`.
+    pub viewer: WorkspaceViewerProjection,
+    /// Currently selected relative file path for preview or diff inspection.
+    pub viewer_selected_file: Option<String>,
+    /// Selected row index inside the `Files` tree list.
+    pub viewer_tree_index: usize,
+    /// When `true`, the `Files` tab displays the syntax-highlighted code
+    /// preview well instead of the file tree.
+    pub viewer_files_in_preview: bool,
+    /// Selected index inside the `Diff` changed-files list.
+    pub viewer_diff_index: usize,
+    /// Vertical scroll offset inside the right workspace pane (`Files` / `Diff`).
+    pub viewer_v_scroll: u16,
+    /// Horizontal pan offset inside code preview and diff wells.
+    pub viewer_h_scroll: u16,
+    /// Active mouse drag state for the 1px vertical pane divider.
+    dragging_split: bool,
 }
 
 impl Default for SessionUiModel {
@@ -689,6 +789,18 @@ impl Default for SessionUiModel {
             ctrl_c_exit_armed_until: None,
             ctrl_c_last_observed_at: None,
             context_usage: None,
+            right_pane_open: true,
+            right_pane_tab: RightPaneTab::Overview,
+            right_pane_width: None,
+            tools_expanded: false,
+            viewer: WorkspaceViewerProjection::default(),
+            viewer_selected_file: None,
+            viewer_tree_index: 0,
+            viewer_files_in_preview: false,
+            viewer_diff_index: 0,
+            viewer_v_scroll: 0,
+            viewer_h_scroll: 0,
+            dragging_split: false,
         }
     }
 }
@@ -1430,8 +1542,40 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             }
         }
         SessionUiInput::Key(key) => return reduce_key(model, key),
-        SessionUiInput::Mouse(mouse) => reduce_mouse(model, mouse),
+        SessionUiInput::Mouse(mouse) => return reduce_mouse(model, mouse),
         SessionUiInput::Paste(value) => reduce_paste(model, &value),
+        SessionUiInput::ViewerUpdate(update) => {
+            if !model.viewer.apply(*update) {
+                return Vec::new();
+            }
+            if model.viewer.tree.is_empty() {
+                model.viewer_tree_index = 0;
+            } else {
+                model.viewer_tree_index = model
+                    .viewer_tree_index
+                    .min(model.viewer.tree.len().saturating_sub(1));
+            }
+            let diff_paths = merged_changed_files(model);
+            if diff_paths.is_empty() {
+                model.viewer_diff_index = 0;
+            } else {
+                model.viewer_diff_index = model
+                    .viewer_diff_index
+                    .min(diff_paths.len().saturating_sub(1));
+                if model.right_pane_tab == RightPaneTab::Diff
+                    && model.viewer.active_diff.is_none()
+                    && let Some((target, _, _)) = diff_paths.get(model.viewer_diff_index)
+                {
+                    let target = target.clone();
+                    model.viewer_selected_file = Some(target.clone());
+                    let request_id = model.viewer.begin_diff();
+                    return vec![SessionUiAction::ViewerLoadDiff {
+                        request_id,
+                        path: target,
+                    }];
+                }
+            }
+        }
         SessionUiInput::Tick => {}
     }
     Vec::new()
@@ -1442,12 +1586,232 @@ fn reduce_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<SessionUiAction>
     reduce_key_at(model, key, Instant::now())
 }
 
-fn reduce_mouse(model: &mut SessionUiModel, mouse: MouseEvent) {
+fn switch_right_pane_tab(model: &mut SessionUiModel, tab: RightPaneTab) -> Vec<SessionUiAction> {
+    model.right_pane_open = true;
+    model.right_pane_tab = tab;
+    model.viewer_v_scroll = 0;
+    model.viewer_h_scroll = 0;
+    let mut actions = Vec::new();
+    if !model.viewer.initialized {
+        let request_id = model.viewer.begin_refresh();
+        actions.push(SessionUiAction::ViewerRefresh { request_id });
+    }
+    if tab == RightPaneTab::Diff {
+        let changed = merged_changed_files(model);
+        if let Some((path, _, _)) = changed
+            .get(model.viewer_diff_index)
+            .or_else(|| changed.first())
+        {
+            let needs_load = model
+                .viewer
+                .active_diff
+                .as_ref()
+                .is_none_or(|diff| diff.path != *path);
+            model.viewer_selected_file = Some(path.clone());
+            if needs_load {
+                let request_id = model.viewer.begin_diff();
+                actions.push(SessionUiAction::ViewerLoadDiff {
+                    request_id,
+                    path: path.clone(),
+                });
+            }
+        }
+    }
+    actions
+}
+
+fn open_file_in_preview(model: &mut SessionUiModel, path: String) -> Vec<SessionUiAction> {
+    model.right_pane_open = true;
+    model.right_pane_tab = RightPaneTab::Files;
+    model.viewer_files_in_preview = true;
+    model.viewer_selected_file = Some(path.clone());
+    model.viewer_v_scroll = 0;
+    model.viewer_h_scroll = 0;
+    let request_id = model.viewer.begin_preview();
+    vec![SessionUiAction::ViewerLoadPreview { request_id, path }]
+}
+
+fn open_file_in_diff(model: &mut SessionUiModel, path: String) -> Vec<SessionUiAction> {
+    model.right_pane_open = true;
+    model.right_pane_tab = RightPaneTab::Diff;
+    model.viewer_selected_file = Some(path.clone());
+    model.viewer_v_scroll = 0;
+    model.viewer_h_scroll = 0;
+    let changed = merged_changed_files(model);
+    if let Some(idx) = changed.iter().position(|(p, _, _)| p == &path) {
+        model.viewer_diff_index = idx;
+    }
+    let request_id = model.viewer.begin_diff();
+    vec![SessionUiAction::ViewerLoadDiff { request_id, path }]
+}
+
+fn adjust_right_pane_width(model: &mut SessionUiModel, delta: i16) {
+    let area = app_rect(Rect::new(0, 0, model.size.0, model.size.1));
+    if area.width < 104 {
+        return;
+    }
+    let state = visual_state(model);
+    let current = viewport_layout(area, state, model).right_pane.width;
+    let base = if current > 0 { current } else { 28 };
+    let max_right = area.width.saturating_sub(47).max(24);
+    let next = if delta >= 0 {
+        base.saturating_add(delta.unsigned_abs()).min(max_right)
+    } else {
+        base.saturating_sub(delta.unsigned_abs()).max(24)
+    };
+    model.right_pane_open = true;
+    model.right_pane_width = Some(next);
+}
+
+#[allow(clippy::too_many_lines)]
+fn reduce_mouse(model: &mut SessionUiModel, mouse: MouseEvent) -> Vec<SessionUiAction> {
+    let area = app_rect(Rect::new(0, 0, model.size.0, model.size.1));
+    let state = visual_state(model);
+    let layout = viewport_layout(area, state, model);
+    let in_right_pane = layout.right_pane.width > 0
+        && mouse.column >= layout.right_pane.x
+        && mouse.column < layout.right_pane.right()
+        && mouse.row >= layout.right_pane.y
+        && mouse.row < layout.right_pane.bottom();
+
     match mouse.kind {
-        MouseEventKind::ScrollUp => model.scroll = model.scroll.saturating_add(3),
-        MouseEventKind::ScrollDown => model.scroll = model.scroll.saturating_sub(3),
+        MouseEventKind::ScrollUp => {
+            if in_right_pane {
+                if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                    model.viewer_h_scroll = model.viewer_h_scroll.saturating_sub(4);
+                } else {
+                    model.viewer_v_scroll = model.viewer_v_scroll.saturating_sub(3);
+                }
+            } else {
+                model.scroll = model.scroll.saturating_add(3);
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if in_right_pane {
+                if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                    model.viewer_h_scroll = model.viewer_h_scroll.saturating_add(4);
+                } else {
+                    model.viewer_v_scroll = model.viewer_v_scroll.saturating_add(3);
+                }
+            } else {
+                model.scroll = model.scroll.saturating_sub(3);
+            }
+        }
+        MouseEventKind::ScrollLeft if in_right_pane => {
+            model.viewer_h_scroll = model.viewer_h_scroll.saturating_sub(4);
+        }
+        MouseEventKind::ScrollRight if in_right_pane => {
+            model.viewer_h_scroll = model.viewer_h_scroll.saturating_add(4);
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            // Start dragging the 1px vertical split divider (with +/-1 col forgiveness).
+            if let Some(div_x) = layout.divider_x
+                && mouse.column.abs_diff(div_x) <= 1
+                && mouse.row >= area.y
+                && mouse.row < area.bottom()
+            {
+                model.dragging_split = true;
+                return Vec::new();
+            }
+            if !in_right_pane {
+                return Vec::new();
+            }
+            // Row 0 of right pane: TabBar (`Overview` | `Files` | `Diff` | `×`).
+            if mouse.row == layout.right_pane.y {
+                let hitboxes = right_pane_tab_hitboxes(model, layout.right_pane);
+                if let Some(close_rect) = hitboxes.close_button
+                    && mouse.column >= close_rect.x
+                    && mouse.column < close_rect.right()
+                {
+                    model.right_pane_open = false;
+                    return Vec::new();
+                }
+                for (idx, rect) in hitboxes.tabs.iter().enumerate() {
+                    if mouse.column >= rect.x
+                        && mouse.column < rect.right()
+                        && let Some(&tab) = RightPaneTab::ALL.get(idx)
+                    {
+                        return switch_right_pane_tab(model, tab);
+                    }
+                }
+                return Vec::new();
+            }
+            // Body clicks inside `Files` or `Diff` or `Overview`.
+            let body_top = layout.right_pane.y.saturating_add(2);
+            if mouse.row < body_top {
+                return Vec::new();
+            }
+            let rel_row = usize::from(mouse.row - body_top);
+            match model.right_pane_tab {
+                RightPaneTab::Files => {
+                    if model.viewer_files_in_preview {
+                        if rel_row == 0 {
+                            // Clicking header row toggles back to tree (left side) or jumps to Diff (right side).
+                            let mid =
+                                layout.right_pane.x + layout.right_pane.width.saturating_sub(8);
+                            if mouse.column >= mid
+                                && let Some(path) = model.viewer_selected_file.clone()
+                            {
+                                return open_file_in_diff(model, path);
+                            }
+                            model.viewer_files_in_preview = false;
+                            model.viewer_v_scroll = 0;
+                            model.viewer_h_scroll = 0;
+                        }
+                    } else {
+                        let idx = usize::from(model.viewer_v_scroll).saturating_add(rel_row);
+                        if let Some(entry) = model.viewer.tree.get(idx).cloned() {
+                            model.viewer_tree_index = idx;
+                            if entry.is_dir {
+                                if entry.is_expanded {
+                                    model.viewer.collapse_directory(&entry.path);
+                                } else {
+                                    return vec![SessionUiAction::ViewerExpandDir {
+                                        refresh_gen: model.viewer.refresh_gen(),
+                                        path: entry.path,
+                                    }];
+                                }
+                            } else {
+                                return open_file_in_preview(model, entry.path);
+                            }
+                        }
+                    }
+                }
+                RightPaneTab::Diff => {
+                    let changed = merged_changed_files(model);
+                    let selector_rows = changed.len().min(4);
+                    if rel_row < selector_rows
+                        && let Some((path, _, _)) = changed.get(rel_row)
+                    {
+                        return open_file_in_diff(model, path.clone());
+                    }
+                }
+                RightPaneTab::Overview => {
+                    // Clicking any changed file listed in Overview jumps directly to Diff.
+                    let changed = merged_changed_files(model);
+                    let list_start = overview_changed_files_row_offset(model);
+                    if rel_row >= list_start {
+                        let file_idx = rel_row - list_start;
+                        if let Some((path, _, _)) = changed.get(file_idx) {
+                            return open_file_in_diff(model, path.clone());
+                        }
+                    }
+                }
+            }
+        }
+        MouseEventKind::Drag(MouseButton::Left) if model.dragging_split => {
+            if area.width >= 104 {
+                let desired_right = area.right().saturating_sub(mouse.column.saturating_add(1));
+                let max_right = area.width.saturating_sub(47).max(24);
+                model.right_pane_width = Some(desired_right.clamp(24, max_right));
+            }
+        }
+        MouseEventKind::Up(_) => {
+            model.dragging_split = false;
+        }
         _ => {}
     }
+    Vec::new()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1644,6 +2008,130 @@ fn reduce_key_at(model: &mut SessionUiModel, key: KeyEvent, now: Instant) -> Vec
         model.command_index = 0;
         model.help = false;
         return Vec::new();
+    }
+    if key.code == KeyCode::F(3)
+        || (key.code == KeyCode::Char('i') && key.modifiers == KeyModifiers::CONTROL)
+        || (key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL)
+    {
+        model.right_pane_open = !model.right_pane_open;
+        if model.right_pane_open && !model.viewer.initialized {
+            let request_id = model.viewer.begin_refresh();
+            return vec![SessionUiAction::ViewerRefresh { request_id }];
+        }
+        return Vec::new();
+    }
+    if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
+        model.tools_expanded = !model.tools_expanded;
+        return Vec::new();
+    }
+    if key.code == KeyCode::F(6) {
+        let next_tab = model.right_pane_tab.next();
+        return switch_right_pane_tab(model, next_tab);
+    }
+    if key.modifiers == KeyModifiers::CONTROL {
+        match key.code {
+            KeyCode::Left => {
+                adjust_right_pane_width(model, 4);
+                return Vec::new();
+            }
+            KeyCode::Right => {
+                adjust_right_pane_width(model, -4);
+                return Vec::new();
+            }
+            _ => {}
+        }
+    }
+    if key.modifiers == KeyModifiers::ALT {
+        match key.code {
+            KeyCode::Char('1') => return switch_right_pane_tab(model, RightPaneTab::Overview),
+            KeyCode::Char('2') => return switch_right_pane_tab(model, RightPaneTab::Files),
+            KeyCode::Char('3') => return switch_right_pane_tab(model, RightPaneTab::Diff),
+            KeyCode::Up => {
+                if model.right_pane_open {
+                    match model.right_pane_tab {
+                        RightPaneTab::Files if model.viewer_files_in_preview => {
+                            model.viewer_v_scroll = model.viewer_v_scroll.saturating_sub(3);
+                        }
+                        RightPaneTab::Files => {
+                            model.viewer_tree_index = model.viewer_tree_index.saturating_sub(1);
+                        }
+                        RightPaneTab::Diff => {
+                            let changed = merged_changed_files(model);
+                            if !changed.is_empty() {
+                                model.viewer_diff_index = model.viewer_diff_index.saturating_sub(1);
+                                if let Some((path, _, _)) = changed.get(model.viewer_diff_index) {
+                                    return open_file_in_diff(model, path.clone());
+                                }
+                            }
+                        }
+                        RightPaneTab::Overview => {}
+                    }
+                    return Vec::new();
+                }
+            }
+            KeyCode::Down => {
+                if model.right_pane_open {
+                    match model.right_pane_tab {
+                        RightPaneTab::Files if model.viewer_files_in_preview => {
+                            model.viewer_v_scroll = model.viewer_v_scroll.saturating_add(3);
+                        }
+                        RightPaneTab::Files if !model.viewer.tree.is_empty() => {
+                            model.viewer_tree_index = (model.viewer_tree_index + 1)
+                                .min(model.viewer.tree.len().saturating_sub(1));
+                        }
+                        RightPaneTab::Diff => {
+                            let changed = merged_changed_files(model);
+                            if !changed.is_empty() {
+                                model.viewer_diff_index = (model.viewer_diff_index + 1)
+                                    .min(changed.len().saturating_sub(1));
+                                if let Some((path, _, _)) = changed.get(model.viewer_diff_index) {
+                                    return open_file_in_diff(model, path.clone());
+                                }
+                            }
+                        }
+                        RightPaneTab::Files | RightPaneTab::Overview => {}
+                    }
+                    return Vec::new();
+                }
+            }
+            KeyCode::Left => {
+                if model.right_pane_open {
+                    if model.viewer_h_scroll > 0 {
+                        model.viewer_h_scroll = model.viewer_h_scroll.saturating_sub(6);
+                    } else if model.right_pane_tab == RightPaneTab::Files
+                        && model.viewer_files_in_preview
+                    {
+                        model.viewer_files_in_preview = false;
+                        model.viewer_v_scroll = 0;
+                    }
+                    return Vec::new();
+                }
+            }
+            KeyCode::Right => {
+                if model.right_pane_open {
+                    model.viewer_h_scroll = model.viewer_h_scroll.saturating_add(6);
+                    return Vec::new();
+                }
+            }
+            KeyCode::Enter
+                if model.right_pane_open && model.right_pane_tab == RightPaneTab::Files =>
+            {
+                if let Some(entry) = model.viewer.tree.get(model.viewer_tree_index).cloned() {
+                    if entry.is_dir {
+                        if entry.is_expanded {
+                            model.viewer.collapse_directory(&entry.path);
+                            return Vec::new();
+                        }
+                        return vec![SessionUiAction::ViewerExpandDir {
+                            refresh_gen: model.viewer.refresh_gen(),
+                            path: entry.path,
+                        }];
+                    }
+                    return open_file_in_preview(model, entry.path);
+                }
+            }
+            _ => {}
+        }
     }
     match model.focus {
         SessionFocus::Composer => reduce_composer_key(model, key),
@@ -3485,24 +3973,24 @@ enum VisualState {
     Complete,
 }
 
-pub const TERMINAL: Color = Color::Rgb(32, 44, 49);
-pub const TERMINAL_DEEP: Color = Color::Rgb(24, 34, 38);
-pub const SURFACE: Color = Color::Rgb(42, 55, 61);
-pub const SURFACE_STRONG: Color = Color::Rgb(52, 67, 74);
-pub const LINE: Color = Color::Rgb(83, 97, 104);
-pub const LINE_SOFT: Color = Color::Rgb(57, 71, 77);
-pub const TEXT: Color = Color::Rgb(244, 243, 239);
-pub const TEXT_SOFT: Color = Color::Rgb(199, 200, 196);
-pub const MUTED: Color = Color::Rgb(146, 153, 155);
-pub const FAINT: Color = Color::Rgb(102, 113, 118);
-pub const LATTE: Color = Color::Rgb(231, 187, 114);
-pub const LATTE_BRIGHT: Color = Color::Rgb(244, 207, 142);
-pub const GREEN: Color = Color::Rgb(113, 217, 154);
-pub const CYAN: Color = Color::Rgb(123, 199, 232);
-pub const RED: Color = Color::Rgb(240, 122, 120);
-pub const AMBER: Color = Color::Rgb(239, 183, 99);
-pub const DIFF_ADD: Color = Color::Rgb(168, 223, 183);
-pub const DIFF_REMOVE: Color = Color::Rgb(220, 153, 150);
+pub const TERMINAL: Color = palette::CANVAS;
+pub const TERMINAL_DEEP: Color = palette::PANE;
+pub const SURFACE: Color = palette::COMPOSER;
+pub const SURFACE_STRONG: Color = palette::USER_CARD;
+pub const LINE: Color = palette::BORDER;
+pub const LINE_SOFT: Color = palette::HAIRLINE;
+pub const TEXT: Color = palette::TEXT;
+pub const TEXT_SOFT: Color = palette::TEXT_SOFT;
+pub const MUTED: Color = palette::MUTED;
+pub const FAINT: Color = palette::FAINT;
+pub const LATTE: Color = palette::LATTE;
+pub const LATTE_BRIGHT: Color = palette::LATTE_BRIGHT;
+pub const GREEN: Color = palette::SUCCESS;
+pub const CYAN: Color = palette::INFO;
+pub const RED: Color = palette::DANGER;
+pub const AMBER: Color = palette::WARNING;
+pub const DIFF_ADD: Color = palette::SUCCESS;
+pub const DIFF_REMOVE: Color = palette::DANGER;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewportTier {
@@ -3556,13 +4044,6 @@ impl ViewportTier {
         }
     }
 
-    const fn transcript_inset(self) -> u16 {
-        match self {
-            Self::Wide | Self::Medium => 4,
-            Self::Narrow => 2,
-        }
-    }
-
     const fn idle_inset(self) -> u16 {
         match self {
             Self::Wide => 7,
@@ -3584,6 +4065,9 @@ impl ViewportTier {
 struct ViewportLayout {
     app: Rect,
     tier: ViewportTier,
+    divider_x: Option<u16>,
+    right_pane: Rect,
+    center: Rect,
     header: Rect,
     transcript: Rect,
     composer: Rect,
@@ -3770,11 +4254,25 @@ fn project_transcript(session: &SessionSnapshot) -> Vec<TurnPresentation> {
                         }
                     }
                     TranscriptKind::Completion => {
+                        let text = presentation_text(
+                            &entry.text,
+                            latte_core::SESSION_TEXT_CAP_BYTES,
+                        );
+                        let normalized = text.trim();
+                        if !normalized.is_empty() {
+                            items.retain(|item| {
+                                !matches!(
+                                    item,
+                                    PresentationItem::Message {
+                                        kind: TranscriptKind::Assistant,
+                                        text: prior,
+                                        ..
+                                    } if prior.trim() == normalized
+                                )
+                            });
+                        }
                         items.push(PresentationItem::Completion {
-                            text: presentation_text(
-                                &entry.text,
-                                latte_core::SESSION_TEXT_CAP_BYTES,
-                            ),
+                            text,
                             handoff: completion_handoff(entry),
                         });
                     }
@@ -3995,8 +4493,8 @@ fn action_keys(session: Option<&SessionSnapshot>) -> Vec<String> {
     })
 }
 
-/// Renders one focused transcript, fixed composer, and non-durable progress
-/// without exposing checkpoint or private payload JSON.
+/// Renders one focused Editorial Stage transcript, rounded composer, and
+/// optional right-hand tabbed workspace pane (`Overview` | `Files` | `Diff`).
 pub fn render(frame: &mut Frame<'_>, model: &SessionUiModel) {
     let area = app_rect(frame.area());
     let visual_state = visual_state(model);
@@ -4008,19 +4506,36 @@ pub fn render(frame: &mut Frame<'_>, model: &SessionUiModel) {
         return;
     }
     let layout = viewport_layout(area, visual_state, model);
-    render_header(frame, model, visual_state, layout);
-    if visual_state == VisualState::Idle {
-        render_welcome(frame, model, layout);
-    } else {
-        render_transcript(frame, model, visual_state, layout);
+    if let Some(div_x) = layout.divider_x {
+        let div_lines = (0..area.height)
+            .map(|_| {
+                Line::from(Span::styled(
+                    "│",
+                    Style::default().fg(LINE_SOFT).bg(TERMINAL),
+                ))
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(
+            Paragraph::new(div_lines),
+            Rect::new(div_x, area.y, 1, area.height),
+        );
     }
-    render_composer(frame, model, visual_state, layout);
+    if layout.right_pane.width > 0 {
+        render_right_pane(frame, model, visual_state, layout);
+    }
+    render_header(frame, model, visual_state, layout);
     let blocking = matches!(
         visual_state,
         VisualState::Permission | VisualState::Reconciliation
     ) || model
         .selected_session()
         .is_some_and(session_blocks_overlays);
+    if visual_state == VisualState::Idle {
+        render_welcome(frame, model, layout);
+    } else {
+        render_transcript(frame, model, visual_state, layout);
+    }
+    render_composer(frame, model, visual_state, layout);
     if !blocking {
         render_slash_suggestions(frame, model, layout);
     }
@@ -4028,7 +4543,7 @@ pub fn render(frame: &mut Frame<'_>, model: &SessionUiModel) {
         let overlay = centered(area, 78, 65);
         frame.render_widget(Clear, overlay);
         frame.render_widget(
-            Paragraph::new("Single-session transcript\nComposer owns every printable character. Enter sends; Shift+Enter inserts a newline.\nThe mouse wheel or PgUp/PgDn scrolls history. Esc enters Navigation; j/k selects actions, and Enter/Space expands. Esc or i returns to Composer; q quits only from Navigation; F10 quits from either mode.\nCtrl+C interrupts active work; press it again within 2 seconds to exit. Permission: d denies, Ctrl+A allows, and Enter does nothing.\nReconciliation: Ctrl+R opens acknowledgement, Ctrl+A confirms, and Enter does nothing.\nEvent gaps clear transient progress and reload an authoritative snapshot.")
+            Paragraph::new("Single-session transcript\nComposer owns every printable character. Enter sends; Shift+Enter inserts a newline.\nWorkspace Pane: Ctrl+I / F3 toggles the right pane; F6 or Alt+1..3 switches Overview / Files / Diff; Ctrl+Left/Right resizes split; Alt+Up/Down selects files; Alt+Enter opens; Alt+Left/Right pans code horizontally.\nTool Details: Ctrl+O expands or collapses inline tool output without leaving Composer.\nThe mouse wheel or PgUp/PgDn scrolls history. Esc enters Navigation; j/k selects actions, and Enter/Space expands. Esc or i returns to Composer; q quits only from Navigation; F10 quits from either mode.\nCtrl+C interrupts active work; press it again within 2 seconds to exit. Permission: y/Ctrl+A allows, a auto, n/d denies, and Enter does nothing.\nReconciliation: Ctrl+R opens acknowledgement, Ctrl+A confirms, and Enter does nothing.\nEvent gaps clear transient progress and reload an authoritative snapshot.")
                 .style(Style::default().fg(TEXT_SOFT).bg(TERMINAL_DEEP))
                 .wrap(Wrap { trim: true })
                 .block(
@@ -4053,7 +4568,7 @@ pub fn render(frame: &mut Frame<'_>, model: &SessionUiModel) {
 
 fn render_slash_suggestions(frame: &mut Frame<'_>, model: &SessionUiModel, layout: ViewportLayout) {
     let suggestions = slash_popup_suggestions(model);
-    let available_height = layout.composer.y.saturating_sub(layout.app.y);
+    let available_height = layout.composer.y.saturating_sub(layout.center.y);
     let inset = bounded_inset(layout.composer.width, layout.composer_inset);
     let width = layout
         .composer
@@ -4365,7 +4880,7 @@ fn render_model_picker(frame: &mut Frame<'_>, model: &SessionUiModel, area: Rect
 }
 
 fn app_rect(area: Rect) -> Rect {
-    let width = area.width.min(160);
+    let width = area.width.min(200);
     Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y,
@@ -4378,54 +4893,97 @@ fn bounded_inset(width: u16, desired: u16) -> u16 {
     desired.min(width.saturating_sub(1) / 2)
 }
 
+#[allow(clippy::too_many_lines)]
 fn viewport_layout(area: Rect, state: VisualState, model: &SessionUiModel) -> ViewportLayout {
     let tier = ViewportTier::for_width(area.width);
-    let idle_composition = IdleComposition::for_area(area, tier);
+    let show_right_pane = area.width >= 104 && area.height >= 12 && model.right_pane_open;
+    let (divider_x, right_pane, center) = if show_right_pane {
+        let wide_viewer_tab = model.right_pane_tab == RightPaneTab::Diff
+            || (model.right_pane_tab == RightPaneTab::Files && model.viewer_files_in_preview);
+        let default_right = if wide_viewer_tab {
+            area.width
+                .saturating_mul(42)
+                .saturating_div(100)
+                .clamp(38, 72)
+        } else if area.width >= 140 {
+            34
+        } else {
+            32
+        };
+        let max_right = area.width.saturating_sub(47).max(24);
+        let right_width = model
+            .right_pane_width
+            .unwrap_or(default_right)
+            .clamp(24, max_right);
+        let left_width = area.width.saturating_sub(right_width.saturating_add(1));
+        let div_x = area.x + left_width;
+        let center = Rect::new(area.x, area.y, left_width, area.height);
+        let right_pane = Rect::new(div_x + 1, area.y, right_width, area.height);
+        (Some(div_x), right_pane, center)
+    } else {
+        (None, Rect::default(), area)
+    };
+    let center_tier = ViewportTier::for_width(center.width);
+    let idle_composition = IdleComposition::for_area(center, center_tier);
     let desired_header_height = match state {
         VisualState::Idle => idle_composition.header_height(),
         VisualState::Active
         | VisualState::Permission
         | VisualState::Reconciliation
-        | VisualState::Complete => match tier {
-            ViewportTier::Wide | ViewportTier::Medium => 3,
-            ViewportTier::Narrow => 2,
-        },
+        | VisualState::Complete => {
+            let has_context_meter = model.selected_session().is_some_and(|session| {
+                model
+                    .context_usage
+                    .as_ref()
+                    .is_some_and(|(meter_session, _)| *meter_session == session.session_id)
+            });
+            if has_context_meter && center_tier != ViewportTier::Narrow && center.height >= 10 {
+                3
+            } else {
+                2
+            }
+        }
     };
-    let mut base_composer_height = match (state, idle_composition, tier) {
-        (VisualState::Idle, IdleComposition::Expanded, _) | (_, _, ViewportTier::Narrow) => 5,
-        (_, _, ViewportTier::Wide | ViewportTier::Medium) => 4,
+    // Unified rounded composer cockpit: 2+ prompt rows plus integrated inner
+    // action bar on standard viewports; compact fallback on tiny screens.
+    let mut base_composer_height: u16 = match (state, center_tier) {
+        (_, ViewportTier::Narrow) => 6,
+        (VisualState::Permission | VisualState::Reconciliation, _) if center.height < 18 => 3,
+        _ if center.height >= 16 => 6,
+        _ => 5,
     };
-    if matches!(state, VisualState::Permission | VisualState::Reconciliation) && area.height < 18 {
-        base_composer_height = 3;
-    }
-    let desired_composer_inset = if state == VisualState::Idle {
-        tier.idle_composer_inset()
+    // Single Vertical Ruler: header, transcript, and composer share one inset on active sessions.
+    let stage_inset = if state == VisualState::Idle {
+        bounded_inset(center.width, center_tier.idle_composer_inset())
     } else {
-        tier.compact_inset()
+        bounded_inset(center.width, center_tier.compact_inset())
     };
-    let composer_inset = bounded_inset(area.width, desired_composer_inset);
-    let editor = editor_text(model);
-    let editor_width = area
+    let composer_inset = stage_inset;
+    let inner_composer_width = center
         .width
-        .saturating_sub(composer_inset.saturating_mul(2).saturating_add(2))
-        .max(1);
-    let extra = u16::try_from(
-        composer_text_layout(editor.as_str(), editor_width)
-            .rows
-            .len()
-            .saturating_sub(1)
-            .min(4),
-    )
-    .unwrap_or(4);
+        .saturating_sub(composer_inset.saturating_mul(2));
+    if composer_notice_active(model, state)
+        && inner_composer_width > 0
+        && display_width(&composer_meta(model, state).0) > usize::from(inner_composer_width)
+    {
+        base_composer_height = base_composer_height.saturating_add(1);
+    }
+    let editor = editor_text(model);
+    let editor_width = inner_composer_width.saturating_sub(6).max(1);
+    let editor_lines = composer_text_layout(editor.as_str(), editor_width)
+        .rows
+        .len();
+    // Min 2 inner rows are already reserved inside base_composer_height (5); grow beyond 2 up to 5.
+    let extra = u16::try_from(editor_lines.saturating_sub(2).min(3)).unwrap_or(3);
     let desired_composer_height = base_composer_height + extra;
     let compact_idle_header = state == VisualState::Idle
-        && (area.width < 40
-            || area.height
+        && (center.width < 40
+            || center.height
                 < desired_header_height
                     .saturating_add(desired_composer_height)
                     .saturating_add(1));
     let desired_header_height = if compact_idle_header {
-        match area.height {
+        match center.height {
             0..=2 => 0,
             3..=5 => 1,
             6..=9 => 2,
@@ -4434,39 +4992,43 @@ fn viewport_layout(area: Rect, state: VisualState, model: &SessionUiModel) -> Vi
     } else {
         desired_header_height
     };
-    let minimum_composer_height = area.height.min(2);
+    let minimum_composer_height = center.height.min(2);
     let header_height =
-        desired_header_height.min(area.height.saturating_sub(minimum_composer_height));
+        desired_header_height.min(center.height.saturating_sub(minimum_composer_height));
     let reserve_transcript = u16::from(
-        area.height
+        center.height
             >= header_height
                 .saturating_add(minimum_composer_height)
                 .saturating_add(1),
     );
     let composer_height = desired_composer_height.min(
-        area.height
+        center
+            .height
             .saturating_sub(header_height)
             .saturating_sub(reserve_transcript),
     );
-    let transcript_height = area
+    let transcript_height = center
         .height
         .saturating_sub(header_height)
         .saturating_sub(composer_height);
-    let transcript_inset = bounded_inset(area.width, tier.transcript_inset());
+    let transcript_inset = stage_inset;
     ViewportLayout {
         app: area,
         tier,
-        header: Rect::new(area.x, area.y, area.width, header_height),
+        divider_x,
+        right_pane,
+        center,
+        header: Rect::new(center.x, center.y, center.width, header_height),
         transcript: Rect::new(
-            area.x,
-            area.y + header_height,
-            area.width,
+            center.x,
+            center.y + header_height,
+            center.width,
             transcript_height,
         ),
         composer: Rect::new(
-            area.x,
-            area.bottom().saturating_sub(composer_height),
-            area.width,
+            center.x,
+            center.bottom().saturating_sub(composer_height),
+            center.width,
             composer_height,
         ),
         transcript_inset,
@@ -4535,6 +5097,785 @@ fn visual_state(model: &SessionUiModel) -> VisualState {
     VisualState::Active
 }
 
+fn active_model_label(model: &SessionUiModel) -> String {
+    if let Some(session) = model.selected_session() {
+        return presentation_text(&session.binding.model, 64);
+    }
+    selected_provider_model(model).map_or_else(
+        || {
+            model.startup.as_ref().map_or_else(
+                || MODEL_NOT_CONFIGURED.into(),
+                |startup| {
+                    if startup.default_model.is_empty() {
+                        MODEL_NOT_CONFIGURED.into()
+                    } else {
+                        presentation_text(&startup.default_model, 64)
+                    }
+                },
+            )
+        },
+        |(_, selected_model)| presentation_text(&selected_model, 64),
+    )
+}
+
+fn active_workspace_display(model: &SessionUiModel) -> Option<String> {
+    model
+        .startup
+        .as_ref()
+        .map(|startup| presentation_text(&startup.workspace_display, 240))
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let active_id = model.selected_session()?.session_id;
+            model
+                .session_catalog
+                .iter()
+                .find(|entry| entry.session_id == active_id)
+                .map(|entry| presentation_text(&entry.workspace_root, 240))
+                .filter(|value| !value.is_empty())
+        })
+}
+
+fn status_badge(model: &SessionUiModel, visual_state: VisualState) -> (&'static str, Color) {
+    match visual_state {
+        VisualState::Idle => ("Ready", LATTE),
+        VisualState::Reconciliation => ("Reconciliation required", AMBER),
+        VisualState::Permission => ("Waiting for approval", AMBER),
+        VisualState::Complete => ("Ready", GREEN),
+        VisualState::Active => model
+            .selected_session()
+            .map_or(("Starting", CYAN), session_status_presentation),
+    }
+}
+
+fn session_handoff_summary(session: &SessionSnapshot) -> (Vec<String>, Vec<latte_core::Evidence>) {
+    let mut files = Vec::new();
+    let mut evidence = Vec::new();
+    for entry in &session.transcript.entries {
+        if entry.kind != TranscriptKind::Completion {
+            continue;
+        }
+        let Some(handoff) = completion_handoff(entry) else {
+            continue;
+        };
+        for path in handoff.files_changed {
+            if !files.contains(&path) {
+                files.push(path);
+            }
+        }
+        evidence.extend(handoff.evidence);
+    }
+    (files, evidence)
+}
+
+/// Returns the deduplicated list of changed files combining live `latte-lens`
+/// Git status with durable session handoff file changes:
+/// `(path, status, optional_diff_stat)`.
+fn merged_changed_files(
+    model: &SessionUiModel,
+) -> Vec<(
+    String,
+    ViewerGitStatus,
+    Option<crate::widgets::ViewerDiffStat>,
+)> {
+    let mut out = Vec::new();
+    for change in &model.viewer.git_changes {
+        out.push((change.path.clone(), change.status, change.diff_stat));
+    }
+    if let Some(session) = model.selected_session() {
+        let (handoff_files, _) = session_handoff_summary(session);
+        for path in handoff_files {
+            if !out.iter().any(|(existing, _, _)| existing == &path) {
+                out.push((path, ViewerGitStatus::Modified, None));
+            }
+        }
+    }
+    out
+}
+
+fn right_pane_tabs(model: &SessionUiModel) -> [TabItem<'static>; 3] {
+    let diff_count = merged_changed_files(model).len();
+    [
+        TabItem {
+            label: RightPaneTab::Overview.label(),
+            badge: None,
+            active: model.right_pane_tab == RightPaneTab::Overview,
+        },
+        TabItem {
+            label: RightPaneTab::Files.label(),
+            badge: None,
+            active: model.right_pane_tab == RightPaneTab::Files,
+        },
+        TabItem {
+            label: RightPaneTab::Diff.label(),
+            badge: (diff_count > 0).then_some(diff_count),
+            active: model.right_pane_tab == RightPaneTab::Diff,
+        },
+    ]
+}
+
+fn right_pane_tab_hitboxes(model: &SessionUiModel, pane: Rect) -> TabBarHitboxes {
+    let mut hitboxes = TabBarHitboxes::default();
+    if pane.width == 0 || pane.height == 0 {
+        return hitboxes;
+    }
+    let close_cols: u16 = if pane.width >= 6 { 3 } else { 0 };
+    let usable_right = pane.right().saturating_sub(close_cols);
+    let tabs = right_pane_tabs(model);
+    let total_wide: usize = tabs
+        .iter()
+        .map(|tab| {
+            let badge_w = tab
+                .badge
+                .filter(|&c| c > 0)
+                .map_or(0, |c| 1 + c.to_string().len());
+            display_width(tab.label) + badge_w + 3
+        })
+        .sum();
+    let compact = total_wide + 1 > usize::from(usable_right.saturating_sub(pane.x));
+    let mut x = pane.x.saturating_add(1);
+    for tab in tabs {
+        let label = match (tab.badge, compact) {
+            (Some(count), true) if count > 0 => format!(" {}{count}", tab.label),
+            (Some(count), false) if count > 0 => format!(" {} {count} ", tab.label),
+            (_, true | false) => format!(" {} ", tab.label),
+        };
+        let label_cols = u16::try_from(display_width(&label)).unwrap_or(u16::MAX);
+        if x.saturating_add(label_cols) > usable_right {
+            break;
+        }
+        hitboxes.tabs.push(Rect::new(x, pane.y, label_cols, 1));
+        x = x.saturating_add(label_cols);
+        if !compact {
+            x = x.saturating_add(1);
+        }
+    }
+    if close_cols > 0 {
+        hitboxes.close_button = Some(Rect::new(usable_right, pane.y, close_cols, 1));
+    }
+    hitboxes
+}
+
+fn overview_changed_files_row_offset(model: &SessionUiModel) -> usize {
+    // Keep synchronized with `render_overview_tab`:
+    // CONTEXT header + bar + tokens (+ optional compaction/discarded) + rule
+    // + WORKSPACE header (+ workspace path) (+ git ref) + model + mode + rule
+    // + CHANGES header.
+    let active_usage = model.selected_session().and_then(|session| {
+        model
+            .context_usage
+            .as_ref()
+            .filter(|(meter_session, _)| *meter_session == session.session_id)
+            .map(|(_, usage)| usage)
+    });
+    let mut rows = 3; // CONTEXT + bar + tokens/idle
+    if let Some(usage) = active_usage
+        && (usage.proactive_compaction_due || usage.discarded_segments > 0)
+    {
+        rows += 1;
+    }
+    rows += 2; // rule + WORKSPACE header
+    if active_workspace_display(model).is_some() {
+        rows += 1;
+    }
+    if model.viewer.branch.is_some() {
+        rows += 1;
+    }
+    rows += 4; // model + mode + rule + CHANGES header
+    rows
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_right_pane(
+    frame: &mut Frame<'_>,
+    model: &SessionUiModel,
+    _visual_state: VisualState,
+    layout: ViewportLayout,
+) {
+    let area = layout.right_pane;
+    if area.width < 8 || area.height < 4 {
+        return;
+    }
+    frame.render_widget(
+        Block::default().style(Style::default().bg(TERMINAL_DEEP)),
+        area,
+    );
+    let tabs = right_pane_tabs(model);
+    let _ = render_tab_bar(
+        frame,
+        Rect::new(area.x, area.y, area.width, 1),
+        &tabs,
+        true,
+        TERMINAL_DEEP,
+    );
+    frame.render_widget(
+        Paragraph::new("─".repeat(usize::from(area.width)))
+            .style(Style::default().fg(LINE_SOFT).bg(TERMINAL_DEEP)),
+        Rect::new(area.x, area.y + 1, area.width, 1),
+    );
+    let body = Rect::new(
+        area.x,
+        area.y + 2,
+        area.width,
+        area.height.saturating_sub(2),
+    );
+    match model.right_pane_tab {
+        RightPaneTab::Overview => render_overview_tab(frame, model, body),
+        RightPaneTab::Files => render_files_tab(frame, model, body),
+        RightPaneTab::Diff => render_diff_tab(frame, model, body),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_overview_tab(frame: &mut Frame<'_>, model: &SessionUiModel, area: Rect) {
+    if area.width < 4 || area.height == 0 {
+        return;
+    }
+    let inner = usize::from(area.width.saturating_sub(2));
+    let active_usage = model.selected_session().and_then(|session| {
+        model
+            .context_usage
+            .as_ref()
+            .filter(|(meter_session, _)| *meter_session == session.session_id)
+            .map(|(_, usage)| usage)
+    });
+    let changed_files = merged_changed_files(model);
+    let evidence_list = model
+        .selected_session()
+        .map_or_else(Vec::new, |session| session_handoff_summary(session).1);
+
+    let mut lines = Vec::new();
+    lines.push(Line::from(Span::styled(
+        " CONTEXT",
+        Style::default()
+            .fg(MUTED)
+            .bg(TERMINAL_DEEP)
+            .add_modifier(Modifier::BOLD),
+    )));
+    let bar_width = inner.saturating_sub(6).max(6);
+    if let Some(usage) = active_usage {
+        let budget = usage.request_budget_bytes.max(1);
+        let percent = usage.used_bytes.saturating_mul(100).min(100 * budget) / budget;
+        let filled = (percent.saturating_mul(bar_width) / 100).min(bar_width);
+        let fill_color = if usage.proactive_compaction_due || percent >= 80 {
+            AMBER
+        } else {
+            LATTE
+        };
+        lines.push(Line::from(vec![
+            Span::styled(" ", Style::default().bg(TERMINAL_DEEP)),
+            Span::styled(
+                "█".repeat(filled),
+                Style::default().fg(fill_color).bg(TERMINAL_DEEP),
+            ),
+            Span::styled(
+                "░".repeat(bar_width.saturating_sub(filled)),
+                Style::default().fg(LINE_SOFT).bg(TERMINAL_DEEP),
+            ),
+            Span::styled(
+                format!(" {percent:>3}%"),
+                Style::default()
+                    .fg(TEXT)
+                    .bg(TERMINAL_DEEP)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(Span::styled(
+            format!(
+                " {}",
+                clip_to_width(
+                    &format!(
+                        "~{}/{} tokens",
+                        usage.estimated_used_tokens, usage.estimated_budget_tokens
+                    ),
+                    inner,
+                )
+            ),
+            Style::default().fg(MUTED).bg(TERMINAL_DEEP),
+        )));
+        if usage.proactive_compaction_due {
+            lines.push(Line::from(Span::styled(
+                " ! compaction due",
+                Style::default()
+                    .fg(AMBER)
+                    .bg(TERMINAL_DEEP)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        } else if usage.discarded_segments > 0 {
+            lines.push(Line::from(Span::styled(
+                format!(" · {} older omitted", usage.discarded_segments),
+                Style::default().fg(AMBER).bg(TERMINAL_DEEP),
+            )));
+        }
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled(" ", Style::default().bg(TERMINAL_DEEP)),
+            Span::styled(
+                "░".repeat(bar_width),
+                Style::default().fg(LINE_SOFT).bg(TERMINAL_DEEP),
+            ),
+            Span::styled("  --%", Style::default().fg(FAINT).bg(TERMINAL_DEEP)),
+        ]));
+        lines.push(Line::from(Span::styled(
+            " Idle · no active usage",
+            Style::default().fg(FAINT).bg(TERMINAL_DEEP),
+        )));
+    }
+
+    lines.push(Line::from(Span::styled(
+        format!(" {}", "─".repeat(inner)),
+        Style::default().fg(LINE_SOFT).bg(TERMINAL_DEEP),
+    )));
+    lines.push(Line::from(Span::styled(
+        " WORKSPACE",
+        Style::default()
+            .fg(MUTED)
+            .bg(TERMINAL_DEEP)
+            .add_modifier(Modifier::BOLD),
+    )));
+    if let Some(workspace) = active_workspace_display(model) {
+        lines.push(Line::from(Span::styled(
+            format!(" {}", clip_path_left(&workspace, inner)),
+            Style::default().fg(CYAN).bg(TERMINAL_DEEP),
+        )));
+    }
+    if let Some(head_ref) = model.viewer.branch.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                " git:   {}",
+                clip_to_width(head_ref, inner.saturating_sub(7))
+            ),
+            Style::default().fg(LATTE_BRIGHT).bg(TERMINAL_DEEP),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        format!(
+            " model: {}",
+            clip_to_width(&active_model_label(model), inner.saturating_sub(7))
+        ),
+        Style::default().fg(TEXT_SOFT).bg(TERMINAL_DEEP),
+    )));
+    lines.push(Line::from(Span::styled(
+        format!(" mode:  {}", model.permission_mode.label()),
+        Style::default().fg(AMBER).bg(TERMINAL_DEEP),
+    )));
+
+    lines.push(Line::from(Span::styled(
+        format!(" {}", "─".repeat(inner)),
+        Style::default().fg(LINE_SOFT).bg(TERMINAL_DEEP),
+    )));
+    let changes_count = changed_files.len().to_string();
+    let chg_pad = " ".repeat(inner.saturating_sub(7 + changes_count.len()));
+    lines.push(Line::from(vec![
+        Span::styled(
+            " CHANGES",
+            Style::default()
+                .fg(MUTED)
+                .bg(TERMINAL_DEEP)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(chg_pad, Style::default().bg(TERMINAL_DEEP)),
+        Span::styled(
+            changes_count,
+            Style::default()
+                .fg(if changed_files.is_empty() {
+                    FAINT
+                } else {
+                    GREEN
+                })
+                .bg(TERMINAL_DEEP),
+        ),
+    ]));
+
+    let reserve_footer = usize::from(area.height >= 10);
+    let max_body_rows = usize::from(area.height).saturating_sub(reserve_footer);
+    if changed_files.is_empty() && evidence_list.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " Clean working tree",
+            Style::default().fg(FAINT).bg(TERMINAL_DEEP),
+        )));
+    } else {
+        for (path, status, diff_stat) in &changed_files {
+            if lines.len() >= max_body_rows {
+                break;
+            }
+            let stat = diff_stat
+                .map(crate::widgets::ViewerDiffStat::format_badge)
+                .unwrap_or_default();
+            let path_budget = inner.saturating_sub(3 + stat.len());
+            let mut row_spans = vec![
+                Span::styled(
+                    format!(" {} ", status.badge()),
+                    Style::default().fg(status.color()).bg(TERMINAL_DEEP),
+                ),
+                Span::styled(
+                    clip_path_left(path, path_budget),
+                    Style::default().fg(TEXT_SOFT).bg(TERMINAL_DEEP),
+                ),
+            ];
+            if !stat.is_empty() {
+                row_spans.push(Span::styled(
+                    stat,
+                    Style::default().fg(MUTED).bg(TERMINAL_DEEP),
+                ));
+            }
+            lines.push(Line::from(row_spans));
+        }
+        for ev in &evidence_list {
+            if lines.len() >= max_body_rows {
+                break;
+            }
+            let (sym, color) = match ev.status {
+                latte_core::VerificationStatus::Passed => ("✓", GREEN),
+                latte_core::VerificationStatus::Failed => ("×", RED),
+                latte_core::VerificationStatus::NotRun => ("·", AMBER),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" {sym} "),
+                    Style::default().fg(color).bg(TERMINAL_DEEP),
+                ),
+                Span::styled(
+                    clip_to_width(&format_verification_evidence(ev), inner.saturating_sub(2)),
+                    Style::default().fg(MUTED).bg(TERMINAL_DEEP),
+                ),
+            ]));
+        }
+    }
+
+    if reserve_footer > 0 {
+        while lines.len() < max_body_rows {
+            lines.push(Line::from(Span::styled(
+                "",
+                Style::default().bg(TERMINAL_DEEP),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            format!(" {}", clip_to_width("F6 tabs · Ctrl+←/→ · F3 hide", inner)),
+            Style::default().fg(FAINT).bg(TERMINAL_DEEP),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(TERMINAL_DEEP)),
+        area,
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_files_tab(frame: &mut Frame<'_>, model: &SessionUiModel, area: Rect) {
+    if area.width < 4 || area.height == 0 {
+        return;
+    }
+    let inner = usize::from(area.width.saturating_sub(2));
+    if model.viewer_files_in_preview {
+        let selected_label = model
+            .viewer
+            .active_preview
+            .as_ref()
+            .map(|p| p.path.as_str())
+            .or(model.viewer_selected_file.as_deref())
+            .unwrap_or("preview");
+        let back_chip = " ← Files ";
+        let diff_chip = " Diff ";
+        let path_budget =
+            inner.saturating_sub(display_width(back_chip) + display_width(diff_chip) + 2);
+        let clipped_path = clip_path_left(selected_label, path_budget);
+        let pad = " ".repeat(path_budget.saturating_sub(display_width(&clipped_path)));
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    back_chip,
+                    Style::default().fg(LATTE_BRIGHT).bg(TERMINAL_DEEP),
+                ),
+                Span::styled(" ", Style::default().bg(TERMINAL_DEEP)),
+                Span::styled(
+                    clipped_path,
+                    Style::default()
+                        .fg(TEXT)
+                        .bg(TERMINAL_DEEP)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(pad, Style::default().bg(TERMINAL_DEEP)),
+                Span::styled(diff_chip, Style::default().fg(MUTED).bg(SURFACE)),
+            ]))
+            .style(Style::default().bg(TERMINAL_DEEP)),
+            Rect::new(area.x, area.y, area.width, 1),
+        );
+        if area.height <= 1 {
+            return;
+        }
+        let reserve_footer = u16::from(area.height >= 4);
+        let well_area = Rect::new(
+            area.x,
+            area.y + 1,
+            area.width,
+            area.height.saturating_sub(1 + reserve_footer),
+        );
+        if let Some(preview) = model.viewer.active_preview.as_ref() {
+            render_code_well(
+                frame,
+                well_area,
+                preview,
+                model.viewer_v_scroll,
+                model.viewer_h_scroll,
+            );
+        } else {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    " Loading preview…",
+                    Style::default().fg(MUTED).bg(palette::WELL),
+                )))
+                .style(Style::default().bg(palette::WELL)),
+                well_area,
+            );
+        }
+        if reserve_footer > 0 {
+            let pan_hint = if model.viewer_h_scroll > 0 {
+                format!(
+                    "col +{} · Alt+←/→ pan · Alt+↑/↓ scroll",
+                    model.viewer_h_scroll
+                )
+            } else {
+                "Alt+← back · Alt+→ pan · Alt+↑/↓ scroll".into()
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    format!(" {}", clip_to_width(&pan_hint, inner)),
+                    Style::default().fg(FAINT).bg(TERMINAL_DEEP),
+                ))),
+                Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1),
+            );
+        }
+        return;
+    }
+
+    let reserve_footer = usize::from(area.height >= 6);
+    let body_rows = usize::from(area.height).saturating_sub(reserve_footer);
+    let mut lines = Vec::new();
+    if let Some(error) = model.viewer.error.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!(" ! {}", clip_to_width(error, inner.saturating_sub(2))),
+            Style::default().fg(RED).bg(TERMINAL_DEEP),
+        )));
+    } else if model.viewer.tree.is_empty() {
+        let msg = if model.viewer.initialized {
+            " Workspace is empty"
+        } else {
+            " Loading workspace files…"
+        };
+        lines.push(Line::from(Span::styled(
+            msg,
+            Style::default().fg(FAINT).bg(TERMINAL_DEEP),
+        )));
+    } else {
+        let total = model.viewer.tree.len();
+        let selected = model.viewer_tree_index.min(total.saturating_sub(1));
+        let start = if selected >= usize::from(model.viewer_v_scroll) + body_rows {
+            selected.saturating_sub(body_rows.saturating_sub(1))
+        } else {
+            usize::from(model.viewer_v_scroll).min(selected)
+        };
+        for (idx, entry) in model
+            .viewer
+            .tree
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(body_rows)
+        {
+            let is_selected = idx == selected;
+            let row_bg = if is_selected {
+                palette::HOVER
+            } else {
+                TERMINAL_DEEP
+            };
+            let indent = "  ".repeat(entry.depth.min(6));
+            let icon = if entry.is_dir {
+                if entry.is_expanded { "▾ " } else { "▸ " }
+            } else {
+                "  "
+            };
+            let badge_cols = usize::from(entry.status.is_some()) * 2;
+            let name_budget = inner.saturating_sub(indent.len() + 2 + badge_cols).max(4);
+            let name = clip_to_width(&entry.name, name_budget);
+            let used = indent.len() + 2 + display_width(&name) + badge_cols;
+            let pad = " ".repeat(inner.saturating_sub(used));
+            let mut spans = vec![
+                Span::styled(
+                    format!(" {indent}{icon}"),
+                    Style::default().fg(MUTED).bg(row_bg),
+                ),
+                Span::styled(
+                    name,
+                    Style::default()
+                        .fg(if is_selected {
+                            TEXT
+                        } else if entry.is_dir {
+                            LATTE_BRIGHT
+                        } else {
+                            TEXT_SOFT
+                        })
+                        .bg(row_bg),
+                ),
+                Span::styled(pad, Style::default().bg(row_bg)),
+            ];
+            if let Some(status) = entry.status {
+                spans.push(Span::styled(
+                    format!("{} ", status.badge()),
+                    Style::default().fg(status.color()).bg(row_bg),
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+    if reserve_footer > 0 {
+        while lines.len() < body_rows {
+            lines.push(Line::from(Span::styled(
+                "",
+                Style::default().bg(TERMINAL_DEEP),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            format!(
+                " {}",
+                clip_to_width("Alt+↑/↓ select · Alt+Enter open", inner)
+            ),
+            Style::default().fg(FAINT).bg(TERMINAL_DEEP),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(TERMINAL_DEEP)),
+        area,
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_diff_tab(frame: &mut Frame<'_>, model: &SessionUiModel, area: Rect) {
+    if area.width < 4 || area.height == 0 {
+        return;
+    }
+    let inner = usize::from(area.width.saturating_sub(2));
+    let changed = merged_changed_files(model);
+    if changed.is_empty() && model.viewer.active_diff.is_none() {
+        let msg = if model.viewer.initialized && !model.viewer.is_git_repo {
+            " Not a Git repository · no recorded changes"
+        } else {
+            " Working tree clean · no diffs to inspect"
+        };
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled("", Style::default().bg(TERMINAL_DEEP))),
+                Line::from(Span::styled(
+                    clip_to_width(msg, inner + 1),
+                    Style::default().fg(FAINT).bg(TERMINAL_DEEP),
+                )),
+            ])
+            .style(Style::default().bg(TERMINAL_DEEP)),
+            area,
+        );
+        return;
+    }
+
+    let selector_rows = u16::try_from(changed.len().min(4)).unwrap_or(4);
+    let show_selector = selector_rows > 0 && area.height >= selector_rows + 3;
+    let mut y = area.y;
+    if show_selector {
+        let mut selector_lines = Vec::new();
+        let selected = model.viewer_diff_index.min(changed.len().saturating_sub(1));
+        for (idx, (path, status, diff_stat)) in
+            changed.iter().enumerate().take(usize::from(selector_rows))
+        {
+            let is_selected = idx == selected;
+            let row_bg = if is_selected {
+                palette::HOVER
+            } else {
+                TERMINAL_DEEP
+            };
+            let stat = diff_stat
+                .map(crate::widgets::ViewerDiffStat::format_badge)
+                .unwrap_or_default();
+            let path_budget = inner.saturating_sub(3 + stat.len());
+            let clipped = clip_path_left(path, path_budget);
+            let pad = " ".repeat(inner.saturating_sub(3 + display_width(&clipped) + stat.len()));
+            let mut spans = vec![
+                Span::styled(
+                    format!(" {} ", status.badge()),
+                    Style::default().fg(status.color()).bg(row_bg),
+                ),
+                Span::styled(
+                    clipped,
+                    Style::default()
+                        .fg(if is_selected { TEXT } else { TEXT_SOFT })
+                        .bg(row_bg),
+                ),
+                Span::styled(pad, Style::default().bg(row_bg)),
+            ];
+            if !stat.is_empty() {
+                spans.push(Span::styled(stat, Style::default().fg(MUTED).bg(row_bg)));
+            }
+            selector_lines.push(Line::from(spans));
+        }
+        frame.render_widget(
+            Paragraph::new(selector_lines).style(Style::default().bg(TERMINAL_DEEP)),
+            Rect::new(area.x, y, area.width, selector_rows),
+        );
+        y += selector_rows;
+        frame.render_widget(
+            Paragraph::new("─".repeat(usize::from(area.width)))
+                .style(Style::default().fg(LINE_SOFT).bg(TERMINAL_DEEP)),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+    }
+
+    let remaining = area.bottom().saturating_sub(y);
+    if remaining == 0 {
+        return;
+    }
+    let reserve_footer = u16::from(remaining >= 3);
+    let well_area = Rect::new(
+        area.x,
+        y,
+        area.width,
+        remaining.saturating_sub(reserve_footer),
+    );
+    if let Some(diff) = model.viewer.active_diff.as_ref() {
+        render_diff_well(
+            frame,
+            well_area,
+            diff,
+            model.viewer_v_scroll,
+            model.viewer_h_scroll,
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " Loading diff…",
+                Style::default().fg(MUTED).bg(palette::WELL),
+            )))
+            .style(Style::default().bg(palette::WELL)),
+            well_area,
+        );
+    }
+    if reserve_footer > 0 {
+        let pan_hint = if model.viewer_h_scroll > 0 {
+            format!(
+                "col +{} · Alt+←/→ pan · Alt+↑/↓ file",
+                model.viewer_h_scroll
+            )
+        } else {
+            "Alt+↑/↓ file · Alt+←/→ pan · Ctrl+←/→ size".into()
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {}", clip_to_width(&pan_hint, inner)),
+                Style::default().fg(FAINT).bg(TERMINAL_DEEP),
+            ))),
+            Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1),
+        );
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn render_header(
     frame: &mut Frame<'_>,
     model: &SessionUiModel,
@@ -4548,15 +5889,15 @@ fn render_header(
         render_welcome_header(frame, model, layout);
         return;
     }
+    let inset = layout.transcript_inset;
+    let width = layout.center.width.saturating_sub(inset * 2);
+    let x = layout.center.x + inset;
     let Some(session) = model.selected_session() else {
-        let inset = bounded_inset(layout.app.width, layout.tier.compact_inset());
-        let width = layout.app.width.saturating_sub(inset * 2);
-        let x = layout.app.x + inset;
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("●", Style::default().fg(CYAN)),
                 Span::styled(
-                    format!("  Latte Code  v{}  ·  Starting", env!("CARGO_PKG_VERSION")),
+                    "  Latte Code  ·  Starting",
                     Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
                 ),
             ])),
@@ -4571,41 +5912,52 @@ fn render_header(
         }
         return;
     };
-    let (status, color) = match visual_state {
-        VisualState::Reconciliation => ("Reconciliation required", AMBER),
-        VisualState::Permission => ("Waiting for approval", AMBER),
-        VisualState::Complete => ("Ready", GREEN),
-        VisualState::Active => session_status_presentation(session),
-        VisualState::Idle => unreachable!(),
-    };
-    let inset = bounded_inset(layout.app.width, layout.tier.compact_inset());
-    let width = layout.app.width.saturating_sub(inset * 2);
-    let x = layout.app.x + inset;
-    let header = format!("●  Latte Code  v{}  ·  {status}", env!("CARGO_PKG_VERSION"));
-    let (repository, repository_width) = repository_header(model, width);
-    let header_width = if repository_width == 0 {
+    let (status, color) = status_badge(model, visual_state);
+    let mut header_title = format!("  Latte Code  ·  {status}");
+    let mut title_width = 1 + display_width(&header_title);
+    let mut right_label: Option<(String, Color)> = None;
+    if !model.right_pane_open && layout.app.width >= 104 && usize::from(width) >= title_width + 16 {
+        right_label = Some(("F3 Panel".into(), MUTED));
+    } else if let (Some(repo), repo_w) = repository_header(model, width) {
+        if usize::from(width) < title_width + usize::from(repo_w) + 1 {
+            header_title = format!(" Latte Code · {status}");
+            title_width = 1 + display_width(&header_title);
+        }
+        let max_repo = usize::from(width).saturating_sub(title_width + 1);
+        if max_repo >= 8 {
+            right_label = Some((
+                clip_path_left(&repo, usize::from(repo_w).min(max_repo)),
+                CYAN,
+            ));
+        } else {
+            right_label = Some((clip_path_left(&repo, usize::from(repo_w)), CYAN));
+        }
+    }
+    let right_width = right_label.as_ref().map_or(0, |(label, _)| {
+        u16::try_from(display_width(label)).unwrap_or(0)
+    });
+    let header_width = if right_width == 0 {
         width
     } else {
-        width.saturating_sub(repository_width.saturating_add(2))
+        width.saturating_sub(right_width.saturating_add(1))
     };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("●", Style::default().fg(color)),
             Span::styled(
-                header.trim_start_matches('●'),
+                header_title,
                 Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
             ),
         ])),
         Rect::new(x, layout.header.y, header_width, 1),
     );
-    if let Some(repository) = repository.filter(|value| !value.is_empty()) {
+    if let Some((label, label_color)) = right_label {
         frame.render_widget(
-            Paragraph::new(clip_to_width(&repository, usize::from(repository_width)))
-                .style(Style::default().fg(CYAN)),
+            Paragraph::new(label).style(Style::default().fg(label_color)),
             Rect::new(
-                x + width.saturating_sub(repository_width),
+                x + width.saturating_sub(right_width),
                 layout.header.y,
-                repository_width,
+                right_width,
                 1,
             ),
         );
@@ -4677,7 +6029,7 @@ fn render_context_meter(
     let percent = usage.used_bytes.saturating_mul(100).min(100 * budget) / budget;
     let mut line = vec![Span::styled(
         format!("Context {percent}%"),
-        Style::default().fg(TEXT),
+        Style::default().fg(MUTED),
     )];
     line.push(Span::styled(
         format!(
@@ -4704,12 +6056,13 @@ fn render_context_meter(
 
 #[allow(clippy::too_many_lines)]
 fn render_welcome_header(frame: &mut Frame<'_>, model: &SessionUiModel, layout: ViewportLayout) {
-    if layout.header.height < layout.idle_composition.header_height() || layout.app.width < 40 {
+    if layout.header.height < layout.idle_composition.header_height() || layout.center.width < 40 {
         render_constrained_welcome_header(frame, model, layout);
         return;
     }
-    let inset = bounded_inset(layout.app.width, layout.tier.idle_inset());
-    let x = layout.app.x + inset;
+    let center_tier = ViewportTier::for_width(layout.center.width);
+    let inset = bounded_inset(layout.center.width, center_tier.idle_inset());
+    let x = layout.center.x + inset;
     let cup_top = match layout.idle_composition {
         IdleComposition::Expanded => layout.header.y + 5,
         IdleComposition::Wide => layout.header.y + 3,
@@ -4718,7 +6071,7 @@ fn render_welcome_header(frame: &mut Frame<'_>, model: &SessionUiModel, layout: 
     // Match the prototype's very-narrow treatment below the established
     // 72-column layout: the mark becomes slightly smaller and drops its third
     // steam line while the product and environment remain visible.
-    let cup: &[&str] = if layout.app.width < 60 {
+    let cup: &[&str] = if layout.center.width < 60 {
         &[" ╱ ╱", "╭───╮", "│   ├╮", "╰───╯╯"]
     } else {
         &[" ╱ ╱ ╱", "╭────╮", "│    ├╮", "╰────╯╯"]
@@ -4750,9 +6103,9 @@ fn render_welcome_header(frame: &mut Frame<'_>, model: &SessionUiModel, layout: 
         layout.idle_composition,
         IdleComposition::Expanded | IdleComposition::Wide
     ) {
-        layout.app.x + layout.app.width.saturating_mul(52) / 100
+        layout.center.x + layout.center.width.saturating_mul(52) / 100
     } else {
-        layout.app.right().saturating_sub(inset)
+        layout.center.right().saturating_sub(inset)
     };
     let available = brand_right.saturating_sub(text_x);
     if available >= 16 {
@@ -4773,9 +6126,9 @@ fn render_welcome_header(frame: &mut Frame<'_>, model: &SessionUiModel, layout: 
     if let Some(startup) = model.startup.as_ref() {
         let card = match layout.idle_composition {
             IdleComposition::Expanded | IdleComposition::Wide => {
-                let width = layout.app.width.saturating_mul(42) / 100;
+                let width = layout.center.width.saturating_mul(42) / 100;
                 Rect::new(
-                    layout.app.right().saturating_sub(inset + width),
+                    layout.center.right().saturating_sub(inset + width),
                     layout.header.y
                         + if layout.idle_composition == IdleComposition::Expanded {
                             4
@@ -4789,13 +6142,13 @@ fn render_welcome_header(frame: &mut Frame<'_>, model: &SessionUiModel, layout: 
             IdleComposition::Stacked => Rect::new(
                 x,
                 layout.header.y + 7,
-                layout.app.width.saturating_sub(inset * 2),
+                layout.center.width.saturating_sub(inset * 2),
                 7,
             ),
             IdleComposition::Compact => Rect::new(
                 x,
                 layout.header.y + 5,
-                layout.app.width.saturating_sub(inset * 2),
+                layout.center.width.saturating_sub(inset * 2),
                 5,
             ),
         };
@@ -4806,7 +6159,7 @@ fn render_welcome_header(frame: &mut Frame<'_>, model: &SessionUiModel, layout: 
         Rect::new(
             x,
             layout.header.bottom().saturating_sub(1),
-            layout.app.width.saturating_sub(inset * 2),
+            layout.center.width.saturating_sub(inset * 2),
             1,
         ),
         LINE_SOFT,
@@ -4821,9 +6174,10 @@ fn render_constrained_welcome_header(
     if layout.header.height == 0 {
         return;
     }
-    let inset = bounded_inset(layout.app.width, layout.tier.idle_inset());
-    let x = layout.app.x + inset;
-    let width = layout.app.width.saturating_sub(inset * 2);
+    let center_tier = ViewportTier::for_width(layout.center.width);
+    let inset = bounded_inset(layout.center.width, center_tier.idle_inset());
+    let x = layout.center.x + inset;
+    let width = layout.center.width.saturating_sub(inset * 2);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("● ", Style::default().fg(LATTE)),
@@ -4846,7 +6200,11 @@ fn render_constrained_welcome_header(
             },
             |(_, selected_model)| presentation_text(&selected_model, 96),
         );
-        let workspace = presentation_text(&startup.workspace_display, 180);
+        let dir_budget = usize::from(width.saturating_sub(11));
+        let workspace = clip_path_left(
+            &presentation_text(&startup.workspace_display, 240),
+            dir_budget,
+        );
         let permission = startup.permission_mode.card_label();
         let rows = match data_rows {
             0 => Vec::new(),
@@ -4901,7 +6259,11 @@ fn render_environment_card(
         },
         |(_, selected_model)| presentation_text(&selected_model, 96),
     );
-    let workspace = presentation_text(&startup.workspace_display, 180);
+    let value_budget = usize::from(area.width.saturating_sub(17));
+    let workspace = clip_path_left(
+        &presentation_text(&startup.workspace_display, 240),
+        value_budget,
+    );
     let pad = area.height >= 7;
     let mut lines = Vec::with_capacity(4);
     if pad {
@@ -4934,9 +6296,10 @@ fn render_welcome(frame: &mut Frame<'_>, model: &SessionUiModel, layout: Viewpor
     if layout.transcript.height == 0 {
         return;
     }
-    let inset = bounded_inset(layout.app.width, layout.tier.idle_inset());
-    let width = layout.app.width.saturating_sub(inset * 2);
-    let x = layout.app.x + inset;
+    let center_tier = ViewportTier::for_width(layout.center.width);
+    let inset = bounded_inset(layout.center.width, center_tier.idle_inset());
+    let width = layout.center.width.saturating_sub(inset * 2);
+    let x = layout.center.x + inset;
     let top_padding = match layout.idle_composition {
         IdleComposition::Expanded => 4,
         IdleComposition::Wide => 3,
@@ -4984,15 +6347,29 @@ fn render_welcome(frame: &mut Frame<'_>, model: &SessionUiModel, layout: Viewpor
         Rect::new(x, y, width, tip_height),
     );
     if model.connection != ConnectionState::Connected {
-        let status_y = layout.transcript.bottom().saturating_sub(1);
-        frame.render_widget(
-            Paragraph::new(format!(
-                "{} · actions disabled until the transcript can be refreshed",
-                connection_label(model.connection)
-            ))
-            .style(Style::default().fg(AMBER)),
-            Rect::new(x, status_y, width, 1),
+        let single_line = format!(
+            "{} · actions disabled until the transcript can be refreshed",
+            connection_label(model.connection)
         );
+        if display_width(&single_line) <= usize::from(width) {
+            let status_y = layout.transcript.bottom().saturating_sub(1);
+            frame.render_widget(
+                Paragraph::new(single_line).style(Style::default().fg(AMBER)),
+                Rect::new(x, status_y, width, 1),
+            );
+        } else {
+            let status_height = 2_u16.min(layout.transcript.height);
+            let status_y = layout.transcript.bottom().saturating_sub(status_height);
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(connection_label(model.connection)),
+                    Line::from("actions disabled until the transcript can be refreshed"),
+                ])
+                .style(Style::default().fg(AMBER))
+                .wrap(Wrap { trim: false }),
+                Rect::new(x, status_y, width, status_height),
+            );
+        }
     }
 }
 
@@ -5005,9 +6382,9 @@ fn render_transcript(
 ) {
     let inset = layout.transcript_inset;
     let area = Rect::new(
-        layout.app.x + inset,
+        layout.center.x + inset,
         layout.transcript.y,
-        layout.app.width.saturating_sub(inset * 2),
+        layout.center.width.saturating_sub(inset * 2),
         layout.transcript.height,
     );
     let mut lines = Vec::new();
@@ -5033,7 +6410,13 @@ fn render_transcript(
             )));
             lines.push(Line::from(""));
         }
-        for group in project_transcript(session) {
+        let groups = project_transcript(session);
+        let multi_turn = groups
+            .iter()
+            .filter(|group| group.turn_id.is_some())
+            .count()
+            > 1;
+        for group in groups {
             let phase_color = group
                 .turn_id
                 .and_then(|turn_id| session.turns.iter().find(|turn| turn.turn_id == turn_id))
@@ -5043,10 +6426,15 @@ fn render_transcript(
                 .iter()
                 .rposition(|item| matches!(item, PresentationItem::Action { .. }));
             let mut heading_rendered = group.turn_id.is_none();
-            for (item_index, item) in group.items.into_iter().enumerate() {
+            let fold_clusters = !model.tools_expanded && model.focus != SessionFocus::Navigation;
+            let items = group.items;
+            let mut item_index = 0usize;
+            let mut prev_was_tool = false;
+            let mut prev_was_prose = false;
+            while item_index < items.len() {
                 if !heading_rendered
                     && !matches!(
-                        item,
+                        items[item_index],
                         PresentationItem::Message {
                             kind: TranscriptKind::User,
                             ..
@@ -5057,7 +6445,7 @@ fn render_transcript(
                     lines.push(Line::from(vec![
                         Span::styled(" ● ", Style::default().fg(phase_color)),
                         Span::styled(
-                            if visual_state == VisualState::Complete {
+                            if visual_state == VisualState::Complete && !multi_turn {
                                 "Completed".to_owned()
                             } else {
                                 group.heading.clone()
@@ -5065,18 +6453,79 @@ fn render_transcript(
                             Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
                         ),
                     ]));
+                    lines.push(Line::from(""));
                     heading_rendered = true;
+                    prev_was_tool = false;
+                    prev_was_prose = false;
                 }
-                match item {
+                if fold_clusters && is_quiet_permission_noise(&items[item_index]) {
+                    item_index += 1;
+                    continue;
+                }
+                if fold_clusters
+                    && is_foldable_completed_action(&items[item_index], &model.expanded_actions)
+                {
+                    let mut end = item_index;
+                    let mut cluster_names = Vec::new();
+                    while end < items.len() {
+                        if is_quiet_permission_noise(&items[end]) {
+                            end += 1;
+                            continue;
+                        }
+                        if is_foldable_completed_action(&items[end], &model.expanded_actions)
+                            && let PresentationItem::Action { name, .. } = &items[end]
+                        {
+                            cluster_names.push(name.as_str());
+                            end += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if cluster_names.len() >= 2 {
+                        if prev_was_prose {
+                            lines.push(Line::from(""));
+                        }
+                        let summary_text = summarize_tool_cluster(&cluster_names);
+                        let hint = "  · Ctrl+O details";
+                        let budget = usize::from(area.width)
+                            .saturating_sub(4 + display_width(hint))
+                            .max(8);
+                        lines.push(Line::from(vec![
+                            Span::styled("  ▸ ", Style::default().fg(LATTE)),
+                            Span::styled(
+                                clip_to_width(&summary_text, budget),
+                                Style::default().fg(MUTED),
+                            ),
+                            Span::styled(hint, Style::default().fg(FAINT)),
+                        ]));
+                        action_index = action_index.saturating_add(cluster_names.len());
+                        item_index = end;
+                        prev_was_tool = true;
+                        prev_was_prose = false;
+                        continue;
+                    }
+                }
+                match &items[item_index] {
                     PresentationItem::Message {
                         kind,
                         text,
                         failure_code,
                     } => {
-                        render_message_lines(&mut lines, kind, &text, failure_code, area.width);
+                        if prev_was_tool && *kind != TranscriptKind::User {
+                            lines.push(Line::from(""));
+                        }
+                        render_message_lines(&mut lines, *kind, text, *failure_code, area.width);
+                        prev_was_tool = false;
+                        prev_was_prose =
+                            matches!(kind, TranscriptKind::Assistant | TranscriptKind::Completion);
                     }
                     PresentationItem::Completion { text, handoff } => {
-                        render_completion_lines(&mut lines, &text, handoff.as_ref(), area.width);
+                        if prev_was_tool {
+                            lines.push(Line::from(""));
+                        }
+                        render_completion_lines(&mut lines, text, handoff.as_ref(), area.width);
+                        prev_was_tool = false;
+                        prev_was_prose = true;
                     }
                     PresentationItem::Action {
                         key,
@@ -5087,76 +6536,100 @@ fn render_transcript(
                         result,
                         ..
                     } => {
+                        if prev_was_prose {
+                            lines.push(Line::from(""));
+                        }
                         let selected = model.focus == SessionFocus::Navigation
                             && model.navigation_index == action_index;
-                        let expanded = model.expanded_actions.contains(&key);
-                        let (symbol, color) = activity_style(state);
-                        let branch = if last_action_index == Some(item_index) {
-                            "└─"
+                        let expanded = model.tools_expanded || model.expanded_actions.contains(key);
+                        let (symbol, color) = activity_style(*state);
+                        if !expanded && model.focus != SessionFocus::Navigation {
+                            let (clean_label, clean_summary) =
+                                clean_tool_label_and_summary(name, summary);
+                            let show_hint = last_action_index == Some(item_index)
+                                && (!metadata.is_empty() || result.is_some());
+                            let hint = if show_hint { "  · Ctrl+O details" } else { "" };
+                            let prefix_w = 4 + display_width(&clean_label);
+                            let hint_w = display_width(hint);
+                            let summary_budget =
+                                usize::from(area.width).saturating_sub(prefix_w + hint_w + 2);
+                            let mut row_spans = vec![
+                                Span::styled("  ", Style::default()),
+                                Span::styled(format!("{symbol} "), Style::default().fg(color)),
+                                Span::styled(
+                                    clean_label,
+                                    Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+                                ),
+                            ];
+                            if !clean_summary.is_empty() && summary_budget > 0 {
+                                row_spans.push(Span::styled(
+                                    format!("  {}", clip_to_width(&clean_summary, summary_budget)),
+                                    Style::default().fg(TEXT_SOFT),
+                                ));
+                            }
+                            if show_hint {
+                                row_spans.push(Span::styled(hint, Style::default().fg(FAINT)));
+                            }
+                            lines.push(Line::from(row_spans));
                         } else {
-                            "├─"
-                        };
-                        lines.push(Line::from(vec![
-                            Span::styled(
-                                if selected { "› " } else { "  " },
-                                Style::default().fg(CYAN),
-                            ),
-                            Span::styled(branch, Style::default().fg(LINE)),
-                            Span::styled(format!("{symbol} "), Style::default().fg(color)),
-                            Span::styled(
-                                name,
-                                Style::default().fg(TEXT_SOFT).add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(format!("  {summary}"), Style::default().fg(TEXT)),
-                        ]));
-                        if expanded {
-                            for (label, value) in &metadata {
-                                for (index, detail) in wrap_text(
-                                    &format!("{label}: {value}"),
-                                    area.width.saturating_sub(7),
-                                )
-                                .into_iter()
-                                .take(4)
-                                .enumerate()
-                                {
-                                    lines.push(Line::from(vec![
-                                        Span::styled("      │ ", Style::default().fg(LINE)),
-                                        Span::styled(
-                                            detail,
-                                            Style::default().fg(if index == 0 {
-                                                TEXT_SOFT
-                                            } else {
-                                                MUTED
-                                            }),
-                                        ),
-                                    ]));
-                                }
-                            }
-                        }
-                        if expanded && let Some(result) = result.as_ref() {
-                            for detail in wrap_text(&result.text, area.width.saturating_sub(7))
-                                .into_iter()
-                                .take(6)
+                            let mut row_spans = vec![
+                                Span::styled(
+                                    if selected { "› " } else { "  " },
+                                    Style::default().fg(CYAN),
+                                ),
+                                Span::styled(format!("{symbol} "), Style::default().fg(color)),
+                                Span::styled(
+                                    name.clone(),
+                                    Style::default().fg(TEXT_SOFT).add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(format!("  {summary}"), Style::default().fg(TEXT)),
+                            ];
+                            if !expanded
+                                && last_action_index == Some(item_index)
+                                && (!metadata.is_empty() || result.is_some())
                             {
-                                lines.push(Line::from(vec![
-                                    Span::styled("      │ ", Style::default().fg(LINE)),
-                                    Span::styled(
-                                        detail,
-                                        Style::default().fg(if result.failed {
-                                            RED
-                                        } else {
-                                            MUTED
-                                        }),
-                                    ),
-                                ]));
+                                row_spans.push(Span::styled(
+                                    "  · Ctrl+O details",
+                                    Style::default().fg(FAINT),
+                                ));
                             }
+                            lines.push(Line::from(row_spans));
                         }
                         if expanded && (!metadata.is_empty() || result.is_some()) {
+                            let well_width = area.width.saturating_sub(4).max(8);
+                            for (label, value) in metadata {
+                                for (index, detail) in
+                                    word_wrap(&format!("{label}: {value}"), well_width)
+                                        .into_iter()
+                                        .take(4)
+                                        .enumerate()
+                                {
+                                    lines.push(well_line(
+                                        &detail,
+                                        area.width,
+                                        if index == 0 { TEXT_SOFT } else { MUTED },
+                                    ));
+                                }
+                            }
+                            if let Some(result) = result.as_ref() {
+                                for detail in
+                                    word_wrap(&result.text, well_width).into_iter().take(6)
+                                {
+                                    lines.push(well_line(
+                                        &detail,
+                                        area.width,
+                                        if result.failed { RED } else { MUTED },
+                                    ));
+                                }
+                            }
                             lines.push(Line::from(""));
                         }
                         action_index = action_index.saturating_add(1);
+                        prev_was_tool = true;
+                        prev_was_prose = false;
                     }
                 }
+                item_index += 1;
             }
             lines.push(Line::from(""));
         }
@@ -5175,7 +6648,7 @@ fn render_transcript(
         {
             continue;
         }
-        render_progress(&mut lines, progress);
+        render_progress(&mut lines, progress, area.width);
     }
     let rendered_line_count = wrapped_presentation_line_count(&lines, area.width);
     let paragraph = Paragraph::new(lines)
@@ -5372,6 +6845,21 @@ fn render_blocking_card(
     );
 }
 
+fn well_line(content: &str, width: u16, fg: Color) -> Line<'static> {
+    let total = usize::from(width);
+    let inner = total.saturating_sub(4);
+    let clipped = clip_to_width(content, inner);
+    let pad = inner.saturating_sub(display_width(&clipped));
+    Line::from(vec![
+        Span::styled("  ", Style::default().bg(palette::WELL)),
+        Span::styled(clipped, Style::default().fg(fg).bg(palette::WELL)),
+        Span::styled(
+            format!("{}  ", " ".repeat(pad)),
+            Style::default().bg(palette::WELL),
+        ),
+    ])
+}
+
 fn render_message_lines(
     lines: &mut Vec<Line<'static>>,
     kind: TranscriptKind,
@@ -5380,62 +6868,76 @@ fn render_message_lines(
     width: u16,
 ) {
     if kind == TranscriptKind::User {
-        let wrapped = wrap_text(text, width.saturating_sub(5));
-        let height = wrapped.len().saturating_add(2).max(3);
-        for row in 0..height {
-            let content = if row == 1 {
-                format!("  › {}", wrapped.first().map_or("", String::as_str))
-            } else if row > 1 && row - 1 < wrapped.len() {
-                format!("    {}", wrapped[row - 1])
-            } else {
-                String::new()
-            };
-            lines.push(surface_line(&content, width, SURFACE_STRONG, Some(LATTE)));
+        // Full-perimeter soft #242424 user card: no orange vertical stripe, no redundant `›`.
+        let wrapped = word_wrap(text, width.saturating_sub(4));
+        lines.push(surface_line("", width, SURFACE_STRONG, None));
+        for row in &wrapped {
+            lines.push(surface_line(
+                &format!(" {row}"),
+                width,
+                SURFACE_STRONG,
+                None,
+            ));
         }
+        lines.push(surface_line("", width, SURFACE_STRONG, None));
         lines.push(Line::from(""));
         return;
     }
-    if kind == TranscriptKind::Completion {
-        for (index, row) in wrap_text(text, width.saturating_sub(3))
-            .into_iter()
-            .enumerate()
-        {
+    if kind == TranscriptKind::Completion || kind == TranscriptKind::Assistant {
+        lines.extend(render_markdown_lines(text, width));
+        return;
+    }
+    if kind == TranscriptKind::Failure {
+        let (prefix, color) = match failure_code {
+            Some(FailureCode::PermissionDenied) => ("! Permission denied · ", AMBER),
+            Some(FailureCode::Cancelled) => ("! Cancelled · ", AMBER),
+            _ => ("! Failed · ", RED),
+        };
+        let bg = palette::DIFF_DEL_BG;
+        let inner = usize::from(width.saturating_sub(4));
+        let wrapped = word_wrap(&format!("{prefix}{text}"), width.saturating_sub(4));
+        for (idx, row) in wrapped.into_iter().enumerate() {
+            let clipped = clip_to_width(&row, inner);
+            let pad = " ".repeat(inner.saturating_sub(display_width(&clipped)));
+            let style = if idx == 0 {
+                Style::default()
+                    .fg(color)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(TEXT_SOFT).bg(bg)
+            };
             lines.push(Line::from(vec![
-                Span::styled(
-                    if index == 0 { " • " } else { "   " },
-                    Style::default().fg(TEXT),
-                ),
-                Span::styled(row, Style::default().fg(TEXT)),
+                Span::styled("  ", Style::default().bg(bg)),
+                Span::styled(clipped, style),
+                Span::styled(format!("{pad}  "), Style::default().bg(bg)),
             ]));
         }
         return;
     }
     let (prefix, color, bold) = match kind {
-        TranscriptKind::User | TranscriptKind::Completion => unreachable!(),
-        TranscriptKind::Assistant => (" • ", TEXT, false),
-        TranscriptKind::Permission => (" ! Permission · ", AMBER, false),
-        TranscriptKind::Input => (" ? Input · ", AMBER, false),
-        TranscriptKind::Failure => match failure_code {
-            Some(FailureCode::PermissionDenied) => (" ! Permission denied · ", AMBER, true),
-            Some(FailureCode::Cancelled) => (" ! Cancelled · ", AMBER, true),
-            _ => (" ! Failed · ", RED, true),
-        },
-        TranscriptKind::System => (" · ", MUTED, false),
-        TranscriptKind::CompactSummary => (" ◇ Compacted · ", MUTED, false),
-        TranscriptKind::ToolResultElision => (" ◇ Elided tool results · ", MUTED, false),
-        TranscriptKind::ToolCall | TranscriptKind::ToolResult => (" · ", TEXT_SOFT, false),
+        TranscriptKind::User
+        | TranscriptKind::Completion
+        | TranscriptKind::Assistant
+        | TranscriptKind::Failure => unreachable!(),
+        TranscriptKind::Permission => ("! Permission · ", AMBER, false),
+        TranscriptKind::Input => ("? Input · ", AMBER, false),
+        TranscriptKind::System => ("· ", MUTED, false),
+        TranscriptKind::CompactSummary => ("◇ Compacted · ", MUTED, false),
+        TranscriptKind::ToolResultElision => ("◇ Elided tool results · ", MUTED, false),
+        TranscriptKind::ToolCall | TranscriptKind::ToolResult => ("· ", TEXT_SOFT, false),
     };
     let mut style = Style::default().fg(color);
     if bold {
         style = style.add_modifier(Modifier::BOLD);
     }
     let prefix_width = u16::try_from(display_width(prefix)).unwrap_or(width);
-    for (index, row) in wrap_text(text, width.saturating_sub(prefix_width))
+    for (index, row) in word_wrap(text, width.saturating_sub(prefix_width))
         .into_iter()
         .enumerate()
     {
         lines.push(Line::from(Span::styled(
-            format!("{}{row}", if index == 0 { prefix } else { "   " }),
+            format!("{}{row}", if index == 0 { prefix } else { "  " }),
             style,
         )));
     }
@@ -5447,18 +6949,7 @@ fn render_completion_lines(
     handoff: Option<&latte_core::Handoff>,
     width: u16,
 ) {
-    for (index, row) in wrap_text(text, width.saturating_sub(3))
-        .into_iter()
-        .enumerate()
-    {
-        lines.push(Line::from(vec![
-            Span::styled(
-                if index == 0 { " • " } else { "   " },
-                Style::default().fg(TEXT),
-            ),
-            Span::styled(row, Style::default().fg(TEXT)),
-        ]));
-    }
+    lines.extend(render_markdown_lines(text, width));
     let Some(handoff) = handoff else {
         return;
     };
@@ -5466,37 +6957,52 @@ fn render_completion_lines(
         return;
     }
     lines.push(Line::from(""));
+    let total = usize::from(width);
+    let inner = total.saturating_sub(4);
     if !handoff.files_changed.is_empty() {
+        let heading = "CHANGED";
+        let pad = " ".repeat(inner.saturating_sub(heading.len()));
         lines.push(Line::from(vec![
-            Span::styled(" │ ", Style::default().fg(GREEN)),
+            Span::styled("  ", Style::default().bg(palette::WELL)),
             Span::styled(
-                "CHANGED",
-                Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+                heading,
+                Style::default()
+                    .fg(MUTED)
+                    .bg(palette::WELL)
+                    .add_modifier(Modifier::BOLD),
             ),
+            Span::styled(format!("{pad}  "), Style::default().bg(palette::WELL)),
         ]));
         for path in &handoff.files_changed {
-            for (index, row) in wrap_text(path, width.saturating_sub(7))
+            for (index, row) in word_wrap(path, width.saturating_sub(6))
                 .into_iter()
                 .enumerate()
             {
+                let prefix = if index == 0 { "M " } else { "  " };
+                let clipped = clip_to_width(&row, inner.saturating_sub(2));
+                let pad = " ".repeat(inner.saturating_sub(2 + display_width(&clipped)));
                 lines.push(Line::from(vec![
-                    Span::styled(" │ ", Style::default().fg(GREEN)),
-                    Span::styled(
-                        if index == 0 { "  " } else { "    " },
-                        Style::default().fg(MUTED),
-                    ),
-                    Span::styled(row, Style::default().fg(TEXT_SOFT)),
+                    Span::styled("  ", Style::default().bg(palette::WELL)),
+                    Span::styled(prefix, Style::default().fg(GREEN).bg(palette::WELL)),
+                    Span::styled(clipped, Style::default().fg(TEXT_SOFT).bg(palette::WELL)),
+                    Span::styled(format!("{pad}  "), Style::default().bg(palette::WELL)),
                 ]));
             }
         }
     }
     if !handoff.evidence.is_empty() {
+        let heading = "VERIFIED";
+        let pad = " ".repeat(inner.saturating_sub(heading.len()));
         lines.push(Line::from(vec![
-            Span::styled(" │ ", Style::default().fg(GREEN)),
+            Span::styled("  ", Style::default().bg(palette::WELL)),
             Span::styled(
-                "VERIFIED",
-                Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+                heading,
+                Style::default()
+                    .fg(MUTED)
+                    .bg(palette::WELL)
+                    .add_modifier(Modifier::BOLD),
             ),
+            Span::styled(format!("{pad}  "), Style::default().bg(palette::WELL)),
         ]));
         for evidence in &handoff.evidence {
             let (symbol, color) = match evidence.status {
@@ -5504,26 +7010,23 @@ fn render_completion_lines(
                 latte_core::VerificationStatus::Failed => ("×", RED),
                 latte_core::VerificationStatus::NotRun => ("·", AMBER),
             };
-            let detail = if evidence.summary.is_empty() {
-                evidence.name.clone()
-            } else {
-                format!("{} · {}", evidence.name, evidence.summary)
-            };
-            for (index, row) in wrap_text(&detail, width.saturating_sub(8))
+            let detail = format_verification_evidence(evidence);
+            for (index, row) in word_wrap(&detail, width.saturating_sub(6))
                 .into_iter()
                 .enumerate()
             {
+                let sym = if index == 0 {
+                    format!("{symbol} ")
+                } else {
+                    "  ".into()
+                };
+                let clipped = clip_to_width(&row, inner.saturating_sub(2));
+                let pad = " ".repeat(inner.saturating_sub(2 + display_width(&clipped)));
                 lines.push(Line::from(vec![
-                    Span::styled(" │ ", Style::default().fg(GREEN)),
-                    Span::styled(
-                        if index == 0 {
-                            format!("{symbol} ")
-                        } else {
-                            "  ".into()
-                        },
-                        Style::default().fg(color),
-                    ),
-                    Span::styled(row, Style::default().fg(TEXT_SOFT)),
+                    Span::styled("  ", Style::default().bg(palette::WELL)),
+                    Span::styled(sym, Style::default().fg(color).bg(palette::WELL)),
+                    Span::styled(clipped, Style::default().fg(TEXT_SOFT).bg(palette::WELL)),
+                    Span::styled(format!("{pad}  "), Style::default().bg(palette::WELL)),
                 ]));
             }
         }
@@ -5677,22 +7180,50 @@ fn card_bottom(lines: &mut Vec<Line<'static>>, width: u16) {
     ]));
 }
 
-fn render_progress(lines: &mut Vec<Line<'static>>, progress: &SessionTransientProgress) {
+fn is_quiet_permission_noise(item: &PresentationItem) -> bool {
+    matches!(
+        item,
+        PresentationItem::Message {
+            kind: TranscriptKind::System,
+            text,
+            ..
+        } if text.trim().eq_ignore_ascii_case("permission allowed")
+    )
+}
+
+fn is_foldable_completed_action(
+    item: &PresentationItem,
+    expanded_actions: &BTreeSet<String>,
+) -> bool {
+    matches!(
+        item,
+        PresentationItem::Action {
+            key,
+            state: ActivityState::Succeeded | ActivityState::Recorded,
+            ..
+        } if !expanded_actions.contains(key)
+    )
+}
+
+fn render_progress(
+    lines: &mut Vec<Line<'static>>,
+    progress: &SessionTransientProgress,
+    width: u16,
+) {
     match progress {
         SessionTransientProgress::AssistantDelta { text, .. } => {
             let safe = presentation_text(text, latte_core::SESSION_TEXT_CAP_BYTES);
-            for (idx, row) in safe.split('\n').enumerate() {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        if idx == 0 { " • " } else { "   " },
-                        Style::default().fg(CYAN),
-                    ),
-                    Span::styled(row.to_owned(), Style::default().fg(TEXT_SOFT)),
-                ]));
+            for mut line in render_markdown_lines(&safe, width) {
+                for span in &mut line.spans {
+                    if span.style.fg == Some(TEXT) {
+                        span.style.fg = Some(TEXT_SOFT);
+                    }
+                }
+                lines.push(line);
             }
         }
         _ => lines.push(Line::from(Span::styled(
-            format!("  └─ ◌ {}", progress_text(progress)),
+            format!("  ◌ {}", progress_text(progress)),
             Style::default().fg(MUTED),
         ))),
     }
@@ -5775,28 +7306,53 @@ fn render_composer(
     } else {
         Style::default().fg(TEXT)
     };
-    let show_top_rule = area.height >= 3;
-    if show_top_rule {
-        render_rule(frame, Rect::new(inner.x, area.y, inner.width, 1), LINE);
-    }
-    let footer_rows = if area.height <= 1 {
+    let composer_tier = ViewportTier::for_width(area.width);
+    let (left, right) = composer_meta(model, visual_state);
+    let notice_active = composer_notice_active(model, visual_state);
+    let wrap_left_notice =
+        notice_active && area.height >= 6 && display_width(&left) > usize::from(inner.width);
+    let bar_cols = usize::from(inner.width.saturating_sub(4));
+    let toolbar_fits = display_width(&left)
+        .saturating_add(2)
+        .saturating_add(display_width(&right))
+        <= bar_cols
+        || display_width(&right).saturating_add(24) <= bar_cols;
+    let integrated_toolbar = area.height >= 6
+        && inner.width >= 28
+        && composer_tier != ViewportTier::Narrow
+        && !wrap_left_notice
+        && toolbar_fits;
+    let footer_rows = if integrated_toolbar || area.height <= 1 {
         0
-    } else if layout.tier == ViewportTier::Narrow && area.height >= 4 {
+    } else if wrap_left_notice && composer_tier == ViewportTier::Narrow && area.height >= 7 {
+        3
+    } else if wrap_left_notice
+        || ((!toolbar_fits || composer_tier == ViewportTier::Narrow) && area.height >= 5)
+    {
         2
     } else {
         1
     };
-    let top_rows = u16::from(show_top_rule);
-    let show_divider = area.height >= top_rows.saturating_add(footer_rows).saturating_add(2);
-    let divider_rows = u16::from(show_divider);
-    let prompt_height = area
-        .height
-        .saturating_sub(top_rows)
-        .saturating_sub(divider_rows)
-        .saturating_sub(footer_rows)
-        .max(1);
-    let prompt_y = area.y.saturating_add(top_rows);
-    let content_width = inner.width.saturating_sub(2).max(1);
+    let box_height = area.height.saturating_sub(footer_rows);
+    let framed = box_height >= 4 && inner.width >= 16;
+    let prompt_height = if integrated_toolbar {
+        box_height.saturating_sub(4).max(1)
+    } else if framed {
+        box_height.saturating_sub(2).max(1)
+    } else {
+        let top_rule = u16::from(box_height >= 2);
+        box_height.saturating_sub(top_rule).max(1)
+    };
+    let prompt_y = if framed {
+        area.y.saturating_add(1)
+    } else {
+        area.y.saturating_add(u16::from(box_height >= 2))
+    };
+    let content_width = if framed {
+        inner.width.saturating_sub(6).max(1)
+    } else {
+        inner.width.saturating_sub(2).max(1)
+    };
     let (raw_editor, tail_offset) = editor_text_and_tail(model);
     let editor_layout = composer_text_layout_with_cursor(raw_editor, tail_offset, content_width);
     let prompt_rows = if placeholder {
@@ -5807,34 +7363,165 @@ fn render_composer(
     let visible_start = prompt_rows
         .len()
         .saturating_sub(usize::from(prompt_height.max(1)));
-    let visible_rows = prompt_rows
-        .iter()
-        .enumerate()
-        .skip(visible_start)
-        .map(|(index, row)| {
-            Line::from(vec![
+
+    if framed {
+        let border_color = if matches!(
+            visual_state,
+            VisualState::Permission | VisualState::Reconciliation
+        ) {
+            AMBER
+        } else if model.focus == SessionFocus::Composer {
+            palette::OAT_FOCUS
+        } else {
+            LINE
+        };
+        let box_area = Rect::new(inner.x, area.y, inner.width, box_height);
+        let top_rule = "─".repeat(usize::from(inner.width.saturating_sub(2)));
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!("╭{top_rule}╮"),
+                Style::default().fg(border_color).bg(TERMINAL),
+            ))),
+            Rect::new(box_area.x, box_area.y, box_area.width, 1),
+        );
+        let mut inner_lines = Vec::with_capacity(usize::from(prompt_height) + 2);
+        let inner_cols = usize::from(inner.width.saturating_sub(2));
+        for row_idx in 0..usize::from(prompt_height) {
+            let source_idx = visible_start + row_idx;
+            let row_text = prompt_rows.get(source_idx).map_or("", String::as_str);
+            let prompt_prefix = if source_idx == 0 { " › " } else { "   " };
+            let clipped = clip_to_width(row_text, usize::from(content_width));
+            let pad = " ".repeat(inner_cols.saturating_sub(3 + display_width(&clipped)));
+            inner_lines.push(Line::from(vec![
+                Span::styled("│", Style::default().fg(border_color).bg(SURFACE)),
+                Span::styled(prompt_prefix, Style::default().fg(color).bg(SURFACE)),
+                Span::styled(clipped, text_style.bg(SURFACE)),
+                Span::styled(pad, Style::default().bg(SURFACE)),
+                Span::styled("│", Style::default().fg(border_color).bg(SURFACE)),
+            ]));
+        }
+        if integrated_toolbar {
+            let rule_inner = inner_cols.saturating_sub(2);
+            inner_lines.push(Line::from(vec![
+                Span::styled("│", Style::default().fg(border_color).bg(SURFACE)),
                 Span::styled(
-                    if index == 0 { "› " } else { "  " },
-                    Style::default().fg(color),
+                    format!(" {} ", "─".repeat(rule_inner)),
+                    Style::default().fg(LINE_SOFT).bg(SURFACE),
                 ),
-                Span::styled(row.clone(), text_style),
-            ])
-        })
-        .collect::<Vec<_>>();
-    frame.render_widget(
-        Paragraph::new(visible_rows).style(Style::default().bg(TERMINAL)),
-        Rect::new(inner.x, prompt_y, inner.width, prompt_height),
-    );
-    let footer_y = area.bottom().saturating_sub(footer_rows);
-    if show_divider {
-        render_rule(
-            frame,
-            Rect::new(inner.x, footer_y.saturating_sub(1), inner.width, 1),
-            LINE_SOFT,
+                Span::styled("│", Style::default().fg(border_color).bg(SURFACE)),
+            ]));
+            let bar_inner = inner_cols.saturating_sub(2);
+            let right_w = display_width(&right);
+            let left_w = display_width(&left);
+            let mut bar_spans = vec![
+                Span::styled("│", Style::default().fg(border_color).bg(SURFACE)),
+                Span::styled(" ", Style::default().bg(SURFACE)),
+            ];
+            if notice_active && left_w.saturating_add(2).saturating_add(right_w) > bar_inner {
+                let clipped_left = clip_to_width(&left, bar_inner);
+                let pad = " ".repeat(bar_inner.saturating_sub(display_width(&clipped_left)));
+                bar_spans.push(Span::styled(
+                    clipped_left,
+                    Style::default().fg(TEXT_SOFT).bg(SURFACE),
+                ));
+                bar_spans.push(Span::styled(pad, Style::default().bg(SURFACE)));
+            } else {
+                let show_right = right_w.saturating_add(24) <= bar_inner
+                    || left_w.saturating_add(2).saturating_add(right_w) <= bar_inner;
+                let clipped_right = if show_right {
+                    right.clone()
+                } else {
+                    String::new()
+                };
+                let right_cols = display_width(&clipped_right);
+                let left_budget = bar_inner
+                    .saturating_sub(right_cols.saturating_add(usize::from(show_right) * 2));
+                let clipped_left = clip_to_width(&left, left_budget);
+                let left_cols = display_width(&clipped_left);
+                let gap = " ".repeat(bar_inner.saturating_sub(left_cols + right_cols));
+                bar_spans.push(Span::styled(
+                    clipped_left,
+                    Style::default().fg(TEXT_SOFT).bg(SURFACE),
+                ));
+                bar_spans.push(Span::styled(gap, Style::default().bg(SURFACE)));
+                if show_right {
+                    bar_spans.push(Span::styled(
+                        clipped_right,
+                        Style::default().fg(MUTED).bg(SURFACE),
+                    ));
+                }
+            }
+            bar_spans.push(Span::styled(" ", Style::default().bg(SURFACE)));
+            bar_spans.push(Span::styled(
+                "│",
+                Style::default().fg(border_color).bg(SURFACE),
+            ));
+            inner_lines.push(Line::from(bar_spans));
+        }
+        let body_height = if integrated_toolbar {
+            prompt_height.saturating_add(2)
+        } else {
+            prompt_height
+        };
+        frame.render_widget(
+            Paragraph::new(inner_lines).style(Style::default().bg(SURFACE)),
+            Rect::new(box_area.x, prompt_y, box_area.width, body_height),
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!("╰{top_rule}╯"),
+                Style::default().fg(border_color).bg(TERMINAL),
+            ))),
+            Rect::new(
+                box_area.x,
+                box_area.bottom().saturating_sub(1),
+                box_area.width,
+                1,
+            ),
+        );
+    } else {
+        if box_height >= 2 {
+            render_rule(frame, Rect::new(inner.x, area.y, inner.width, 1), LINE);
+        }
+        let visible_rows = prompt_rows
+            .iter()
+            .enumerate()
+            .skip(visible_start)
+            .map(|(index, row)| {
+                Line::from(vec![
+                    Span::styled(
+                        if index == 0 { "› " } else { "  " },
+                        Style::default().fg(color),
+                    ),
+                    Span::styled(row.clone(), text_style),
+                ])
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(
+            Paragraph::new(visible_rows).style(Style::default().bg(TERMINAL)),
+            Rect::new(inner.x, prompt_y, inner.width, prompt_height),
         );
     }
-    let (left, right) = composer_meta(model, visual_state);
-    if footer_rows == 2 {
+    let footer_y = area.bottom().saturating_sub(footer_rows);
+    if footer_rows == 3 {
+        frame.render_widget(
+            Paragraph::new(left)
+                .style(Style::default().fg(TEXT_SOFT))
+                .wrap(Wrap { trim: false }),
+            Rect::new(inner.x, footer_y, inner.width, 2),
+        );
+        frame.render_widget(
+            Paragraph::new(right).style(Style::default().fg(MUTED)),
+            Rect::new(inner.x, footer_y + 2, inner.width, 1),
+        );
+    } else if footer_rows == 2 && wrap_left_notice {
+        frame.render_widget(
+            Paragraph::new(left)
+                .style(Style::default().fg(TEXT_SOFT))
+                .wrap(Wrap { trim: false }),
+            Rect::new(inner.x, footer_y, inner.width, 2),
+        );
+    } else if footer_rows == 2 {
         frame.render_widget(
             Paragraph::new(left).style(Style::default().fg(TEXT_SOFT)),
             Rect::new(inner.x, footer_y, inner.width, 1),
@@ -5843,29 +7530,13 @@ fn render_composer(
             Paragraph::new(right).style(Style::default().fg(MUTED)),
             Rect::new(inner.x, footer_y + 1, inner.width, 1),
         );
-    } else if footer_rows == 1 && layout.tier == ViewportTier::Narrow {
-        let narrow = if model.command_notice.is_some()
-            && model.connection == ConnectionState::Connected
-            && !matches!(
-                visual_state,
-                VisualState::Permission | VisualState::Reconciliation
-            ) {
-            left
-        } else {
-            right
-        };
+    } else if footer_rows == 1 && composer_tier == ViewportTier::Narrow {
+        let narrow = if notice_active { left } else { right };
         frame.render_widget(
             Paragraph::new(narrow).style(Style::default().fg(MUTED)),
             Rect::new(inner.x, footer_y, inner.width, 1),
         );
     } else if footer_rows == 1 {
-        let notice_active = model.command_notice.is_some()
-            && model.ctrl_c_exit_armed_until.is_none()
-            && model.connection == ConnectionState::Connected
-            && !matches!(
-                visual_state,
-                VisualState::Permission | VisualState::Reconciliation
-            );
         if notice_active
             && display_width(&left)
                 .saturating_add(2)
@@ -5903,7 +7574,10 @@ fn render_composer(
     let disabled = matches!(
         visual_state,
         VisualState::Permission | VisualState::Reconciliation
-    );
+    ) || model.help
+        || model.command_palette
+        || model.session_picker
+        || model.model_picker.is_some();
     if !disabled && model.focus == SessionFocus::Composer && inner.width > 0 {
         let visible_start = editor_layout
             .rows
@@ -5912,16 +7586,32 @@ fn render_composer(
         let cursor_row = u16::try_from(editor_layout.caret_row.saturating_sub(visible_start))
             .unwrap_or_default();
         let cursor_column = u16::try_from(editor_layout.caret_column).unwrap_or_default();
+        let left_pad: u16 = if framed { 4 } else { 2 };
+        let right_guard: u16 = if framed { 2 } else { 1 };
         let cursor_x = inner
             .x
-            .saturating_add(2)
+            .saturating_add(left_pad)
             .saturating_add(cursor_column)
-            .min(inner.right().saturating_sub(1));
+            .min(inner.right().saturating_sub(right_guard));
         let cursor_y = prompt_y
             .saturating_add(cursor_row)
             .min(prompt_y.saturating_add(prompt_height).saturating_sub(1));
         frame.set_cursor_position((cursor_x, cursor_y));
     }
+}
+
+fn composer_notice_active(model: &SessionUiModel, visual_state: VisualState) -> bool {
+    model.ctrl_c_exit_armed_until.is_none()
+        && model.connection == ConnectionState::Connected
+        && !matches!(
+            visual_state,
+            VisualState::Permission | VisualState::Reconciliation
+        )
+        && (model.command_notice.is_some()
+            || (model.selected_session().is_none()
+                && !model.status.is_empty()
+                && model.status != "Ready"
+                && model.status != PROVIDER_SETUP_GUIDANCE))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -6179,6 +7869,98 @@ fn composer_text_layout_with_cursor(
         caret_row,
         caret_column,
     }
+}
+
+fn format_verification_evidence(evidence: &latte_core::Evidence) -> String {
+    let name = if evidence.name.starts_with("verification:") {
+        "verification"
+    } else {
+        evidence.name.as_str()
+    };
+    let stripped = evidence
+        .summary
+        .split("; verified_manifest_sha256=")
+        .next()
+        .unwrap_or(evidence.summary.as_str())
+        .split(" (verified_manifest_sha256=")
+        .next()
+        .unwrap_or(evidence.summary.as_str())
+        .split("(verified_manifest_sha256=")
+        .next()
+        .unwrap_or(evidence.summary.as_str())
+        .split(" verified_manifest_sha256=")
+        .next()
+        .unwrap_or(evidence.summary.as_str())
+        .trim();
+    let summary = if stripped.starts_with('{') {
+        serde_json::from_str::<serde_json::Value>(stripped)
+            .ok()
+            .and_then(|value| value.as_object().cloned())
+            .map_or_else(
+                || stripped.to_owned(),
+                |map| {
+                    if map.get("timed_out").and_then(serde_json::Value::as_bool) == Some(true) {
+                        return "timed out".into();
+                    }
+                    if let Some(code) = map.get("exit_code").and_then(serde_json::Value::as_i64) {
+                        if code == 0 {
+                            return "exit 0".into();
+                        }
+                        let snippet = ["stderr", "error", "stdout"]
+                            .into_iter()
+                            .filter_map(|key| map.get(key).and_then(serde_json::Value::as_str))
+                            .flat_map(str::lines)
+                            .map(str::trim)
+                            .find(|line| !line.is_empty());
+                        return match snippet {
+                            Some(line) => format!("exit {code} · {}", clip_to_width(line, 120)),
+                            None => format!("exit {code}"),
+                        };
+                    }
+                    stripped.to_owned()
+                },
+            )
+    } else {
+        stripped.to_owned()
+    };
+    if summary.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name} · {summary}")
+    }
+}
+
+fn clip_path_left(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if display_width(text) <= max_width {
+        return text.to_owned();
+    }
+    if max_width == 1 {
+        return "…".into();
+    }
+    let budget = max_width.saturating_sub(1);
+    let mut kept = Vec::new();
+    let mut used = 0_usize;
+    for grapheme in text.graphemes(true).rev() {
+        if grapheme == "\n" {
+            break;
+        }
+        let width = UnicodeWidthStr::width(grapheme);
+        if used.saturating_add(width) > budget {
+            break;
+        }
+        kept.push(grapheme);
+        used = used.saturating_add(width);
+    }
+    kept.reverse();
+    let mut output = String::with_capacity(text.len().min(max_width * 4));
+    output.push('…');
+    for grapheme in kept {
+        output.push_str(grapheme);
+    }
+    output
 }
 
 fn clip_to_width(text: &str, width: usize) -> String {
@@ -6783,6 +8565,9 @@ fn drain_runtime_updates(
             ))) => {
                 vec![SessionUiAction::OpenSession { session_id }]
             }
+            SessionUiFeedback::ViewerUpdate(update) => {
+                reduce(model, SessionUiInput::ViewerUpdate(update))
+            }
         };
         actions.extend(next);
         changed = true;
@@ -6794,6 +8579,7 @@ fn drain_runtime_updates(
     (changed, actions)
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn run_with_feedback_and_progress(
     projection: &mut dyn SessionProjectionClient,
     startup: SessionStartupPresentation,
@@ -6807,8 +8593,15 @@ pub fn run_with_feedback_and_progress(
     let guard = crate::TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut model = SessionUiModel::with_startup(startup);
+    if let Ok(rect) = terminal.size() {
+        model.size = (rect.width, rect.height);
+    }
     let sessions = projection.session_catalog().map_err(TuiError::Action)?;
-    let initial_actions = reduce(&mut model, SessionUiInput::SessionCatalog(sessions));
+    let mut initial_actions = reduce(&mut model, SessionUiInput::SessionCatalog(sessions));
+    let refresh_id = model.viewer.begin_refresh();
+    initial_actions.push(SessionUiAction::ViewerRefresh {
+        request_id: refresh_id,
+    });
     if apply_session_actions(projection, &mut model, &mut sink, initial_actions)? {
         return Ok(());
     }
@@ -6822,7 +8615,10 @@ pub fn run_with_feedback_and_progress(
             redraw = true;
         }
         if redraw {
-            terminal.draw(|frame| render(frame, &model))?;
+            let _ = crossterm::execute!(io::stdout(), crossterm::terminal::BeginSynchronizedUpdate);
+            let draw_result = terminal.draw(|frame| render(frame, &model));
+            let _ = crossterm::execute!(io::stdout(), crossterm::terminal::EndSynchronizedUpdate);
+            draw_result?;
             reduce(&mut model, SessionUiInput::FrameRendered);
             redraw = false;
         }
@@ -6838,9 +8634,28 @@ pub fn run_with_feedback_and_progress(
         }
         match projection.poll() {
             SessionProjectionPoll::Event => {
+                let prev_lifecycle = model.selected_session().map(|s| s.lifecycle);
                 let actions = vec![SessionUiAction::RefreshSnapshots];
                 if apply_session_actions(projection, &mut model, &mut sink, actions)? {
                     return Ok(());
+                }
+                let next_lifecycle = model.selected_session().map(|s| s.lifecycle);
+                if model.right_pane_open
+                    && next_lifecycle != prev_lifecycle
+                    && matches!(
+                        next_lifecycle,
+                        Some(SessionLifecycle::Ready | SessionLifecycle::Failed)
+                    )
+                {
+                    let refresh_id = model.viewer.begin_refresh();
+                    let _ = apply_session_actions(
+                        projection,
+                        &mut model,
+                        &mut sink,
+                        vec![SessionUiAction::ViewerRefresh {
+                            request_id: refresh_id,
+                        }],
+                    )?;
                 }
                 redraw = true;
             }
@@ -6883,7 +8698,10 @@ pub fn run_with_feedback_and_progress(
                     redraw = true;
                 }
                 Event::Mouse(mouse) => {
-                    reduce(&mut model, SessionUiInput::Mouse(mouse));
+                    let actions = reduce(&mut model, SessionUiInput::Mouse(mouse));
+                    if apply_session_actions(projection, &mut model, &mut sink, actions)? {
+                        return Ok(());
+                    }
                     redraw = true;
                 }
                 Event::Resize(width, height) => {
@@ -9835,7 +11653,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| render(frame, &model)).unwrap();
         let cursor = terminal.backend().cursor_position();
-        assert_eq!((cursor.x, cursor.y), (10, 20));
+        assert_eq!((cursor.x, cursor.y), (12, 19));
         let screen = buffer_text(terminal.backend().buffer());
         assert!(screen.contains('界'));
         assert!(screen.contains("👩‍💻"));
@@ -9844,20 +11662,21 @@ mod tests {
 
     #[test]
     fn exact_display_width_keeps_a_trailing_caret_row_for_every_grapheme_shape() {
-        let ascii = "a".repeat(66);
+        // At 72x24, inner composer box is width 68 -> framed content_width is 62.
+        let ascii = "a".repeat(62);
         let cases = [
             ("ascii", ascii.clone()),
-            ("cjk", "界".repeat(33)),
-            ("emoji zwj", "👩‍💻".repeat(33)),
-            ("combining", "e\u{301}".repeat(66)),
-            ("tab", format!("{}\t{}", "a".repeat(60), "a".repeat(2))),
+            ("cjk", "界".repeat(31)),
+            ("emoji zwj", "👩‍💻".repeat(31)),
+            ("combining", "e\u{301}".repeat(62)),
+            ("tab", format!("{}\t{}", "a".repeat(56), "a".repeat(2))),
             ("trailing newline", format!("{ascii}\n")),
         ];
 
         for (name, text) in cases {
-            let layout = composer_text_layout(&text, 66);
+            let layout = composer_text_layout(&text, 62);
             assert_eq!(layout.rows.len(), 2, "{name}");
-            assert_eq!(display_width(&layout.rows[0]), 66, "{name}");
+            assert_eq!(display_width(&layout.rows[0]), 62, "{name}");
             assert!(layout.rows[1].is_empty(), "{name}");
             assert_eq!((layout.caret_row, layout.caret_column), (1, 0), "{name}");
 
@@ -9872,7 +11691,7 @@ mod tests {
             let mut terminal = Terminal::new(backend).unwrap();
             terminal.draw(|frame| render(frame, &model)).unwrap();
             let cursor = terminal.backend().cursor_position();
-            assert_eq!((cursor.x, cursor.y), (4, 20), "{name}");
+            assert_eq!((cursor.x, cursor.y), (6, 20), "{name}");
         }
 
         let mut pasted = SessionUiModel {
@@ -9885,16 +11704,16 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| render(frame, &pasted)).unwrap();
         let cursor = terminal.backend().cursor_position();
-        assert_eq!((cursor.x, cursor.y), (4, 20));
+        assert_eq!((cursor.x, cursor.y), (6, 20));
 
         pasted.composer.push('b');
-        let layout = composer_text_layout(&pasted.composer, 66);
+        let layout = composer_text_layout(&pasted.composer, 62);
         assert_eq!(layout.rows.len(), 2);
         assert_eq!(layout.rows[1], "b");
         assert_eq!((layout.caret_row, layout.caret_column), (1, 1));
         terminal.draw(|frame| render(frame, &pasted)).unwrap();
         let cursor = terminal.backend().cursor_position();
-        assert_eq!((cursor.x, cursor.y), (5, 20));
+        assert_eq!((cursor.x, cursor.y), (7, 20));
     }
 
     #[test]
@@ -9911,19 +11730,19 @@ mod tests {
         let model = SessionUiModel {
             startup: Some(test_startup()),
             sessions: vec![session],
-            input: "界".repeat(33),
+            input: "界".repeat(31),
             composer: "composer must not drive input layout".into(),
             ..Default::default()
         };
 
-        assert_eq!(editor_text(&model), "界".repeat(33));
+        assert_eq!(editor_text(&model), "界".repeat(31));
         let viewport = viewport_layout(Rect::new(0, 0, 72, 24), visual_state(&model), &model);
         assert_eq!(viewport.composer, Rect::new(0, 18, 72, 6));
         let backend = TestBackend::new(72, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| render(frame, &model)).unwrap();
         let cursor = terminal.backend().cursor_position();
-        assert_eq!((cursor.x, cursor.y), (4, 20));
+        assert_eq!((cursor.x, cursor.y), (6, 20));
     }
 
     #[test]
@@ -10220,7 +12039,8 @@ mod tests {
         let screen = rendered(&model, 100, 30);
         assert!(screen.contains("Latte Code"));
         assert!(screen.contains("·  Running"));
-        assert!(screen.contains("▎  ›"), "{screen}");
+        assert!(screen.contains("修 复 按 键 输 入"), "{screen}");
+        assert!(!screen.contains("▎"), "{screen}");
         assert!(screen.contains("Turn 1 · Running"));
         assert!(screen.contains("search  Search reduce_key"));
         assert!(screen.contains("18 matches"));
@@ -10412,63 +12232,82 @@ mod tests {
 
     #[test]
     fn prototype_palette_uses_exact_rgb_roles() {
-        assert_eq!(TERMINAL, Color::Rgb(32, 44, 49));
-        assert_eq!(TERMINAL_DEEP, Color::Rgb(24, 34, 38));
-        assert_eq!(SURFACE, Color::Rgb(42, 55, 61));
-        assert_eq!(SURFACE_STRONG, Color::Rgb(52, 67, 74));
-        assert_eq!(LINE, Color::Rgb(83, 97, 104));
-        assert_eq!(LINE_SOFT, Color::Rgb(57, 71, 77));
-        assert_eq!(TEXT, Color::Rgb(244, 243, 239));
-        assert_eq!(TEXT_SOFT, Color::Rgb(199, 200, 196));
-        assert_eq!(MUTED, Color::Rgb(146, 153, 155));
-        assert_eq!(FAINT, Color::Rgb(102, 113, 118));
-        assert_eq!(LATTE, Color::Rgb(231, 187, 114));
-        assert_eq!(LATTE_BRIGHT, Color::Rgb(244, 207, 142));
-        assert_eq!(GREEN, Color::Rgb(113, 217, 154));
-        assert_eq!(CYAN, Color::Rgb(123, 199, 232));
-        assert_eq!(RED, Color::Rgb(240, 122, 120));
-        assert_eq!(AMBER, Color::Rgb(239, 183, 99));
-        assert_eq!(DIFF_ADD, Color::Rgb(168, 223, 183));
-        assert_eq!(DIFF_REMOVE, Color::Rgb(220, 153, 150));
+        assert_eq!(TERMINAL, palette::CANVAS);
+        assert_eq!(TERMINAL_DEEP, palette::PANE);
+        assert_eq!(SURFACE, palette::COMPOSER);
+        assert_eq!(SURFACE_STRONG, palette::USER_CARD);
+        assert_eq!(LINE, palette::BORDER);
+        assert_eq!(LINE_SOFT, palette::HAIRLINE);
+        assert_eq!(TEXT, palette::TEXT);
+        assert_eq!(TEXT_SOFT, palette::TEXT_SOFT);
+        assert_eq!(MUTED, palette::MUTED);
+        assert_eq!(FAINT, palette::FAINT);
+        assert_eq!(LATTE, palette::LATTE);
+        assert_eq!(LATTE_BRIGHT, palette::LATTE_BRIGHT);
+        assert_eq!(GREEN, palette::SUCCESS);
+        assert_eq!(CYAN, palette::INFO);
+        assert_eq!(RED, palette::DANGER);
+        assert_eq!(AMBER, palette::WARNING);
+        assert_eq!(DIFF_ADD, palette::SUCCESS);
+        assert_eq!(DIFF_REMOVE, palette::DANGER);
     }
 
     #[test]
     fn prototype_row_bands_and_insets_are_exact_at_all_three_tiers() {
         let idle = idle_model();
-        for (width, height, header_height, composer_y, composer_height, idle_inset) in [
-            (160, 80, 20, 75, 5, 7),
-            (120, 40, 12, 36, 4, 7),
-            (100, 30, 15, 26, 4, 4),
-            (72, 24, 12, 19, 5, 2),
+        // Wide viewports use the 2-pane Editorial Stage + right tabbed workspace pane;
+        // Medium and Narrow fall back to a focused single-column Editorial Stage.
+        for (width, height, center_w, right_w, header_h, composer_y, composer_h, idle_inset) in [
+            (160, 80, 125, 34, 20, 74, 6, 7),
+            (120, 40, 87, 32, 15, 34, 6, 7),
+            (100, 30, 100, 0, 15, 24, 6, 4),
+            (72, 24, 72, 0, 12, 18, 6, 2),
         ] {
             let layout = viewport_layout(Rect::new(0, 0, width, height), VisualState::Idle, &idle);
-            assert_eq!(layout.header, Rect::new(0, 0, width, header_height));
-            assert_eq!(layout.transcript.y, header_height);
-            assert_eq!(layout.transcript.bottom(), composer_y);
+            assert_eq!(layout.right_pane.width, right_w, "{width}x{height}");
+            assert_eq!(
+                layout.center,
+                Rect::new(0, 0, center_w, height),
+                "{width}x{height}"
+            );
+            assert_eq!(
+                layout.header,
+                Rect::new(0, 0, center_w, header_h),
+                "{width}x{height}"
+            );
+            assert_eq!(layout.transcript.y, header_h, "{width}x{height}");
+            assert_eq!(layout.transcript.bottom(), composer_y, "{width}x{height}");
             assert_eq!(
                 layout.composer,
-                Rect::new(0, composer_y, width, composer_height)
+                Rect::new(0, composer_y, center_w, composer_h),
+                "{width}x{height}"
             );
             assert_eq!(layout.tier.idle_inset(), idle_inset);
         }
 
         let working = working_model();
-        for (width, height, header_height, composer_y, composer_height, inset) in [
-            (120, 40, 3, 36, 4, 4),
-            (100, 30, 3, 26, 4, 4),
-            (72, 24, 2, 19, 5, 2),
+        for (width, height, center_w, right_w, header_h, composer_y, composer_h, inset) in [
+            (120, 40, 87, 32, 2, 34, 6, 3),
+            (100, 30, 100, 0, 2, 24, 6, 3),
+            (72, 24, 72, 0, 2, 18, 6, 2),
         ] {
             let layout = viewport_layout(
                 Rect::new(0, 0, width, height),
                 VisualState::Active,
                 &working,
             );
-            assert_eq!(layout.header, Rect::new(0, 0, width, header_height));
-            assert_eq!(layout.transcript.y, header_height);
-            assert_eq!(layout.transcript.bottom(), composer_y);
+            assert_eq!(layout.right_pane.width, right_w, "{width}x{height}");
+            assert_eq!(
+                layout.header,
+                Rect::new(0, 0, center_w, header_h),
+                "{width}x{height}"
+            );
+            assert_eq!(layout.transcript.y, header_h, "{width}x{height}");
+            assert_eq!(layout.transcript.bottom(), composer_y, "{width}x{height}");
             assert_eq!(
                 layout.composer,
-                Rect::new(0, composer_y, width, composer_height)
+                Rect::new(0, composer_y, center_w, composer_h),
+                "{width}x{height}"
             );
             assert_eq!(layout.transcript_inset, inset);
         }
@@ -10478,36 +12317,50 @@ mod tests {
     fn test_backend_working_geometry_and_styles_match_the_prototype() {
         let model = working_model();
         let wide = rendered_buffer(&model, 120, 40);
-        for y in 5..=7 {
-            for x in 4..=115 {
+        // Wide 2-pane Editorial Stage: center [0..87), divider @ 87, right pane [88..120).
+        let layout = viewport_layout(Rect::new(0, 0, 120, 40), VisualState::Active, &model);
+        let user_left = layout.center.x + layout.transcript_inset;
+        let user_right = layout.center.right() - layout.transcript_inset - 1;
+        let user_top = layout.transcript.y + 2;
+        for y in user_top..user_top + 3 {
+            for x in user_left..=user_right {
                 assert_eq!(wide[(x, y)].bg, SURFACE_STRONG, "cell ({x},{y})");
             }
-            assert_eq!(wide[(4, y)].symbol(), "▎");
-            assert_eq!(wide[(4, y)].fg, LATTE);
+            assert_eq!(wide[(user_left, y)].symbol(), " ");
         }
-        for x in 3..=116 {
-            assert_eq!(wide[(x, 36)].symbol(), "─");
-            assert_eq!(wide[(x, 36)].fg, LINE);
-            assert_eq!(wide[(x, 38)].symbol(), "─");
-            assert_eq!(wide[(x, 38)].fg, LINE_SOFT);
-        }
-        assert_ne!(wide[(3, 39)].symbol(), " ");
+        let comp_left = layout.center.x + layout.composer_inset;
+        let comp_right = layout.center.right() - layout.composer_inset - 1;
+        assert_eq!(wide[(comp_left, layout.composer.y)].symbol(), "╭");
+        assert_eq!(wide[(comp_right, layout.composer.y)].symbol(), "╮");
+        assert_eq!(wide[(comp_left, layout.composer.y)].fg, palette::OAT_FOCUS);
+        assert_eq!(
+            wide[(comp_left, layout.composer.bottom() - 1)].symbol(),
+            "╰"
+        );
+        assert_eq!(
+            wide[(comp_right, layout.composer.bottom() - 1)].symbol(),
+            "╯"
+        );
+        assert_ne!(
+            wide[(comp_left + 2, layout.composer.bottom() - 2)].symbol(),
+            " "
+        );
 
         let medium = rendered_buffer(&model, 100, 30);
-        for y in 5..=7 {
-            for x in 4..=95 {
+        for y in 4..=6 {
+            for x in 3..=96 {
                 assert_eq!(medium[(x, y)].bg, SURFACE_STRONG, "cell ({x},{y})");
             }
         }
-        assert_eq!(medium[(3, 26)].symbol(), "─");
-        assert_eq!(medium[(96, 26)].symbol(), "─");
+        assert_eq!(medium[(3, 24)].symbol(), "╭");
+        assert_eq!(medium[(96, 24)].symbol(), "╮");
 
         let narrow = rendered_buffer(&model, 72, 24);
-        assert_eq!(narrow[(2, 19)].symbol(), "─");
-        assert_eq!(narrow[(69, 19)].symbol(), "─");
+        assert_eq!(narrow[(2, 18)].symbol(), "╭");
+        assert_eq!(narrow[(69, 18)].symbol(), "╮");
         assert_ne!(narrow[(2, 22)].symbol(), " ");
         assert_ne!(narrow[(2, 23)].symbol(), " ");
-        for y in 2..19 {
+        for y in 2..18 {
             assert_eq!(narrow[(0, y)].symbol(), " ");
             assert_eq!(narrow[(1, y)].symbol(), " ");
         }
@@ -10528,40 +12381,60 @@ mod tests {
                 None,
             ));
         }
+        let layout = viewport_layout(Rect::new(0, 0, 120, 40), VisualState::Active, &model);
         let before = rendered_buffer(&model, 120, 40);
         let after = rendered_buffer(&SessionUiModel { scroll: 8, ..model }, 120, 40);
-        for y in 0..3 {
+        for y in 0..layout.transcript.y {
             for x in 0..120 {
                 assert_eq!(before[(x, y)], after[(x, y)], "header ({x},{y})");
             }
         }
-        for y in 36..40 {
+        for y in layout.composer.y..40 {
             for x in 0..120 {
                 assert_eq!(before[(x, y)], after[(x, y)], "composer ({x},{y})");
             }
         }
-        assert!((3..36).any(|y| (0..120).any(|x| before[(x, y)] != after[(x, y)])));
+        assert!((layout.transcript.y..layout.transcript.bottom()).any(|y| {
+            (layout.center.x..layout.center.right()).any(|x| before[(x, y)] != after[(x, y)])
+        }));
     }
 
     #[test]
     fn idle_brand_environment_and_minimal_content_reflow_with_authoritative_values() {
         let model = idle_model();
-        for (width, height, divider_y, composer_y, card_x, card_y, card_right) in [
-            (160, 80, 19, 75, 86, 4, 152),
-            (120, 40, 11, 36, 63, 2, 112),
-            (100, 30, 14, 26, 4, 7, 95),
-            (72, 24, 11, 19, 2, 5, 69),
-        ] {
+        for (width, height) in [(160, 80), (120, 40), (100, 30), (72, 24)] {
+            let layout = viewport_layout(Rect::new(0, 0, width, height), VisualState::Idle, &model);
             let buffer = rendered_buffer(&model, width, height);
-            let inset = ViewportTier::for_width(width).idle_inset();
-            assert_eq!(buffer[(inset, divider_y)].symbol(), "─");
-            assert_eq!(buffer[(inset, divider_y)].fg, LINE_SOFT);
-            assert_eq!(buffer[(card_x, card_y)].symbol(), "┌");
-            assert_eq!(buffer[(card_x, card_y)].fg, LINE);
-            assert_eq!(buffer[(card_x, card_y)].bg, TERMINAL_DEEP);
-            assert_eq!(buffer[(card_right, card_y)].symbol(), "┐");
-            assert_eq!(buffer[(inset, composer_y)].symbol(), "─");
-            assert_eq!(buffer[(inset, composer_y)].fg, LINE);
+            let center_tier = ViewportTier::for_width(layout.center.width);
+            let inset = bounded_inset(layout.center.width, center_tier.idle_inset());
+            let divider_y = layout.header.bottom() - 1;
+            assert_eq!(
+                buffer[(layout.center.x + inset, divider_y)].symbol(),
+                "─",
+                "{width}x{height}"
+            );
+            assert_eq!(
+                buffer[(layout.center.x + inset, divider_y)].fg,
+                LINE_SOFT,
+                "{width}x{height}"
+            );
+            let (card_x, card_y) = find_symbol(&buffer, "┌").expect("environment card");
+            assert_eq!(buffer[(card_x, card_y)].fg, LINE, "{width}x{height}");
+            assert_eq!(
+                buffer[(card_x, card_y)].bg,
+                TERMINAL_DEEP,
+                "{width}x{height}"
+            );
+            assert_eq!(
+                buffer[(layout.center.x + layout.composer_inset, layout.composer.y)].symbol(),
+                "╭",
+                "{width}x{height}"
+            );
+            assert_eq!(
+                buffer[(layout.center.x + layout.composer_inset, layout.composer.y)].fg,
+                palette::OAT_FOCUS,
+                "{width}x{height}"
+            );
             let screen = buffer_text(&buffer);
             assert!(!screen.contains("Scoped repository changes, with evidence."));
             assert!(!screen.contains("Fix a failing test"));
@@ -10570,16 +12443,12 @@ mod tests {
             assert!(screen.contains("Ctrl+Enter send · Ctrl+P commands"));
         }
         let expanded = rendered_buffer(&model, 160, 80);
-        let (title_x, title_y) = find_text_row(&expanded, "Latte Code").expect("brand title");
-        assert_eq!(title_x, 17);
-        assert_eq!(title_y, 6);
         let (tip_x, tip_y) = find_text_row(&expanded, "Tip:").expect("tip");
         assert_eq!(tip_x, 7);
-        assert!(tip_y >= 24);
+        assert!(tip_y >= 19);
         let screen = buffer_text(&expanded);
         assert!(screen.contains("Build · runtime-model · Ask"));
         assert!(!screen.contains("xhigh"));
-        assert!(!screen.contains("context"));
         assert!(!screen.contains("cost"));
         assert!(!screen.contains("branch"));
         assert!(!screen.contains("credential"));
@@ -10587,52 +12456,64 @@ mod tests {
 
     #[test]
     fn idle_expanded_brand_cup_silhouette_is_complete() {
-        let model = idle_model();
+        let mut model = idle_model();
+        model.right_pane_open = false;
+        // With right pane closed at 160x80, center is 160x80 (IdleComposition::Expanded).
         let expanded = rendered_buffer(&model, 160, 80);
-        for (x, y) in [(8, 5), (10, 5), (12, 5)] {
+        let base_x = 7;
+        let base_y = 5;
+        for (x, y) in [
+            (base_x + 1, base_y),
+            (base_x + 3, base_y),
+            (base_x + 5, base_y),
+        ] {
             assert_mark_cell(&expanded, x, y, "╱");
         }
-        assert_mark_cell(&expanded, 7, 6, "╭");
-        for x in 8..=11 {
-            assert_mark_cell(&expanded, x, 6, "─");
+        assert_mark_cell(&expanded, base_x, base_y + 1, "╭");
+        for x in base_x + 1..=base_x + 4 {
+            assert_mark_cell(&expanded, x, base_y + 1, "─");
         }
-        assert_mark_cell(&expanded, 12, 6, "╮");
-        assert_mark_cell(&expanded, 7, 7, "│");
-        assert_mark_cell(&expanded, 12, 7, "├");
-        assert_mark_cell(&expanded, 13, 7, "╮");
-        assert_mark_cell(&expanded, 7, 8, "╰");
-        for x in 8..=11 {
-            assert_mark_cell(&expanded, x, 8, "─");
+        assert_mark_cell(&expanded, base_x + 5, base_y + 1, "╮");
+        assert_mark_cell(&expanded, base_x, base_y + 2, "│");
+        assert_mark_cell(&expanded, base_x + 5, base_y + 2, "├");
+        assert_mark_cell(&expanded, base_x + 6, base_y + 2, "╮");
+        assert_mark_cell(&expanded, base_x, base_y + 3, "╰");
+        for x in base_x + 1..=base_x + 4 {
+            assert_mark_cell(&expanded, x, base_y + 3, "─");
         }
-        assert_mark_cell(&expanded, 12, 8, "╯");
-        assert_mark_cell(&expanded, 13, 8, "╯");
-        let (expanded_title_x, _) = find_text_row(&expanded, "Latte Code").expect("brand title");
-        assert_eq!(expanded_title_x, 17);
+        assert_mark_cell(&expanded, base_x + 5, base_y + 3, "╯");
+        assert_mark_cell(&expanded, base_x + 6, base_y + 3, "╯");
     }
 
     #[test]
     fn idle_wide_brand_cup_silhouette_is_complete() {
-        let model = idle_model();
+        let mut model = idle_model();
+        model.right_pane_open = false;
+        // With right pane closed at 120x40, center is 120x40 (IdleComposition::Wide).
         let wide = rendered_buffer(&model, 120, 40);
-        for (x, y) in [(8, 3), (10, 3), (12, 3)] {
+        let base_x = 7;
+        let base_y = 3;
+        for (x, y) in [
+            (base_x + 1, base_y),
+            (base_x + 3, base_y),
+            (base_x + 5, base_y),
+        ] {
             assert_mark_cell(&wide, x, y, "╱");
         }
-        assert_mark_cell(&wide, 7, 4, "╭");
-        for x in 8..=11 {
-            assert_mark_cell(&wide, x, 4, "─");
+        assert_mark_cell(&wide, base_x, base_y + 1, "╭");
+        for x in base_x + 1..=base_x + 4 {
+            assert_mark_cell(&wide, x, base_y + 1, "─");
         }
-        assert_mark_cell(&wide, 12, 4, "╮");
-        assert_mark_cell(&wide, 7, 5, "│");
-        assert_mark_cell(&wide, 12, 5, "├");
-        assert_mark_cell(&wide, 13, 5, "╮");
-        assert_mark_cell(&wide, 7, 6, "╰");
-        for x in 8..=11 {
-            assert_mark_cell(&wide, x, 6, "─");
+        assert_mark_cell(&wide, base_x + 5, base_y + 1, "╮");
+        assert_mark_cell(&wide, base_x, base_y + 2, "│");
+        assert_mark_cell(&wide, base_x + 5, base_y + 2, "├");
+        assert_mark_cell(&wide, base_x + 6, base_y + 2, "╮");
+        assert_mark_cell(&wide, base_x, base_y + 3, "╰");
+        for x in base_x + 1..=base_x + 4 {
+            assert_mark_cell(&wide, x, base_y + 3, "─");
         }
-        assert_mark_cell(&wide, 12, 6, "╯");
-        assert_mark_cell(&wide, 13, 6, "╯");
-        let (wide_title_x, _) = find_text_row(&wide, "Latte Code").expect("brand title");
-        assert_eq!(wide_title_x, 17);
+        assert_mark_cell(&wide, base_x + 5, base_y + 3, "╯");
+        assert_mark_cell(&wide, base_x + 6, base_y + 3, "╯");
     }
 
     #[test]
@@ -10704,6 +12585,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn permission_reconciliation_and_completion_keep_distinct_hierarchy() {
         let ids = SystemIdSource::default();
         let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
@@ -10724,9 +12606,23 @@ mod tests {
         );
         let (permission_x, permission_y) =
             find_symbol(&permission_buffer, "┌").expect("permission card");
-        assert_eq!(permission_x, 5);
+        let perm_layout = viewport_layout(
+            Rect::new(0, 0, 120, 40),
+            VisualState::Permission,
+            &SessionUiModel::default(),
+        );
+        let perm_card_w = perm_layout
+            .center
+            .width
+            .saturating_sub(perm_layout.transcript_inset * 2)
+            .saturating_sub(2)
+            .clamp(20, 76);
         assert_eq!(
-            permission_buffer[(permission_x + 75, permission_y)].symbol(),
+            permission_x,
+            perm_layout.center.x + perm_layout.transcript_inset + 1
+        );
+        assert_eq!(
+            permission_buffer[(permission_x + perm_card_w - 1, permission_y)].symbol(),
             "┐"
         );
         assert_eq!(permission_buffer[(permission_x, permission_y)].fg, AMBER);
@@ -10752,9 +12648,12 @@ mod tests {
         );
         let (reconciliation_x, reconciliation_y) =
             find_symbol(&reconciliation_buffer, "┌").expect("reconciliation card");
-        assert_eq!(reconciliation_x, 5);
         assert_eq!(
-            reconciliation_buffer[(reconciliation_x + 75, reconciliation_y)].symbol(),
+            reconciliation_x,
+            perm_layout.center.x + perm_layout.transcript_inset + 1
+        );
+        assert_eq!(
+            reconciliation_buffer[(reconciliation_x + perm_card_w - 1, reconciliation_y)].symbol(),
             "┐"
         );
 
@@ -10786,10 +12685,11 @@ mod tests {
             40,
         );
         let (_, completed_y) = find_text_row(&complete_buffer, "Completed").expect("completed");
-        let (bullet_x, bullet_y) = find_symbol_from_row(&complete_buffer, "•", completed_y + 1)
-            .expect("completion response bullet");
-        assert_eq!(complete_buffer[(bullet_x, bullet_y)].fg, TEXT);
-        assert_eq!(complete_buffer[(bullet_x, bullet_y)].bg, TERMINAL);
+        let (prose_x, prose_y) =
+            find_text_row(&complete_buffer, "The change is complete.").expect("completion prose");
+        assert!(prose_y > completed_y);
+        assert_eq!(complete_buffer[(prose_x, prose_y)].fg, TEXT);
+        assert_eq!(complete_buffer[(prose_x, prose_y)].bg, TERMINAL);
         let complete_screen = buffer_text(&complete_buffer);
         assert!(!complete_screen.contains("Changed"));
         assert!(!complete_screen.contains("Verified"));
@@ -10827,37 +12727,27 @@ mod tests {
         for (name, model) in cases {
             let state = visual_state(&model);
             for (width, height) in [(160, 80), (120, 40), (100, 30), (72, 24)] {
-                let (composer_y, composer_height) = match (state, width, height) {
-                    (VisualState::Idle, 160, 80) => (75, 5),
-                    (_, 160, 80) => (76, 4),
-                    (_, 120, 40) => (36, 4),
-                    (_, 100, 30) => (26, 4),
-                    (_, 72, 24) => (19, 5),
-                    _ => unreachable!(),
-                };
-                let tier = ViewportTier::for_width(width);
-                let header_height = if state == VisualState::Idle {
-                    IdleComposition::for_area(Rect::new(0, 0, width, height), tier).header_height()
-                } else if tier == ViewportTier::Narrow {
-                    2
-                } else {
-                    3
-                };
                 let layout = viewport_layout(Rect::new(0, 0, width, height), state, &model);
                 assert_eq!(
-                    layout.header,
-                    Rect::new(0, 0, width, header_height),
-                    "{name}"
+                    layout.header.height + layout.transcript.height + layout.composer.height,
+                    height,
+                    "{name} {width}x{height}"
+                );
+                let divider_width = u16::from(layout.divider_x.is_some());
+                assert_eq!(
+                    layout.center.width + divider_width + layout.right_pane.width,
+                    width,
+                    "{name} {width}x{height}"
                 );
                 assert_eq!(
-                    layout.transcript,
-                    Rect::new(0, header_height, width, composer_y - header_height),
-                    "{name}"
+                    layout.transcript.y,
+                    layout.header.bottom(),
+                    "{name} {width}x{height}"
                 );
                 assert_eq!(
-                    layout.composer,
-                    Rect::new(0, composer_y, width, composer_height),
-                    "{name}"
+                    layout.transcript.bottom(),
+                    layout.composer.y,
+                    "{name} {width}x{height}"
                 );
 
                 let buffer = rendered_buffer(&model, width, height);
@@ -10866,39 +12756,62 @@ mod tests {
                     screen.contains("~/projects/latte-code"),
                     "{name} {width}x{height}"
                 );
+                let center_tier = ViewportTier::for_width(layout.center.width);
                 let header_inset = if state == VisualState::Idle {
-                    tier.idle_inset()
+                    bounded_inset(layout.center.width, center_tier.idle_inset())
                 } else {
-                    tier.compact_inset()
+                    layout.transcript_inset
                 };
-                let header_rule_y = header_height - 1;
+                let header_rule_y = layout.header.bottom() - 1;
                 assert_eq!(
-                    buffer[(header_inset, header_rule_y)].symbol(),
+                    buffer[(layout.center.x + header_inset, header_rule_y)].symbol(),
                     "─",
-                    "{name}"
+                    "{name} {width}x{height}"
                 );
                 assert_eq!(
-                    buffer[(header_inset, header_rule_y)].fg,
+                    buffer[(layout.center.x + header_inset, header_rule_y)].fg,
                     LINE_SOFT,
-                    "{name}"
+                    "{name} {width}x{height}"
                 );
 
-                let composer_inset = if state == VisualState::Idle {
-                    tier.idle_composer_inset()
-                } else {
-                    tier.compact_inset()
-                };
-                let composer_right = width - composer_inset - 1;
-                assert_eq!(buffer[(composer_inset, composer_y)].symbol(), "─", "{name}");
-                assert_eq!(buffer[(composer_inset, composer_y)].fg, LINE, "{name}");
-                assert_eq!(buffer[(composer_right, composer_y)].symbol(), "─", "{name}");
-                let divider_y = if tier == ViewportTier::Narrow {
+                let composer_left = layout.center.x + layout.composer_inset;
+                let composer_right = layout.center.right() - layout.composer_inset - 1;
+                let expected_border =
+                    if matches!(state, VisualState::Permission | VisualState::Reconciliation) {
+                        AMBER
+                    } else {
+                        palette::OAT_FOCUS
+                    };
+                assert_eq!(
+                    buffer[(composer_left, layout.composer.y)].symbol(),
+                    "╭",
+                    "{name} {width}x{height}"
+                );
+                assert_eq!(
+                    buffer[(composer_left, layout.composer.y)].fg,
+                    expected_border,
+                    "{name} {width}x{height}"
+                );
+                assert_eq!(
+                    buffer[(composer_right, layout.composer.y)].symbol(),
+                    "╮",
+                    "{name} {width}x{height}"
+                );
+                let bottom_border_y = if center_tier == ViewportTier::Narrow {
                     height - 3
                 } else {
-                    height - 2
+                    height - 1
                 };
-                assert_eq!(buffer[(composer_inset, divider_y)].symbol(), "─", "{name}");
-                assert_eq!(buffer[(composer_inset, divider_y)].fg, LINE_SOFT, "{name}");
+                assert_eq!(
+                    buffer[(composer_left, bottom_border_y)].symbol(),
+                    "╰",
+                    "{name} {width}x{height}"
+                );
+                assert_eq!(
+                    buffer[(composer_left, bottom_border_y)].fg,
+                    expected_border,
+                    "{name} {width}x{height}"
+                );
 
                 match state {
                     VisualState::Idle => {
@@ -10916,19 +12829,19 @@ mod tests {
                         assert!(!screen.contains("Review my changes"));
                     }
                     VisualState::Active => {
-                        let transcript_x = tier.transcript_inset();
-                        let user_y = header_height + 2;
+                        let transcript_left = layout.center.x + layout.transcript_inset;
+                        let transcript_right = layout.center.right() - layout.transcript_inset;
+                        let user_y = layout.transcript.y + 2;
                         for y in user_y..user_y + 3 {
-                            for x in transcript_x..width - transcript_x {
+                            for x in transcript_left..transcript_right {
                                 assert_eq!(buffer[(x, y)].bg, SURFACE_STRONG, "{name} ({x},{y})");
                             }
-                            assert_eq!(buffer[(transcript_x, y)].symbol(), "▎", "{name}");
-                            assert_eq!(buffer[(transcript_x, y)].fg, LATTE, "{name}");
+                            assert_eq!(buffer[(transcript_left, y)].symbol(), " ", "{name}");
                         }
                     }
                     VisualState::Permission | VisualState::Reconciliation => {
-                        let transcript_x = tier.transcript_inset();
-                        let card_x = transcript_x + 1;
+                        let transcript_left = layout.center.x + layout.transcript_inset;
+                        let card_x = transcript_left + 1;
                         let card_height = if state == VisualState::Permission {
                             8
                         } else {
@@ -10939,8 +12852,10 @@ mod tests {
                             .bottom()
                             .saturating_sub(card_height)
                             .saturating_sub(1);
-                        let card_width = width
-                            .saturating_sub(transcript_x * 2)
+                        let card_width = layout
+                            .center
+                            .width
+                            .saturating_sub(layout.transcript_inset * 2)
                             .saturating_sub(2)
                             .clamp(20, 76);
                         assert_eq!(buffer[(card_x, card_y)].symbol(), "┌", "{name}");
@@ -10951,17 +12866,21 @@ mod tests {
                             "┐",
                             "{name}"
                         );
-                        assert!(card_x + card_width <= width - transcript_x, "{name}");
+                        assert!(
+                            card_x + card_width <= layout.center.right() - layout.transcript_inset,
+                            "{name}"
+                        );
                     }
                     VisualState::Complete => {
                         let (heading_x, heading_y) =
                             find_text_row(&buffer, "Completed").expect("completed heading");
                         assert_eq!(buffer[(heading_x, heading_y)].fg, TEXT, "{name}");
-                        let (bullet_x, bullet_y) =
-                            find_symbol_from_row(&buffer, "•", heading_y + 1)
-                                .expect("completion response bullet");
-                        assert_eq!(buffer[(bullet_x, bullet_y)].fg, TEXT, "{name}");
-                        assert_eq!(buffer[(bullet_x, bullet_y)].bg, TERMINAL, "{name}");
+                        let (prose_x, prose_y) =
+                            find_text_row(&buffer, "The requested repository change")
+                                .expect("completion prose");
+                        assert!(prose_y > heading_y, "{name}");
+                        assert_eq!(buffer[(prose_x, prose_y)].fg, TEXT, "{name}");
+                        assert_eq!(buffer[(prose_x, prose_y)].bg, TERMINAL, "{name}");
                     }
                 }
             }
@@ -10985,9 +12904,13 @@ mod tests {
                     find_symbol(&before, "┌").expect("blocking card before scroll");
                 let (after_x, after_y) =
                     find_symbol(&after, "┌").expect("blocking card after scroll");
+                let state = visual_state(&model);
+                let layout = viewport_layout(Rect::new(0, 0, width, height), state, &model);
                 let card_right = card_x
-                    + width
-                        .saturating_sub(ViewportTier::for_width(width).transcript_inset() * 2)
+                    + layout
+                        .center
+                        .width
+                        .saturating_sub(layout.transcript_inset * 2)
                         .saturating_sub(2)
                         .clamp(20, 76)
                     - 1;
@@ -10995,7 +12918,7 @@ mod tests {
                 assert_eq!(before[(card_x, card_y)].symbol(), "┌");
                 assert_eq!(after[(card_x, card_y)].symbol(), "┌");
                 assert_eq!(after[(card_right, card_y)].symbol(), "┐");
-                let card_height = if visual_state(&model) == VisualState::Permission {
+                let card_height = if state == VisualState::Permission {
                     8
                 } else {
                     7
@@ -11005,8 +12928,6 @@ mod tests {
                         assert_eq!(before[(x, y)], after[(x, y)], "card ({x},{y})");
                     }
                 }
-                let state = visual_state(&model);
-                let layout = viewport_layout(Rect::new(0, 0, width, height), state, &model);
                 for y in layout.header.y..layout.header.bottom() {
                     for x in 0..width {
                         assert_eq!(before[(x, y)], after[(x, y)], "header ({x},{y})");
@@ -11050,7 +12971,12 @@ mod tests {
         ] {
             let model = run_status_model(status);
             let buffer = rendered_buffer(&model, 120, 40);
-            let (x, y) = find_symbol_from_row(&buffer, "●", 3).expect("phase status dot");
+            let (x, y) = (2..buffer.area.height)
+                .find_map(|row| {
+                    (0..86)
+                        .find_map(|col| (buffer[(col, row)].symbol() == "●").then_some((col, row)))
+                })
+                .expect("phase status dot in editorial stage");
             assert_eq!(buffer[(x, y)].fg, expected, "{status:?}");
         }
 
@@ -11380,7 +13306,7 @@ mod tests {
         assert!(model.selected_session().is_none());
         assert!(model.authority_enabled());
 
-        assert_eq!(app_rect(Rect::new(10, 2, 200, 5)), Rect::new(30, 2, 160, 5));
+        assert_eq!(app_rect(Rect::new(10, 2, 240, 5)), Rect::new(30, 2, 200, 5));
         assert_eq!(bounded_inset(0, 9), 0);
         assert_eq!(bounded_inset(5, 9), 2);
         for (width, tier) in [
@@ -11390,7 +13316,6 @@ mod tests {
         ] {
             assert_eq!(ViewportTier::for_width(width), tier);
             assert!(tier.compact_inset() > 0);
-            assert!(tier.transcript_inset() > 0);
             assert!(tier.idle_inset() > 0);
             assert!(tier.idle_composer_inset() > 0);
         }
@@ -11437,6 +13362,11 @@ mod tests {
                 assert_eq!(
                     layout.header.height + layout.transcript.height + layout.composer.height,
                     area.height
+                );
+                let divider_width = u16::from(layout.divider_x.is_some());
+                assert_eq!(
+                    layout.center.width + divider_width + layout.right_pane.width,
+                    area.width
                 );
             }
         }
@@ -11655,16 +13585,16 @@ mod tests {
             12,
         );
         let completion = lines_text(&lines);
-        assert!(completion.contains(" • completed"));
-        assert!(completion.contains("   response"));
+        assert!(completion.contains("completed"));
+        assert!(completion.contains("response"));
 
         lines.clear();
         for (kind, expected) in [
-            (TranscriptKind::Permission, " ! Permission · "),
-            (TranscriptKind::Input, " ? Input · "),
-            (TranscriptKind::System, " · "),
-            (TranscriptKind::ToolCall, " · "),
-            (TranscriptKind::ToolResult, " · "),
+            (TranscriptKind::Permission, "! Permission · "),
+            (TranscriptKind::Input, "? Input · "),
+            (TranscriptKind::System, "· "),
+            (TranscriptKind::ToolCall, "· "),
+            (TranscriptKind::ToolResult, "· "),
         ] {
             render_message_lines(&mut lines, kind, "detail", None, 40);
             assert!(lines_text(&lines).contains(expected));
@@ -11710,6 +13640,7 @@ mod tests {
         render_progress(
             &mut lines,
             &SessionTransientProgress::ProviderAttempt { turn_id, number: 2 },
+            80,
         );
         assert!(lines_text(&lines).contains("provider attempt 2"));
         assert_eq!(surface_line("x", 4, TERMINAL, None).spans[0].content, " ");
@@ -12973,8 +14904,10 @@ mod tests {
             ..Default::default()
         };
         let screen = rendered(&model, 100, 30);
-        assert!(screen.contains("├─"));
-        assert!(screen.contains("└─"));
+        assert!(screen.contains("first_tool"));
+        assert!(screen.contains("second_tool"));
+        assert!(!screen.contains("├─"));
+        assert!(!screen.contains("└─"));
     }
 
     #[test]
@@ -14769,5 +16702,376 @@ mod tests {
                 .status
                 .contains("Input was not submitted (request closed).")
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn right_pane_mouse_tabs_split_drag_and_viewer_feedback_work() {
+        let mut model = complete_model();
+        model.size = (130, 36);
+        let area = Rect::new(0, 0, 130, 36);
+
+        // Apply ViewerUpdate via feedback channel drain.
+        let (feedback_tx, feedback_rx) = std::sync::mpsc::channel();
+        let (_progress_tx, progress_rx) = std::sync::mpsc::channel();
+        feedback_tx
+            .send(SessionUiFeedback::viewer_update(
+                WorkspaceViewerUpdate::Snapshot {
+                    request_id: 1,
+                    tree: vec![
+                        crate::widgets::ViewerTreeEntry {
+                            path: "src".into(),
+                            name: "src".into(),
+                            depth: 0,
+                            is_dir: true,
+                            is_expanded: false,
+                            status: Some(ViewerGitStatus::Modified),
+                        },
+                        crate::widgets::ViewerTreeEntry {
+                            path: "README.md".into(),
+                            name: "README.md".into(),
+                            depth: 0,
+                            is_dir: false,
+                            is_expanded: false,
+                            status: None,
+                        },
+                    ],
+                    tree_truncated: false,
+                    is_git_repo: true,
+                    branch: Some("main".into()),
+                    git_changes: vec![crate::widgets::ViewerGitChange {
+                        path: "crates/latte-tui/src/session.rs".into(),
+                        original_path: None,
+                        status: ViewerGitStatus::Modified,
+                        diff_stat: Some(crate::widgets::ViewerDiffStat {
+                            added: 5,
+                            deleted: 2,
+                            binary: false,
+                        }),
+                    }],
+                    git_error: None,
+                },
+            ))
+            .unwrap();
+        let (changed, _) = drain_runtime_updates(&mut model, &feedback_rx, &progress_rx);
+        assert!(changed);
+        assert!(model.viewer.initialized);
+
+        let layout = viewport_layout(area, visual_state(&model), &model);
+        let div_x = layout.divider_x.expect("divider");
+        let mouse_event = |kind, column, row, modifiers| {
+            SessionUiInput::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers,
+            })
+        };
+
+        // Dragging the 1px vertical divider resizes the right pane cleanly.
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                div_x,
+                5,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert!(model.dragging_split);
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Drag(MouseButton::Left),
+                div_x.saturating_sub(10),
+                5,
+                KeyModifiers::NONE,
+            ),
+        );
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Up(MouseButton::Left),
+                div_x.saturating_sub(10),
+                5,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert!(!model.dragging_split);
+        assert!(model.right_pane_width.unwrap() > layout.right_pane.width);
+
+        // Clicking a changed file row in Overview jumps straight to Diff.
+        let layout = viewport_layout(area, visual_state(&model), &model);
+        let click_row = layout.right_pane.y
+            + 2
+            + u16::try_from(overview_changed_files_row_offset(&model)).unwrap();
+        let diff_actions = reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                layout.right_pane.x + 2,
+                click_row,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert_eq!(model.right_pane_tab, RightPaneTab::Diff);
+        assert!(diff_actions.iter().any(|action| matches!(
+            action,
+            SessionUiAction::ViewerLoadDiff { path, .. }
+                if path == "crates/latte-tui/src/session.rs"
+        )));
+
+        // Clicking the Files tab switches to Files; clicking a dir emits ViewerExpandDir; clicking a file opens preview.
+        let layout = viewport_layout(area, visual_state(&model), &model);
+        let hitboxes = right_pane_tab_hitboxes(&model, layout.right_pane);
+        let files_tab_rect = hitboxes.tabs[1];
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                files_tab_rect.x + 1,
+                files_tab_rect.y,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert_eq!(model.right_pane_tab, RightPaneTab::Files);
+
+        let layout = viewport_layout(area, visual_state(&model), &model);
+        let dir_actions = reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                layout.right_pane.x + 2,
+                layout.right_pane.y + 2,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert_eq!(
+            dir_actions,
+            vec![SessionUiAction::ViewerExpandDir {
+                refresh_gen: 1,
+                path: "src".into(),
+            }]
+        );
+        let file_actions = reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                layout.right_pane.x + 2,
+                layout.right_pane.y + 3,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert_eq!(
+            file_actions,
+            vec![SessionUiAction::ViewerLoadPreview {
+                request_id: 1,
+                path: "README.md".into(),
+            }]
+        );
+        assert!(model.viewer_files_in_preview);
+
+        // Wheel scroll and Shift+wheel / ScrollLeft / ScrollRight over right pane scroll viewer independently.
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::ScrollDown,
+                layout.right_pane.x + 2,
+                10,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert_eq!(model.viewer_v_scroll, 3);
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::ScrollUp,
+                layout.right_pane.x + 2,
+                10,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert_eq!(model.viewer_v_scroll, 0);
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::ScrollDown,
+                layout.right_pane.x + 2,
+                10,
+                KeyModifiers::SHIFT,
+            ),
+        );
+        assert_eq!(model.viewer_h_scroll, 4);
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::ScrollUp,
+                layout.right_pane.x + 2,
+                10,
+                KeyModifiers::SHIFT,
+            ),
+        );
+        assert_eq!(model.viewer_h_scroll, 0);
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::ScrollRight,
+                layout.right_pane.x + 2,
+                10,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert_eq!(model.viewer_h_scroll, 4);
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::ScrollLeft,
+                layout.right_pane.x + 2,
+                10,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert_eq!(model.viewer_h_scroll, 0);
+
+        // Clicking `← Files` returns to tree; clicking `×` closes the right pane.
+        let layout = viewport_layout(area, visual_state(&model), &model);
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                layout.right_pane.x + 2,
+                layout.right_pane.y + 2,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert!(!model.viewer_files_in_preview);
+
+        let layout = viewport_layout(area, visual_state(&model), &model);
+        let close = right_pane_tab_hitboxes(&model, layout.right_pane)
+            .close_button
+            .expect("close button");
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                close.x,
+                close.y,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert!(!model.right_pane_open);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn completed_tool_cluster_folds_into_one_calm_row_until_ctrl_o_expands() {
+        let ids = SystemIdSource::default();
+        let mut session = snapshot(SessionLifecycle::Running);
+        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+        session.active_turn_id = Some(turn_id);
+        session.turns.push(SessionTurnSummary {
+            turn_id,
+            parent_turn_id: None,
+            turn_ordinal: 1,
+            turn_revision: 1,
+            status: SessionTurnStatus::Running,
+            failure_code: None,
+            completed_at_ms: None,
+        });
+        session.transcript.entries = vec![
+            transcript_entry(
+                &ids,
+                1,
+                Some(turn_id),
+                TranscriptKind::User,
+                "analyze repo",
+                None,
+            ),
+            transcript_entry(
+                &ids,
+                2,
+                Some(turn_id),
+                TranscriptKind::ToolCall,
+                "Run shell command: find crates -name Cargo.toml (cwd: .)",
+                Some(serde_json::json!({
+                    "descriptor": {
+                        "tool_call_id": "c1",
+                        "name": "process",
+                        "input": {"command": "find crates -name Cargo.toml"}
+                    }
+                })),
+            ),
+            transcript_entry(
+                &ids,
+                3,
+                Some(turn_id),
+                TranscriptKind::ToolResult,
+                "crates/latte-tui/Cargo.toml",
+                Some(serde_json::json!({
+                    "tool_call_id": "c1",
+                    "name": "process",
+                    "failed": false
+                })),
+            ),
+            transcript_entry(
+                &ids,
+                4,
+                Some(turn_id),
+                TranscriptKind::System,
+                "permission allowed",
+                None,
+            ),
+            transcript_entry(
+                &ids,
+                5,
+                Some(turn_id),
+                TranscriptKind::ToolCall,
+                "Read docs/README.md",
+                Some(serde_json::json!({
+                    "descriptor": {
+                        "tool_call_id": "c2",
+                        "name": "read_file",
+                        "input": {"path": "docs/README.md"}
+                    }
+                })),
+            ),
+            transcript_entry(
+                &ids,
+                6,
+                Some(turn_id),
+                TranscriptKind::ToolResult,
+                "# Docs",
+                Some(serde_json::json!({
+                    "tool_call_id": "c2",
+                    "name": "read_file",
+                    "failed": false
+                })),
+            ),
+        ];
+        let mut model = SessionUiModel {
+            sessions: vec![session],
+            size: (110, 32),
+            ..Default::default()
+        };
+        let folded = rendered(&model, 110, 32);
+        assert!(
+            folded.contains("▸ Ran 1 command · read 1 file"),
+            "consecutive completed tool calls should fold into one calm phase row:\n{folded}"
+        );
+        assert!(!folded.contains("permission allowed"), "{folded}");
+        assert!(!folded.contains("Run shell command:"), "{folded}");
+
+        // Ctrl+O expands the full tool details cleanly.
+        reduce(
+            &mut model,
+            SessionUiInput::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+        );
+        assert!(model.tools_expanded);
+        let expanded = rendered(&model, 110, 32);
+        assert!(
+            expanded.contains("find crates -name Cargo.toml"),
+            "{expanded}"
+        );
+        assert!(expanded.contains("Read docs/README.md"), "{expanded}");
     }
 }

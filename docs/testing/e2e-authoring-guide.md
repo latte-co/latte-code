@@ -89,7 +89,7 @@ Unit tests should directly cover:
 - Security-negative assertions;
 - Minimal bug reproductions.
 
-Do not stuff SQLite databases, sockets, real child processes, or PTYs into unit tests just to inflate line coverage; those belong in Contract/Component or E2E suites.
+Do not stuff SQLite databases, sockets, real child processes, or PTYs into unit tests just to inflate line coverage; those belong in Contract/Component or E2E suites. For TUI presentation, layout, wide-grapheme alignment, cursor placement, highlight styles, and `FrameRendered` permission arming in `crates/latte-tui`, use `TuiTestHarness` and `RenderedScreen` (`crates/latte-tui/src/test_harness.rs`), which keep a persistent `Terminal<TestBackend>` synchronized with `SessionUiModel` across multi-step inputs.
 
 ### 4.3 Choose the Platform Boundary First
 
@@ -156,14 +156,16 @@ Use `ScriptedProvider` for Provider E2E scenarios:
 
 Never substitute "the mock was called" for wire-contract assertions, and never let a fixture silently return success on unexpected requests.
 
-### 5.3 PTY
+### 5.3 PTY and VT100 Screen Emulation
 
-Use `PtySession` for TUI E2E scenarios:
+Use `PtySession` and `PtyScreen` (`crates/latte-code/tests/e2e/support.rs`) for TUI E2E scenarios:
 
+- Prefer `pty.wait_for_screen(timeout, |screen| ...)` and `pty.screen()` over raw byte substring matching whenever asserting 2D layout, cleared regions (`region_text`), exact occurrence counts (`count_occurrences`), cursor coordinates/visibility, wide CJK/Emoji graphemes, or cell attributes (`row_has_cell`); `PtySession` feeds output incrementally into a live `vt100::Parser` whose dimensions stay synchronized across `pty.resize(rows, cols)`;
+- Include `pty.screen().frame_dump()` in assertion failure messages so any failed TUI scenario prints the numbered 2D viewport and cursor state;
 - Wait for explicit TUI readiness or rendered screen text before sending keystrokes;
-- Encode keys using real Crossterm key sequences;
+- Encode keys using real Crossterm key sequences and bracketed paste payloads via `pty.paste_bracketed(...)`;
 - For guarded actions such as permission approvals and `Unknown` reconciliation, first prove that inert keys cause zero state transitions before sending the explicit confirmation key;
-- After exit, verify paired restoration of terminal modes including alternate screen and keyboard enhancement;
+- After exit, verify paired restoration of terminal modes including alternate screen and bracketed paste (`PtyScreen::from_bytes` reporting `!is_alternate_screen()` and `!bracketed_paste_enabled()`) as well as keyboard enhancement;
 - Continuously drain the PTY reader until EOF rather than stopping reads as soon as the child exits;
 - Terminate the entire process group and reap the child on both `Drop` and timeout paths.
 

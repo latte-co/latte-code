@@ -784,9 +784,143 @@ fn write_provider_reply(
 }
 
 #[cfg(unix)]
+struct TerminalCapture {
+    bytes: Vec<u8>,
+    parser: vt100::Parser,
+}
+
+#[cfg(unix)]
 struct Capture {
-    bytes: Mutex<Vec<u8>>,
+    state: Mutex<TerminalCapture>,
     changed: Condvar,
+}
+
+/// Immutable 2D VT100 screen snapshot reconstructed from the PTY output stream.
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+pub struct PtyScreen {
+    screen: vt100::Screen,
+}
+
+#[cfg(unix)]
+impl PtyScreen {
+    pub fn from_bytes(bytes: &[u8], rows: u16, cols: u16) -> Self {
+        let nz_rows = std::num::NonZeroU16::new(rows).expect("screen rows must be non-zero");
+        let nz_cols = std::num::NonZeroU16::new(cols).expect("screen cols must be non-zero");
+        let mut parser = vt100::Parser::new(nz_rows, nz_cols, 256);
+        parser.process(bytes);
+        Self {
+            screen: parser.screen().clone(),
+        }
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        let (rows, cols) = self.screen.size();
+        (rows.get(), cols.get())
+    }
+
+    pub fn is_alternate_screen(&self) -> bool {
+        self.screen.alternate_screen()
+    }
+
+    pub fn bracketed_paste_enabled(&self) -> bool {
+        self.screen.bracketed_paste()
+    }
+
+    pub fn cursor_visible(&self) -> bool {
+        !self.screen.hide_cursor()
+    }
+
+    pub fn cursor_position(&self) -> (u16, u16) {
+        self.screen.cursor_position()
+    }
+
+    pub fn cell(&self, row: u16, col: u16) -> Option<&vt100::Cell> {
+        self.screen.cell(row, col)
+    }
+
+    pub fn row(&self, row: u16) -> String {
+        let (_, cols) = self.size();
+        self.screen
+            .rows(0, cols)
+            .nth(usize::from(row))
+            .unwrap_or_default()
+            .trim_end_matches(' ')
+            .to_owned()
+    }
+
+    pub fn rows(&self) -> Vec<String> {
+        let (_, cols) = self.size();
+        self.screen
+            .rows(0, cols)
+            .map(|line| line.trim_end_matches(' ').to_owned())
+            .collect()
+    }
+
+    pub fn text(&self) -> String {
+        self.rows().join("\n")
+    }
+
+    pub fn region_text(&self, start_row: u16, start_col: u16, height: u16, width: u16) -> String {
+        let (rows, cols) = self.size();
+        if start_row >= rows || start_col >= cols || height == 0 || width == 0 {
+            return String::new();
+        }
+        let clamped_width = width.min(cols - start_col);
+        let row_count = usize::from(height.min(rows - start_row));
+        self.screen
+            .rows(start_col, clamped_width)
+            .skip(usize::from(start_row))
+            .take(row_count)
+            .map(|line| line.trim_end_matches(' ').to_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn contains(&self, needle: &str) -> bool {
+        self.text().contains(needle)
+    }
+
+    pub fn count_occurrences(&self, needle: &str) -> usize {
+        self.text().matches(needle).count()
+    }
+
+    pub fn find_rows(&self, needle: &str) -> Vec<(u16, String)> {
+        self.rows()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, line)| {
+                line.contains(needle)
+                    .then(|| (u16::try_from(idx).unwrap_or(u16::MAX), line))
+            })
+            .collect()
+    }
+
+    pub fn row_has_cell(&self, row: u16, mut predicate: impl FnMut(&vt100::Cell) -> bool) -> bool {
+        let (rows, cols) = self.size();
+        if row >= rows {
+            return false;
+        }
+        (0..cols).any(|col| self.screen.cell(row, col).is_some_and(&mut predicate))
+    }
+
+    pub fn frame_dump(&self) -> String {
+        use std::fmt::Write as _;
+
+        let (rows, cols) = self.size();
+        let (cursor_row, cursor_col) = self.cursor_position();
+        let mut dump = String::new();
+        let _ = writeln!(
+            dump,
+            "pty_screen {rows}x{cols} alt={} cursor_visible={} cursor=({cursor_row},{cursor_col})",
+            self.is_alternate_screen(),
+            self.cursor_visible()
+        );
+        for (idx, line) in self.rows().into_iter().enumerate() {
+            let _ = writeln!(dump, "{idx:02} | {line}");
+        }
+        dump
+    }
 }
 
 #[cfg(unix)]
@@ -806,7 +940,16 @@ impl PtySession {
 
     pub fn spawn_with_size(mut command: Command, rows: u16, columns: u16) -> Self {
         use std::os::unix::process::CommandExt;
+        static DETACH_HOST_TTY: std::sync::Once = std::sync::Once::new();
 
+        // Detach the test runner from any interactive caller's controlling `/dev/tty` so
+        // Crossterm queries the test PTY slave (`STDOUT_FILENO`) rather than the host shell.
+        DETACH_HOST_TTY.call_once(|| {
+            let _ = nix::unistd::setsid();
+        });
+
+        let nz_rows = std::num::NonZeroU16::new(rows).expect("PTY rows must be non-zero");
+        let nz_cols = std::num::NonZeroU16::new(columns).expect("PTY columns must be non-zero");
         let pty = nix::pty::openpty(
             Some(&nix::pty::Winsize {
                 ws_row: rows,
@@ -829,7 +972,10 @@ impl PtySession {
         let child = command.spawn().unwrap();
         let process_group = i32::try_from(child.id()).unwrap();
         let output = Arc::new(Capture {
-            bytes: Mutex::new(Vec::new()),
+            state: Mutex::new(TerminalCapture {
+                bytes: Vec::new(),
+                parser: vt100::Parser::new(nz_rows, nz_cols, 256),
+            }),
             changed: Condvar::new(),
         });
         let reader_output = Arc::clone(&output);
@@ -840,11 +986,13 @@ impl PtySession {
                 match stream.read(&mut buffer) {
                     Ok(0) | Err(_) => break,
                     Ok(count) => {
-                        reader_output
-                            .bytes
+                        let mut state = reader_output
+                            .state
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .extend_from_slice(&buffer[..count]);
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.bytes.extend_from_slice(&buffer[..count]);
+                        state.parser.process(&buffer[..count]);
+                        drop(state);
                         reader_output.changed.notify_all();
                     }
                 }
@@ -864,7 +1012,26 @@ impl PtySession {
         self.input.as_mut().unwrap().write_all(bytes).unwrap();
     }
 
+    pub fn paste_bracketed(&mut self, text: &str) {
+        let mut frame = Vec::with_capacity(text.len() + 12);
+        frame.extend_from_slice(b"\x1b[200~");
+        frame.extend_from_slice(text.as_bytes());
+        frame.extend_from_slice(b"\x1b[201~");
+        self.write(&frame);
+    }
+
     pub fn resize(&mut self, rows: u16, columns: u16) {
+        let nz_rows = std::num::NonZeroU16::new(rows).expect("PTY rows must be non-zero");
+        let nz_cols = std::num::NonZeroU16::new(columns).expect("PTY columns must be non-zero");
+        {
+            let mut state = self
+                .output
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.parser.set_size(nz_rows, nz_cols);
+        }
+        self.output.changed.notify_all();
         let status = Command::new("stty")
             .args(["rows", &rows.to_string(), "cols", &columns.to_string()])
             .stdin(Stdio::from(
@@ -882,73 +1049,128 @@ impl PtySession {
         .unwrap();
     }
 
-    pub fn wait_for_output(&self, needle: &[u8], timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let mut output = self
+    pub fn screen(&self) -> PtyScreen {
+        let state = self
             .output
-            .bytes
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        PtyScreen {
+            screen: state.parser.screen().clone(),
+        }
+    }
+
+    pub fn wait_for_screen(
+        &self,
+        timeout: Duration,
+        mut predicate: impl FnMut(&PtyScreen) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .output
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            if output.windows(needle.len()).any(|window| window == needle) {
+            let snapshot = PtyScreen {
+                screen: state.parser.screen().clone(),
+            };
+            if predicate(&snapshot) {
                 return true;
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
-            let waited = self.output.changed.wait_timeout(output, remaining).unwrap();
-            output = waited.0;
+            let waited = self.output.changed.wait_timeout(state, remaining).unwrap();
+            state = waited.0;
             if waited.1.timed_out() {
-                return output.windows(needle.len()).any(|window| window == needle);
+                let final_snapshot = PtyScreen {
+                    screen: state.parser.screen().clone(),
+                };
+                return predicate(&final_snapshot);
+            }
+        }
+    }
+
+    pub fn wait_for_screen_text(&self, needle: &str, timeout: Duration) -> bool {
+        self.wait_for_screen(timeout, |screen| screen.contains(needle))
+    }
+
+    pub fn wait_for_output(&self, needle: &[u8], timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .output
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if state
+                .bytes
+                .windows(needle.len())
+                .any(|window| window == needle)
+            {
+                return true;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let waited = self.output.changed.wait_timeout(state, remaining).unwrap();
+            state = waited.0;
+            if waited.1.timed_out() {
+                return state
+                    .bytes
+                    .windows(needle.len())
+                    .any(|window| window == needle);
             }
         }
     }
 
     pub fn wait_for_visible_text(&self, needle: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let mut output = self
+        let mut state = self
             .output
-            .bytes
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            if terminal_visible_text(&output).contains(needle) {
+            if terminal_visible_text(&state.bytes).contains(needle) {
                 return true;
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
-            let waited = self.output.changed.wait_timeout(output, remaining).unwrap();
-            output = waited.0;
+            let waited = self.output.changed.wait_timeout(state, remaining).unwrap();
+            state = waited.0;
             if waited.1.timed_out() {
-                return terminal_visible_text(&output).contains(needle);
+                return terminal_visible_text(&state.bytes).contains(needle);
             }
         }
     }
 
     pub fn output(&self) -> Vec<u8> {
         self.output
-            .bytes
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bytes
             .clone()
     }
 
     pub fn wait_for_growth(&self, previous_len: usize, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let mut output = self
+        let mut state = self
             .output
-            .bytes
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while output.len() <= previous_len {
+        while state.bytes.len() <= previous_len {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
-            let waited = self.output.changed.wait_timeout(output, remaining).unwrap();
-            output = waited.0;
+            let waited = self.output.changed.wait_timeout(state, remaining).unwrap();
+            state = waited.0;
             if waited.1.timed_out() {
-                return output.len() > previous_len;
+                return state.bytes.len() > previous_len;
             }
         }
         true
