@@ -51,14 +51,23 @@ fn chunked_stream_resize_follow_up_and_input_complete_one_durable_session() {
         String::from_utf8_lossy(&pty.output())
     );
 
-    let before_expand = pty.output().len();
     pty.resize(36, 108);
-    assert!(pty.wait_for_growth(before_expand, INSTRUMENTED_WAIT));
+    assert!(
+        pty.wait_for_screen(INSTRUMENTED_WAIT, |screen| {
+            screen.size() == (36, 108)
+                && screen.contains("Overview")
+                && screen.contains("Ready for follow-up")
+        }),
+        "expanded 36x108 viewport did not redraw:\n{}",
+        pty.screen().frame_dump()
+    );
     pty.write(b"ask for one follow-up value");
     assert!(
-        pty.wait_for_output(b"\x1b[34;33H", INSTRUMENTED_WAIT),
-        "follow-up composer did not accept input after resize: {}",
-        String::from_utf8_lossy(&pty.output())
+        pty.wait_for_screen(INSTRUMENTED_WAIT, |screen| {
+            screen.contains("ask for one follow-up value")
+        }),
+        "follow-up composer did not accept input after resize:\n{}",
+        pty.screen().frame_dump()
     );
     pty.write(b"\r");
     assert!(provider.wait_for_calls(2, INSTRUMENTED_WAIT));

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
+mod lens_bridge;
 mod server_client;
 use server_client::SessionServer;
 
@@ -1171,6 +1172,7 @@ fn emit_client_error(json: bool, error: &server_client::ClientError) -> i32 {
 
 /// Holds the fully-resolved state the TUI main loop needs.
 struct TuiSetup {
+    workspace_root: PathBuf,
     projection: HttpProjectionClient,
     startup_binding: Option<SessionProviderBinding>,
     startup: latte_tui::session::SessionStartupPresentation,
@@ -1317,6 +1319,7 @@ async fn tui_setup_with_mode(
         runtime: tokio::runtime::Handle::current(),
     };
     Ok(TuiSetup {
+        workspace_root: root.to_path_buf(),
         projection,
         startup_binding,
         startup,
@@ -1356,6 +1359,7 @@ async fn execute_tui_with_mode(permission_mode: latte_core::PermissionMode) -> i
 #[allow(clippy::too_many_lines)]
 fn tui_main_loop(setup: TuiSetup) -> i32 {
     let TuiSetup {
+        workspace_root,
         mut projection,
         startup_binding,
         startup,
@@ -1367,8 +1371,8 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
         bindings,
         embedded,
         sse_task,
-        ..
     } = setup;
+    let lens_worker = lens_bridge::LensWorker::new(workspace_root);
     let current_permission_mode =
         std::sync::Arc::new(std::sync::Mutex::new(startup.permission_mode));
     // Resolve a provider+model pair to a binding from the cached catalog.
@@ -1796,6 +1800,30 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                             .lock()
                             .expect("permission mode lock") = mode;
                     }
+                }
+                SessionUiAction::ViewerRefresh { request_id } => {
+                    let feedback = feedback_tx.clone();
+                    lens_worker.dispatch_refresh(request_id, move |update| {
+                        let _ = feedback.send(SessionUiFeedback::viewer_update(update));
+                    });
+                }
+                SessionUiAction::ViewerExpandDir { refresh_gen, path } => {
+                    let feedback = feedback_tx.clone();
+                    lens_worker.dispatch_expand_dir(refresh_gen, path, move |update| {
+                        let _ = feedback.send(SessionUiFeedback::viewer_update(update));
+                    });
+                }
+                SessionUiAction::ViewerLoadPreview { request_id, path } => {
+                    let feedback = feedback_tx.clone();
+                    lens_worker.dispatch_preview(request_id, path, move |update| {
+                        let _ = feedback.send(SessionUiFeedback::viewer_update(update));
+                    });
+                }
+                SessionUiAction::ViewerLoadDiff { request_id, path } => {
+                    let feedback = feedback_tx.clone();
+                    lens_worker.dispatch_diff(request_id, path, move |update| {
+                        let _ = feedback.send(SessionUiFeedback::viewer_update(update));
+                    });
                 }
                 SessionUiAction::RefreshSnapshots
                 | SessionUiAction::ShowSessions { .. }

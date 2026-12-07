@@ -22,6 +22,9 @@ use thiserror::Error;
 
 pub mod command;
 pub mod session;
+#[cfg(test)]
+pub(crate) mod test_harness;
+pub mod widgets;
 
 /// Connectivity is presentation state, never runtime truth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

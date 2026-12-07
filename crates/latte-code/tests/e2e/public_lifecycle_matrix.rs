@@ -513,7 +513,7 @@ fn public_lease_takeover_recovers_unknown_and_final_tui_reconciles_it() {
     pty.write(format!("/resume {session_id}\r").as_bytes());
     assert!(pty.wait_for_output(b"Reconciliation", Duration::from_secs(5)));
     pty.write(CTRL_R);
-    assert!(pty.wait_for_output(b"Ctrl+A confirm failed", Duration::from_secs(5)));
+    assert!(pty.wait_for_screen_text("Ctrl+A confirm failed", Duration::from_secs(5)));
     pty.write(CTRL_A);
     assert!(
         wait_until(Duration::from_secs(5), || {

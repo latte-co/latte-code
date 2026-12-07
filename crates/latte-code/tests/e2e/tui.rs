@@ -1,7 +1,7 @@
 use super::{
     headless::write_file_reply,
     support::{
-        ProviderReply, PtySession, ReplyGate, Scenario, ScriptedProvider,
+        ProviderReply, PtyScreen, PtySession, ReplyGate, Scenario, ScriptedProvider,
         assert_process_group_gone, wait_until,
     },
 };
@@ -117,14 +117,14 @@ fn tui_status_bar_renders_the_context_usage_meter() {
         pty_screen_text(&pty.output(), 40, 120)
     );
     assert!(
-        wait_for_screen_text(&pty, 40, 120, "Context ", Duration::from_secs(5)),
+        wait_for_screen_text(&pty, 40, 120, "tokens", Duration::from_secs(5)),
         "context meter never rendered:\n{}",
         pty_screen_text(&pty.output(), 40, 120)
     );
     let screen = pty_screen_text(&pty.output(), 40, 120);
     let clean = screen
         .lines()
-        .find(|line| line.contains("Context "))
+        .find(|line| line.contains("Context ") && line.contains("tokens"))
         .expect("a status line contains the meter");
     let percent = clean
         .split("Context ")
@@ -171,12 +171,18 @@ fn tui_without_provider_opens_and_guides_before_first_submission() {
 
     pty.write(SHIFT_ENTER);
     pty.write(b"second-line-still-editable");
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.contains("prompt-kept-before-provider")
+                && screen.contains("second-line-still-editable")
+        }),
+        "prompt lines missing on screen:\n{}",
+        pty.screen().frame_dump()
+    );
     assert!(pty.is_running());
     pty.write(F10);
-    let (status, output) = pty.finish(Duration::from_secs(5));
+    let (status, _output) = pty.finish(Duration::from_secs(5));
     assert!(status.success());
-    let terminal = String::from_utf8_lossy(&output);
-    assert!(terminal.contains("prompt-kept-before-provider"));
 }
 
 #[test]
@@ -638,9 +644,9 @@ fn tui_new_and_resume_use_workspace_session_catalog_without_calling_provider() {
     let missing_session_id = SessionId::from_uuid(SystemIdSource::default().next_uuid_v7());
     resumed.write(format!("/resume {missing_session_id}\r").as_bytes());
     assert!(
-        resumed.wait_for_visible_text("No saved sessions", Duration::from_secs(5)),
-        "missing exact Session id was not reported: {}",
-        String::from_utf8_lossy(&resumed.output())
+        resumed.wait_for_screen_text("No saved sessions", Duration::from_secs(5)),
+        "missing exact Session id was not reported:\n{}",
+        resumed.screen().frame_dump()
     );
     resumed.write(b"\x1b[27u");
 
@@ -1678,9 +1684,9 @@ fn ctrl_c_cancels_the_active_process_group_before_the_second_press_exits() {
     assert!(restarted.wait_for_output(b"Reconciliation", Duration::from_secs(5)));
     restarted.write(CTRL_R);
     assert!(
-        restarted.wait_for_output(b"Ctrl+A confirm failed", Duration::from_secs(5)),
-        "reconciliation confirmation did not open: {}",
-        String::from_utf8_lossy(&restarted.output())
+        restarted.wait_for_screen_text("Ctrl+A confirm failed", Duration::from_secs(5)),
+        "reconciliation confirmation did not open:\n{}",
+        restarted.screen().frame_dump()
     );
 
     let before_enter = restarted.output().len();
@@ -1818,108 +1824,13 @@ fn process_timeout_reaps_the_group_and_returns_one_terminal_tool_result() {
     );
 }
 
-#[allow(clippy::too_many_lines)]
 fn pty_screen_text(output: &[u8], rows: usize, cols: usize) -> String {
-    let mut grid = vec![vec![' '; cols]; rows];
-    let mut row = 0usize;
-    let mut col = 0usize;
-    let decoded = String::from_utf8_lossy(output);
-    let mut chars = decoded.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\x1b' => match chars.peek().copied() {
-                Some('[') => {
-                    let _ = chars.next();
-                    let private = matches!(chars.peek(), Some('?' | '>' | '<'));
-                    if private {
-                        let _ = chars.next();
-                    }
-                    let mut params = String::new();
-                    let mut final_byte = '\0';
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            final_byte = c;
-                            break;
-                        }
-                        params.push(c);
-                    }
-                    if private {
-                        continue;
-                    }
-                    let nums: Vec<usize> = params
-                        .split(';')
-                        .map(|part| part.parse::<usize>().unwrap_or(0))
-                        .collect();
-                    let p1 = nums.first().copied().unwrap_or(0);
-                    let p2 = nums.get(1).copied().unwrap_or(0);
-                    match final_byte {
-                        'H' | 'f' => {
-                            row = p1.max(1).saturating_sub(1).min(rows.saturating_sub(1));
-                            col = p2.max(1).saturating_sub(1).min(cols.saturating_sub(1));
-                        }
-                        'G' => col = p1.max(1).saturating_sub(1).min(cols.saturating_sub(1)),
-                        'd' => row = p1.max(1).saturating_sub(1).min(rows.saturating_sub(1)),
-                        'A' => row = row.saturating_sub(p1.max(1)),
-                        'B' => row = (row + p1.max(1)).min(rows.saturating_sub(1)),
-                        'C' => col = (col + p1.max(1)).min(cols.saturating_sub(1)),
-                        'D' => col = col.saturating_sub(p1.max(1)),
-                        'J' if p1 == 2 => {
-                            for line in &mut grid {
-                                line.fill(' ');
-                            }
-                            row = 0;
-                            col = 0;
-                        }
-                        'K' => match p1 {
-                            0 if row < rows => {
-                                for cell in grid[row].iter_mut().skip(col) {
-                                    *cell = ' ';
-                                }
-                            }
-                            1 if row < rows => {
-                                for cell in grid[row].iter_mut().take((col + 1).min(cols)) {
-                                    *cell = ' ';
-                                }
-                            }
-                            2 if row < rows => {
-                                grid[row].fill(' ');
-                            }
-                            _ => {}
-                        },
-                        _ => {}
-                    }
-                }
-                Some(']') => {
-                    let _ = chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            let _ = chars.next();
-                            break;
-                        }
-                    }
-                }
-                _ => {
-                    let _ = chars.next();
-                }
-            },
-            '\r' => col = 0,
-            '\n' => row = (row + 1).min(rows.saturating_sub(1)),
-            c if c.is_control() => {}
-            c => {
-                if row < rows && col < cols {
-                    grid[row][col] = c;
-                    col += 1;
-                }
-            }
-        }
-    }
-    grid.into_iter()
-        .map(|line| line.into_iter().collect::<String>())
-        .collect::<Vec<_>>()
-        .join("\n")
+    PtyScreen::from_bytes(
+        output,
+        u16::try_from(rows).expect("rows fit in u16"),
+        u16::try_from(cols).expect("cols fit in u16"),
+    )
+    .text()
 }
 
 fn wait_for_screen_text(
@@ -1929,9 +1840,16 @@ fn wait_for_screen_text(
     needle: &str,
     timeout: Duration,
 ) -> bool {
-    wait_until(timeout, || {
-        pty_screen_text(&pty.output(), rows, cols).contains(needle)
-    })
+    let expected = (
+        u16::try_from(rows).expect("rows fit in u16"),
+        u16::try_from(cols).expect("cols fit in u16"),
+    );
+    assert_eq!(
+        pty.screen().size(),
+        expected,
+        "wait_for_screen_text geometry must match the active PtySession size"
+    );
+    pty.wait_for_screen_text(needle, timeout)
 }
 
 #[test]
@@ -3173,20 +3091,15 @@ fn tui_compacted_projection_live_permission_mode_multiline_editor_and_sigint() {
         pty_screen_text(&pty.output(), 40, 120)
     );
 
-    // 5. Deliver OS `SIGINT` signals: once composer clears and `again to exit` is armed,
-    //    one more `SIGINT` exits 0 via `tui/session.rs:5946..5948`!
-    for _ in 0..10 {
-        if pty_screen_text(&pty.output(), 40, 120).contains("again to exit") {
-            break;
-        }
-        pty.send_sigint();
-        std::thread::sleep(Duration::from_millis(120));
-    }
+    // 5. Deliver OS `SIGINT` signals: once `again to exit` is armed, wait past the 120 ms
+    //    double-press debounce window and deliver the confirming `SIGINT` to exit 0 cleanly.
+    pty.send_sigint();
     assert!(
         wait_for_screen_text(&pty, 40, 120, "again to exit", Duration::from_secs(5)),
         "expected Ctrl+C exit arm prompt:\n{}",
         pty_screen_text(&pty.output(), 40, 120)
     );
+    std::thread::sleep(Duration::from_millis(250));
     pty.send_sigint();
     let (status, _) = pty.finish(Duration::from_secs(5));
     assert!(status.success());
@@ -4937,15 +4850,11 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
         .unwrap();
     pty.write(b"/mode full-auto\r");
     assert!(
-        wait_for_screen_text(
-            &pty,
-            28,
-            120,
-            "Ready for follow-up · mock",
-            Duration::from_secs(10)
-        ),
+        pty.wait_for_screen(Duration::from_secs(10), |screen| {
+            screen.contains("mode:  Ask") && screen.contains("Ready for follow-up · mock")
+        }),
         "TUI must preserve newer v7 Ask snapshot over v6 FullAuto receipt:\n{}",
-        pty_screen_text(&pty.output(), 28, 120)
+        pty.screen().frame_dump()
     );
     pty.write(b"/mode auto-edit\r");
     assert!(
@@ -5910,13 +5819,21 @@ fn tui_queued_dispatch_and_semantic_compaction_keep_composer_submittable() {
     ));
     fail_queue_probes.store(false, Ordering::SeqCst);
     drop_sse_stream.store(true, Ordering::SeqCst);
-    assert!(wait_for_screen_text(
-        &pty,
-        28,
-        120,
-        "Permission mode changed to Full-auto mode; queued prompt restored for confirmation",
-        Duration::from_secs(10)
-    ));
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let screen = pty_screen_text(&pty.output(), 28, 120);
+            let normalized = screen
+                .split_whitespace()
+                .filter(|token| *token != "│")
+                .collect::<Vec<_>>()
+                .join(" ");
+            normalized.contains(
+                "Permission mode changed to Full-auto mode; queued prompt restored for confirmation",
+            )
+        }),
+        "expected wrapped permission-change notice:\n{}",
+        pty_screen_text(&pty.output(), 28, 120)
+    );
     pty.write(b"\r");
     assert!(provider.wait_for_calls(17, Duration::from_secs(10)));
     assert!(wait_for_screen_text(
