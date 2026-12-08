@@ -152,12 +152,20 @@ Response: 200 { "snapshot": {...} }
 POST /v1/sessions/{id}/effects/{effect_id}/reconcile
 Response: 200 { "snapshot": {...} }
 ```
+Acknowledging an unknown started effect aborts the interrupted turn and discards any pre-reconcile queued prompts (with durable audit), while leaving the idle reconciled session open for explicit user follow-ups and `/model` switches.
 
 **Get Session**
 ```
 GET /v1/sessions/{id}
 Response: 200 { "snapshot": {...} }
 ```
+
+**Paginate Older Transcript Entries**
+```
+GET /v1/sessions/{id}/transcript?before=501&limit=500
+Response: 200 { "entries": [...], "next_after": 500, "has_more": true }
+```
+Returns up to `limit` (clamped `1..=500`) durable transcript entries strictly older than `before` in ascending sequence order for upward history pagination past the 500-card snapshot tail.
 
 **List Sessions**
 ```

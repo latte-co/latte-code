@@ -72,7 +72,7 @@ pub struct SessionConfig {
     pub max_tool_rounds: Option<u32>,
     /// Session-level wall-clock budget for one provider request. The effective
     /// deadline is the minimum of this value and the selected provider's own
-    /// `providers.<name>.timeout_ms` (default 60s); the shorter one wins. This
+    /// `providers.<name>.timeout_ms` (default 120s); the shorter one wins. This
     /// is unrelated to `verification.timeout_ms`, which bounds the verification
     /// command instead.
     pub provider_timeout_ms: u64,
@@ -1823,6 +1823,24 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                     let feedback = feedback_tx.clone();
                     lens_worker.dispatch_diff(request_id, path, move |update| {
                         let _ = feedback.send(SessionUiFeedback::viewer_update(update));
+                    });
+                }
+                SessionUiAction::LoadOlderTranscript {
+                    session_id,
+                    before_sequence,
+                } => {
+                    let handle = server_handle.clone();
+                    let feedback = feedback_tx.clone();
+                    tokio::spawn(async move {
+                        let result = handle
+                            .transcript_before(&session_id, before_sequence, 500)
+                            .await
+                            .map_err(|error| error.to_string());
+                        let _ = feedback.send(SessionUiFeedback::older_transcript(
+                            session_id,
+                            before_sequence,
+                            result,
+                        ));
                     });
                 }
                 SessionUiAction::RefreshSnapshots

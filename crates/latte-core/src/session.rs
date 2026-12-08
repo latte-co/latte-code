@@ -424,6 +424,70 @@ pub struct SessionSnapshot {
     pub focus: Option<String>,
 }
 
+/// Returns true when a `Failed` session ended only because the user explicitly
+/// acknowledged an unknown started-effect outcome (`ReconcileUnknownEffect`),
+/// so the conversation itself may continue with a new user turn.
+#[must_use]
+pub fn snapshot_is_reconciled_turn(snapshot: &SessionSnapshot) -> bool {
+    if snapshot.lifecycle != SessionLifecycle::Failed
+        || snapshot.active_turn_id.is_some()
+        || snapshot.pending.is_some()
+    {
+        return false;
+    }
+    let latest_turn_id = snapshot.latest_turn_id.or_else(|| {
+        snapshot
+            .turns
+            .iter()
+            .max_by_key(|turn| turn.turn_ordinal)
+            .map(|turn| turn.turn_id)
+    });
+    snapshot
+        .transcript
+        .entries
+        .iter()
+        .rev()
+        .filter(|entry| latest_turn_id.is_none() || entry.turn_id == latest_turn_id)
+        .any(|entry| {
+            entry.kind == TranscriptKind::Failure
+                && (entry
+                    .payload
+                    .as_ref()
+                    .and_then(|payload| payload.get("status"))
+                    .and_then(Value::as_str)
+                    == Some("reconciled")
+                    || entry.text == "unknown effect acknowledged failed; turn aborted")
+        })
+}
+
+/// Returns true when an idle session accepts a new explicit user follow-up turn
+/// or an in-session `/model` switch (`Ready`, `Interrupted`, user-`Cancelled`,
+/// or explicitly `Reconciled` after an interrupted started tool).
+#[must_use]
+pub fn snapshot_accepts_idle_follow_up(snapshot: &SessionSnapshot) -> bool {
+    if snapshot.active_turn_id.is_some() || snapshot.pending.is_some() {
+        return false;
+    }
+    if matches!(
+        snapshot.lifecycle,
+        SessionLifecycle::Ready | SessionLifecycle::Interrupted
+    ) {
+        return true;
+    }
+    if snapshot.lifecycle == SessionLifecycle::Failed {
+        let latest = snapshot
+            .latest_turn_id
+            .and_then(|id| snapshot.turns.iter().find(|turn| turn.turn_id == id))
+            .or_else(|| snapshot.turns.iter().max_by_key(|turn| turn.turn_ordinal));
+        let cancelled = latest.is_some_and(|turn| {
+            turn.status == SessionTurnStatus::Failed
+                && turn.failure_code == Some(crate::protocol::FailureCode::Cancelled)
+        });
+        return cancelled || snapshot_is_reconciled_turn(snapshot);
+    }
+    false
+}
+
 /// Logical repository catalog record grouping linked Git worktrees.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectSummary {
@@ -600,6 +664,11 @@ pub enum SessionTransientProgress {
         #[serde(alias = "run_id")]
         turn_id: TurnId,
         number: u32,
+    },
+    ThinkingDelta {
+        #[serde(alias = "run_id")]
+        turn_id: TurnId,
+        text: String,
     },
     AssistantDelta {
         #[serde(alias = "run_id")]
@@ -988,5 +1057,132 @@ mod tests {
             serde_json::from_str::<PermissionMode>("\"full-auto\"").unwrap(),
             PermissionMode::FullAuto
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn reconciled_and_idle_follow_up_predicates_cover_every_lifecycle_and_failure_boundary() {
+        use crate::FailureCode;
+        let ids = SystemIdSource::default();
+        let session_id = SessionId::from_uuid(ids.next_uuid_v7());
+        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+        let binding = SessionProviderBinding {
+            binding_version: 1,
+            provider_name: "p".into(),
+            provider_type: "openai-chat".into(),
+            protocol: "openai-chat".into(),
+            model: "m".into(),
+            config_fingerprint: "cfg".into(),
+            tools_fingerprint: "tools".into(),
+            aliases: BTreeMap::new(),
+            credential_ref_id: "env:K".into(),
+            data_scope_id: "p/m".into(),
+            credential_generation: 0,
+        };
+        let make_snap = |lifecycle: SessionLifecycle,
+                         failure_code: Option<FailureCode>,
+                         entries: Vec<TranscriptEntry>| SessionSnapshot {
+            session_id,
+            session_revision: 3,
+            sequence: u64::try_from(entries.len()).unwrap_or(0),
+            lifecycle,
+            permission_mode: PermissionMode::Ask,
+            permission_mode_version: 0,
+            binding: binding.clone(),
+            latest_turn_id: Some(turn_id),
+            active_turn_id: None,
+            pending: None,
+            turns: vec![SessionTurnSummary {
+                turn_id,
+                parent_turn_id: None,
+                turn_ordinal: 1,
+                status: SessionTurnStatus::Failed,
+                turn_revision: 2,
+                completed_at_ms: Some(10),
+                failure_code,
+            }],
+            transcript: TranscriptPage {
+                entries,
+                next_after: None,
+                has_more: false,
+            },
+            focus: None,
+        };
+
+        assert!(snapshot_accepts_idle_follow_up(&make_snap(
+            SessionLifecycle::Ready,
+            None,
+            vec![],
+        )));
+        assert!(snapshot_accepts_idle_follow_up(&make_snap(
+            SessionLifecycle::Interrupted,
+            None,
+            vec![],
+        )));
+        assert!(snapshot_accepts_idle_follow_up(&make_snap(
+            SessionLifecycle::Failed,
+            Some(FailureCode::Cancelled),
+            vec![],
+        )));
+
+        let unrecoverable = make_snap(
+            SessionLifecycle::Failed,
+            Some(FailureCode::RuntimeFailed),
+            vec![TranscriptEntry {
+                entry_id: TranscriptEntryId::from_uuid(ids.next_uuid_v7()),
+                turn_id: Some(turn_id),
+                sequence: 1,
+                source_key: "fail".into(),
+                kind: TranscriptKind::Failure,
+                text: "credential rejected".into(),
+                payload: None,
+                created_at_ms: 5,
+            }],
+        );
+        assert!(!snapshot_is_reconciled_turn(&unrecoverable));
+        assert!(!snapshot_accepts_idle_follow_up(&unrecoverable));
+
+        let reconciled = make_snap(
+            SessionLifecycle::Failed,
+            Some(FailureCode::RuntimeFailed),
+            vec![TranscriptEntry {
+                entry_id: TranscriptEntryId::from_uuid(ids.next_uuid_v7()),
+                turn_id: Some(turn_id),
+                sequence: 1,
+                source_key: "reconcile".into(),
+                kind: TranscriptKind::Failure,
+                text: "unknown effect acknowledged failed; turn aborted".into(),
+                payload: None,
+                created_at_ms: 5,
+            }],
+        );
+        assert!(snapshot_is_reconciled_turn(&reconciled));
+        assert!(snapshot_accepts_idle_follow_up(&reconciled));
+
+        let mut active_reconciled = reconciled.clone();
+        active_reconciled.active_turn_id = Some(turn_id);
+        assert!(!snapshot_accepts_idle_follow_up(&active_reconciled));
+
+        let mut pending_ready = make_snap(SessionLifecycle::Ready, None, vec![]);
+        pending_ready.pending = Some(SessionPendingRequest::Input {
+            turn_id,
+            request_id: "r1".into(),
+            prompt: "ask".into(),
+            expected_turn_revision: 1,
+        });
+        assert!(!snapshot_accepts_idle_follow_up(&pending_ready));
+
+        for busy in [
+            SessionLifecycle::Running,
+            SessionLifecycle::WaitingPermission,
+            SessionLifecycle::WaitingInput,
+            SessionLifecycle::ReconciliationRequired,
+        ] {
+            assert!(!snapshot_accepts_idle_follow_up(&make_snap(
+                busy,
+                None,
+                vec![]
+            )));
+        }
     }
 }

@@ -226,7 +226,9 @@ fn final_tui_executes_every_read_only_tool_and_persists_the_ordered_round() {
         String::from_utf8_lossy(&pty.output())
     );
     assert!(
-        pty.wait_for_output(b"Completed", Duration::from_secs(5)),
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.contains("Ready for follow-up")
+        }),
         "completion was not rendered: {}",
         String::from_utf8_lossy(&pty.output())
     );

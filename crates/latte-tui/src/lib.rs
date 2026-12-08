@@ -20,10 +20,13 @@ use crossterm::{
 };
 use thiserror::Error;
 
+pub mod clipboard;
 pub mod command;
 pub mod session;
 #[cfg(test)]
 pub(crate) mod test_harness;
+pub mod theme;
+pub mod ui;
 pub mod widgets;
 
 /// Connectivity is presentation state, never runtime truth.
@@ -54,7 +57,7 @@ pub struct TerminalGuard {
     restored: Arc<Mutex<bool>>,
     stages: Arc<Mutex<TerminalStages>>,
     ops: Arc<dyn TerminalOps>,
-    previous_hook: Arc<Mutex<Option<PanicHook>>>,
+    previous_hook: Arc<Mutex<Option<Arc<PanicHook>>>>,
     _terminal_lock: std::sync::MutexGuard<'static, ()>,
     interrupted: Arc<std::sync::atomic::AtomicBool>,
     signal_id: Option<signal_hook::SigId>,
@@ -157,6 +160,11 @@ pub enum TerminalCleanupStage {
     Raw,
 }
 
+#[must_use]
+pub(crate) fn mouse_capture_opted_out(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw.is_some_and(|val| val == "0" || val.eq_ignore_ascii_case("false"))
+}
+
 impl TerminalGuard {
     /// Enters terminal modes transactionally.
     ///
@@ -165,8 +173,8 @@ impl TerminalGuard {
     /// Panics only if the process-local stage mutex is poisoned; the partially-created guard
     /// still rolls back raw/alternate terminal modes during unwinding.
     pub fn enter() -> Result<Self, TuiError> {
-        let enable_mouse = std::env::var_os("LATTE_TUI_MOUSE_CAPTURE")
-            .is_some_and(|val| val == "1" || val.eq_ignore_ascii_case("true"));
+        let enable_mouse =
+            !mouse_capture_opted_out(std::env::var_os("LATTE_TUI_MOUSE_CAPTURE").as_deref());
         let ops: Arc<dyn TerminalOps> = Arc::new(CrosstermTerminalOps);
         Self::enter_with_hook_ops_and_mouse(|_| {}, &ops, enable_mouse)
     }
@@ -249,16 +257,12 @@ impl TerminalGuard {
         let hook_restored = Arc::clone(&restored);
         let hook_stages = Arc::clone(&stages);
         let hook_ops = Arc::clone(ops);
-        let previous = panic::take_hook();
-        *previous_hook.lock().unwrap() = Some(previous);
-        let hook_previous = Arc::clone(&previous_hook);
+        let previous = Arc::new(panic::take_hook());
+        *previous_hook.lock().unwrap() = Some(Arc::clone(&previous));
+        let hook_previous = Arc::clone(&previous);
         panic::set_hook(Box::new(move |info| {
             restore_once(&hook_restored, &hook_stages, &hook_ops);
-            if let Ok(previous) = hook_previous.lock()
-                && let Some(previous) = previous.as_ref()
-            {
-                previous(info);
-            }
+            hook_previous(info);
         }));
         Ok(guard)
     }
@@ -284,6 +288,34 @@ impl TerminalGuard {
     pub fn take_interrupted(&self) -> bool {
         self.interrupted
             .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Returns whether UI mouse capture is currently enabled on this guard.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the internal stage mutex is poisoned.
+    #[must_use]
+    pub fn mouse_capture_enabled(&self) -> bool {
+        self.stages.lock().unwrap().mouse
+    }
+
+    /// Toggles terminal mouse capture at runtime (`Ctrl+Y`) while keeping stage
+    /// tracking synchronized so `Drop` always restores terminal modes cleanly.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the internal stage mutex is poisoned.
+    pub fn set_mouse_capture(&self, enabled: bool) -> io::Result<()> {
+        let mut stages = self.stages.lock().unwrap();
+        if enabled && !stages.mouse {
+            self.ops.enable_mouse()?;
+            stages.mouse = true;
+        } else if !enabled && stages.mouse {
+            self.ops.disable_mouse()?;
+            stages.mouse = false;
+        }
+        Ok(())
     }
 
     /// Restores committed stages with a callback immediately before each cleanup action.
@@ -325,12 +357,24 @@ impl Drop for TerminalGuard {
         if let Some(id) = self.signal_id.take() {
             signal_hook::low_level::unregister(id);
         }
-        if let Ok(mut previous) = self.previous_hook.lock()
-            && let Some(previous) = previous.take()
-        {
-            let _ = panic::take_hook();
-            panic::set_hook(previous);
-        }
+        restore_panic_hook_on_drop(&self.previous_hook);
+    }
+}
+
+fn restore_panic_hook_on_drop(previous_hook: &Mutex<Option<Arc<PanicHook>>>) {
+    // Rust's stdlib forbids `panic::take_hook` / `panic::set_hook` while the
+    // current thread is unwinding. Unlock `previous_hook` before touching the
+    // global stdlib hook RwLock so concurrent panics on other threads can never
+    // invert lock order against `Drop`.
+    if std::thread::panicking() {
+        return;
+    }
+    let previous = previous_hook.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(previous) = previous {
+        let _ = panic::take_hook();
+        let restored =
+            Arc::try_unwrap(previous).unwrap_or_else(|shared| Box::new(move |info| shared(info)));
+        panic::set_hook(restored);
     }
 }
 
@@ -1064,20 +1108,27 @@ mod tests {
             mouse_error: None,
         });
         let previous_observed = Arc::new(Mutex::new(false));
-        let original_hook = panic::take_hook();
-        panic::set_hook(Box::new({
-            let previous_observed = Arc::clone(&previous_observed);
-            move |_info| {
-                *previous_observed.lock().unwrap() = true;
-            }
-        }));
-        let guard = TerminalGuard::enter_with_hook_and_ops(|_| {}, &ops).unwrap();
+        let mut original_hook = None;
+        let guard = TerminalGuard::enter_with_hook_and_ops(
+            |stage| {
+                if stage == TerminalStage::SignalRegistered {
+                    original_hook = Some(panic::take_hook());
+                    panic::set_hook(Box::new({
+                        let previous_observed = Arc::clone(&previous_observed);
+                        move |_info| {
+                            *previous_observed.lock().unwrap() = true;
+                        }
+                    }));
+                }
+            },
+            &ops,
+        )
+        .unwrap();
         // Panic on a worker session so the process-wide TERMINAL_LOCK held by
         // the guard is never poisoned; the installed hook still runs.
         let _ = std::thread::spawn(|| panic!("trigger scoped panic hook")).join();
+        *guard.previous_hook.lock().unwrap() = original_hook.map(Arc::new);
         drop(guard);
-        let _ = panic::take_hook();
-        panic::set_hook(original_hook);
         assert!(*previous_observed.lock().unwrap());
         assert_eq!(
             *operations.lock().unwrap(),
@@ -1087,6 +1138,109 @@ mod tests {
                 MockOperation::EnterAlternate,
                 MockOperation::EnableMouse,
                 MockOperation::EnablePaste,
+                MockOperation::DisablePaste,
+                MockOperation::DisableMouse,
+                MockOperation::LeaveAlternate,
+                MockOperation::PopKeyboard,
+                MockOperation::DisableRaw,
+            ]
+        );
+    }
+
+    #[test]
+    fn concurrent_worker_panics_and_unwinding_drop_never_deadlock_or_double_panic() {
+        struct UnwindHookProbe(Arc<Mutex<Option<Arc<PanicHook>>>>);
+        impl Drop for UnwindHookProbe {
+            fn drop(&mut self) {
+                restore_panic_hook_on_drop(&self.0);
+            }
+        }
+
+        let operations = Arc::new(Mutex::new(Vec::new()));
+        let ops: Arc<dyn TerminalOps> = Arc::new(MockTerminalOps {
+            operations,
+            keyboard_error: None,
+            mouse_error: None,
+        });
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let stop = Arc::clone(&stop);
+            workers.push(std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = panic::catch_unwind(|| panic!("concurrent worker panic"));
+                    std::thread::yield_now();
+                }
+            }));
+        }
+
+        for iter in 0..24 {
+            let guard = TerminalGuard::enter_with_hook_and_ops(|_| {}, &ops).unwrap();
+            let extra_ref = if iter == 0 {
+                guard.previous_hook.lock().unwrap().clone()
+            } else {
+                None
+            };
+            drop(guard);
+            drop(extra_ref);
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        let probe_slot: Arc<Mutex<Option<Arc<PanicHook>>>> =
+            Arc::new(Mutex::new(Some(Arc::new(Box::new(|_| {})))));
+        let unwind_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            let _probe = UnwindHookProbe(Arc::clone(&probe_slot));
+            panic!("simulate owning thread unwind while dropping hook guard");
+        }));
+        assert!(unwind_result.is_err());
+        assert!(probe_slot.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn runtime_mouse_capture_toggle_synchronizes_stages_and_cleanup() {
+        use std::ffi::OsStr;
+        assert!(!mouse_capture_opted_out(None));
+        assert!(!mouse_capture_opted_out(Some(OsStr::new("1"))));
+        assert!(mouse_capture_opted_out(Some(OsStr::new("0"))));
+        assert!(mouse_capture_opted_out(Some(OsStr::new("FALSE"))));
+        let operations = Arc::new(Mutex::new(Vec::new()));
+        let ops: Arc<dyn TerminalOps> = Arc::new(MockTerminalOps {
+            operations: Arc::clone(&operations),
+            keyboard_error: None,
+            mouse_error: None,
+        });
+        let guard = TerminalGuard::enter_with_hook_ops_and_mouse(|_| {}, &ops, false).unwrap();
+        assert!(!guard.mouse_capture_enabled());
+        // No-op when already disabled.
+        guard.set_mouse_capture(false).unwrap();
+        assert!(!guard.mouse_capture_enabled());
+        // Enable at runtime (Ctrl+Y).
+        guard.set_mouse_capture(true).unwrap();
+        assert!(guard.mouse_capture_enabled());
+        // Idempotent when already enabled.
+        guard.set_mouse_capture(true).unwrap();
+        assert!(guard.mouse_capture_enabled());
+        // Disable again before drop -> Drop must not emit a duplicate DisableMouse.
+        guard.set_mouse_capture(false).unwrap();
+        assert!(!guard.mouse_capture_enabled());
+        // Re-enable before drop -> Drop must emit DisableMouse cleanly.
+        guard.set_mouse_capture(true).unwrap();
+        drop(guard);
+        assert_eq!(
+            *operations.lock().unwrap(),
+            vec![
+                MockOperation::EnableRaw,
+                MockOperation::PushKeyboard,
+                MockOperation::EnterAlternate,
+                MockOperation::EnablePaste,
+                MockOperation::EnableMouse,
+                MockOperation::DisableMouse,
+                MockOperation::EnableMouse,
                 MockOperation::DisablePaste,
                 MockOperation::DisableMouse,
                 MockOperation::LeaveAlternate,

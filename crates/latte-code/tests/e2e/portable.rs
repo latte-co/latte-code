@@ -19731,3 +19731,687 @@ fn final_binary_cancel_during_input_summary_and_post_cancel_lease_heartbeat() {
     assert_eq!(p4_status_body["status"].as_str(), Some("discarded"));
     p4_sum_gate.release();
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn final_binary_persisted_file_snapshots_422_overflow_token_calibration_and_reconcile_continuation()
+{
+    // 1. Cross-process `read_file` -> `edit_file` snapshot persistence (`session_file_snapshots`),
+    //    legacy 60_000ms default `config_fingerprint` seamless upgrade to 120_000ms default,
+    //    and fail-closed stale disk rejection when externally modified between processes!
+    let snap_scen = Scenario::new();
+    std::fs::write(snap_scen.root().join("config.toml"), "port = 8080\n").unwrap();
+    let snap_provider = ScriptedProvider::start([
+        // Process 1: reads `config.toml`
+        ProviderReply::tool_call(
+            "read-cfg",
+            "read_file",
+            &serde_json::json!({ "path": "config.toml" }),
+        ),
+        ProviderReply::completion("Read config.toml in Process 1."),
+        // Process 2 (after full exit + config upgraded from explicit 60s to implicit 120s default!):
+        // edits `config.toml` WITHOUT calling `read_file` again -> succeeds via persisted snapshot!
+        ProviderReply::tool_call(
+            "edit-cfg-1",
+            "edit_file",
+            &serde_json::json!({
+                "path": "config.toml",
+                "before": "port = 8080",
+                "after": "port = 9090"
+            }),
+        ),
+        ProviderReply::completion("Edited config.toml in Process 2 without re-reading."),
+        // Process 2b (after `session_file_snapshots` SQLite table is wiped!):
+        // recovers `sha256` from durable JSONL transcript via `DurableSnapshotStore::recover_from_transcript`!
+        ProviderReply::tool_call(
+            "edit-cfg-jsonl",
+            "edit_file",
+            &serde_json::json!({
+                "path": "config.toml",
+                "before": "port = 9090",
+                "after": "port = 9191"
+            }),
+        ),
+        ProviderReply::completion("Edited config.toml in Process 2b via JSONL fallback."),
+        // Process 3 (after external disk modification to `port = 7777` while stopped!):
+        // first direct `edit_file` MUST fail closed (`file changed since read`), then re-reads and edits cleanly!
+        ProviderReply::tool_call(
+            "edit-cfg-stale",
+            "edit_file",
+            &serde_json::json!({
+                "path": "config.toml",
+                "before": "port = 7777",
+                "after": "port = 6060"
+            }),
+        ),
+        ProviderReply::tool_call(
+            "re-read-cfg",
+            "read_file",
+            &serde_json::json!({ "path": "config.toml" }),
+        ),
+        ProviderReply::tool_call(
+            "edit-cfg-fresh",
+            "edit_file",
+            &serde_json::json!({
+                "path": "config.toml",
+                "before": "port = 7777",
+                "after": "port = 6060"
+            }),
+        ),
+        ProviderReply::completion("Re-read and updated after stale detection."),
+    ]);
+
+    std::fs::create_dir_all(snap_scen.home().join(".latte")).unwrap();
+    let snap_ep = snap_provider.endpoint();
+    // Process 1 runs under the legacy 60_000ms provider timeout fingerprint.
+    std::fs::write(
+        snap_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{
+                version: 1,
+                default_model: "main/mock",
+                providers: {{
+                    main: {{
+                        type: "openai-chat",
+                        timeout_ms: 60000,
+                        streaming: false,
+                        models: ["mock"],
+                        endpoint: {snap_ep:?},
+                        api_key: {{ source: "env", name: "TEST_OPENAI_KEY" }}
+                    }}
+                }},
+                verification: {{ argv: ["/usr/bin/true"] }}
+            }}"#
+        ),
+    )
+    .unwrap();
+    let run1 = snap_scen.output(&["--json", "run", "--auto", "read config.toml"], |cmd| {
+        cmd.env("TEST_OPENAI_KEY", "k");
+    });
+    assert!(
+        run1.status.success(),
+        "run1 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run1.stdout),
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    let snap_sid = session_id(&run1);
+
+    // Upgrade config to omit `timeout_ms` (now 120_000ms default!): Process 2 resume must NOT hit BindingMismatch,
+    // and direct `edit_file` must succeed without re-reading!
+    std::fs::write(
+        snap_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{
+                version: 1,
+                default_model: "main/mock",
+                providers: {{
+                    main: {{
+                        type: "openai-chat",
+                        streaming: false,
+                        models: ["mock"],
+                        endpoint: {snap_ep:?},
+                        api_key: {{ source: "env", name: "TEST_OPENAI_KEY" }}
+                    }}
+                }},
+                verification: {{ argv: ["/usr/bin/true"] }}
+            }}"#
+        ),
+    )
+    .unwrap();
+    let run2 = snap_scen.output(
+        &[
+            "--json",
+            "resume",
+            &snap_sid,
+            "--auto",
+            "edit config.toml without re-reading",
+        ],
+        |cmd| {
+            cmd.env("TEST_OPENAI_KEY", "k");
+        },
+    );
+    assert!(
+        run2.status.success(),
+        "run2 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run2.stdout),
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(snap_scen.root().join("config.toml")).unwrap(),
+        "port = 9090\n"
+    );
+
+    // Wipe `session_file_snapshots` rows so Process 2b exercises `recover_from_transcript` JSONL `sha256` fallback!
+    {
+        let conn = rusqlite::Connection::open(snap_scen.database_path()).unwrap();
+        conn.execute("DELETE FROM session_file_snapshots", [])
+            .unwrap();
+    }
+    let run2b = snap_scen.output(
+        &[
+            "--json",
+            "resume",
+            &snap_sid,
+            "--auto",
+            "edit config.toml via jsonl sha256 fallback",
+        ],
+        |cmd| {
+            cmd.env("TEST_OPENAI_KEY", "k");
+        },
+    );
+    assert!(
+        run2b.status.success(),
+        "run2b failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run2b.stdout),
+        String::from_utf8_lossy(&run2b.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(snap_scen.root().join("config.toml")).unwrap(),
+        "port = 9191\n"
+    );
+
+    // Mutate `config.toml` externally on disk while no process is running -> Process 3 detects stale snapshot first!
+    std::fs::write(snap_scen.root().join("config.toml"), "port = 7777\n").unwrap();
+    let run3 = snap_scen.output(
+        &[
+            "--json",
+            "resume",
+            &snap_sid,
+            "--auto",
+            "handle external edit",
+        ],
+        |cmd| {
+            cmd.env("TEST_OPENAI_KEY", "k");
+        },
+    );
+    assert!(
+        run3.status.success(),
+        "run3 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run3.stdout),
+        String::from_utf8_lossy(&run3.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(snap_scen.root().join("config.toml")).unwrap(),
+        "port = 6060\n"
+    );
+    let p3_reqs = snap_provider.requests();
+    let stale_tool_wire = serde_json::to_string(&p3_reqs[7].body).unwrap();
+    assert!(
+        stale_tool_wire.contains("file changed since read"),
+        "expected stale disk guard before re-read: {stale_tool_wire}"
+    );
+    snap_provider.assert_consumed();
+
+    // 2. HTTP 422 `max_model_len` `ContextOverflow` recovery (both single-open-turn & multi-turn) +
+    //    observed `prompt_tokens` calibration on `context_window: 8000` +
+    //    `tool_choice: "none"` & tool-free fallback on summarizer + closed-turn `reasoning_content` stripping!
+    let ovf_scen = Scenario::new();
+    std::fs::write(ovf_scen.root().join("blob.txt"), "B".repeat(1_600)).unwrap();
+    std::fs::write(ovf_scen.root().join("blob2.txt"), "C".repeat(1_600)).unwrap();
+    let ovf_provider = ScriptedProvider::start([
+        // Turn 1 Round 1: emits `reasoning_content` + `read_file("blob.txt")`
+        ProviderReply::json(
+            200,
+            &serde_json::json!({
+                "id": "c1",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "reasoning_content": "TURN1-SECRET-FREE-COT-MARKER",
+                        "tool_calls": [{
+                            "id": "call-blob",
+                            "type": "function",
+                            "function": { "name": "read_file", "arguments": "{\"path\":\"blob.txt\"}" }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }],
+                "usage": { "prompt_tokens": 120, "completion_tokens": 20, "total_tokens": 140 }
+            }),
+        ),
+        // Turn 1 Round 2 attempt 1 (single open turn, no older turns!): hits 422 `max_model_len`
+        // -> triggers `elide_open_turn_older_results` inside Turn 1!
+        ProviderReply::json(
+            422,
+            &serde_json::json!({
+                "error": {
+                    "message": "This model's max_model_len is 8000 tokens, requested 8150 tokens"
+                }
+            }),
+        ),
+        // Turn 1 Round 2 retried after open-turn elision of `blob.txt` -> reads `blob2.txt`!
+        ProviderReply::json(
+            200,
+            &serde_json::json!({
+                "id": "c1b",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call-blob2",
+                            "type": "function",
+                            "function": { "name": "read_file", "arguments": "{\"path\":\"blob2.txt\"}" }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }],
+                "usage": { "prompt_tokens": 220, "completion_tokens": 20, "total_tokens": 240 }
+            }),
+        ),
+        // Turn 1 Round 3: completes and reports high token density (`prompt_tokens: 6100` on `context_window: 8000`, `max_tokens: 1000` -> budget 7000!)
+        ProviderReply::json(
+            200,
+            &serde_json::json!({
+                "id": "c2",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "Turn 1 finished reading blobs after open-turn recovery.",
+                        "reasoning_content": "TURN1-FINAL-COT-MARKER"
+                    },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 6100, "completion_tokens": 30, "total_tokens": 6130 }
+            }),
+        ),
+        // Turn 2 attempt 1: simulate a vLLM HTTP 422 `max_model_len` overflow -> triggers cross-turn elision of `blob2.txt`!
+        ProviderReply::json(
+            422,
+            &serde_json::json!({
+                "error": {
+                    "message": "This model's max_model_len is 8000 tokens, requested 8412 tokens"
+                }
+            }),
+        ),
+        // Turn 2 retried after deterministic elision of `blob2.txt` -> succeeds!
+        ProviderReply::json(
+            200,
+            &serde_json::json!({
+                "id": "c3",
+                "choices": [{
+                    "message": { "role": "assistant", "content": "Recovered from 422 max_model_len overflow." },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 6200, "completion_tokens": 25, "total_tokens": 6225 }
+            }),
+        ),
+        // Manual `/compact` warm-prefix attempt 1: gateway misbehaves and emits a tool call despite `tool_choice: "none"`
+        // -> triggers `should_retry_tool_free` fallback!
+        ProviderReply::json(
+            200,
+            &serde_json::json!({
+                "id": "c4-bad-tc",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "bad-sum-tc",
+                            "type": "function",
+                            "function": { "name": "read_file", "arguments": "{\"path\":\"blob.txt\"}" }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }),
+        ),
+        // Manual `/compact` tool-free fallback attempt -> succeeds cleanly!
+        ProviderReply::json(
+            200,
+            &serde_json::json!({
+                "id": "c4",
+                "choices": [{
+                    "message": { "role": "assistant", "content": "COMPACTED-VIA-TEXT-ONLY" },
+                    "finish_reason": "stop"
+                }]
+            }),
+        ),
+    ]);
+    std::fs::create_dir_all(ovf_scen.home().join(".latte")).unwrap();
+    let ovf_ep = ovf_provider.endpoint();
+    std::fs::write(
+        ovf_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{
+                version: 1,
+                default_model: "main/mock",
+                providers: {{
+                    main: {{
+                        type: "openai-chat",
+                        streaming: false,
+                        endpoint: {ovf_ep:?},
+                        api_key: {{ source: "env", name: "TEST_OPENAI_KEY" }},
+                        models: {{
+                            mock: {{ options: {{ context_window: 8000, max_tokens: 1000 }} }},
+                            alt: {{ options: {{ context_window: 16000, max_tokens: 2000 }} }}
+                        }}
+                    }}
+                }},
+                session: {{
+                    compaction: {{
+                        enabled: true,
+                        mode: "elide_then_summarize",
+                        trigger_ratio: 95,
+                        retain_ratio: 1,
+                        reuse_prefix: true
+                    }}
+                }}
+            }}"#
+        ),
+    )
+    .unwrap();
+    let ovf_server = ServeChild::start_with_env(&ovf_scen, &[("TEST_OPENAI_KEY", "k")]);
+    let ovf_root = ovf_scen.root().to_string_lossy().into_owned();
+    let (_, ovf_ws_body) = ovf_server.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&ovf_server.token),
+        Some(&serde_json::json!({ "path": ovf_root })),
+        &[],
+    );
+    let ovf_ws_id = ovf_ws_body["workspace_id"].as_str().unwrap().to_string();
+    let (_, ovf_bindings_body) = ovf_server.request(
+        "GET",
+        &format!("/v1/workspaces/{ovf_ws_id}/bindings"),
+        Some(&ovf_server.token),
+        None,
+        &[],
+    );
+    let mock_binding = ovf_bindings_body["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["model"] == "mock")
+        .unwrap()["binding"]
+        .clone();
+    let alt_binding = ovf_bindings_body["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["model"] == "alt")
+        .unwrap()["binding"]
+        .clone();
+
+    let (ovf_c_st, ovf_c_body) =
+        ovf_server.create_session(&ovf_ws_id, "read blob in turn 1", &mock_binding);
+    assert_eq!(ovf_c_st, 202);
+    let ovf_sid = ovf_c_body["session_id"].as_str().unwrap().to_string();
+    let ovf_t1 = wait_session_lifecycle(&ovf_server, &ovf_sid, "ready");
+    let ovf_t1_rev = ovf_t1["snapshot"]["revision"].as_u64().unwrap();
+
+    // `GET /v1/sessions/{sid}/context` reflects `context_window - max_tokens = 7000` budget AND calibrated `estimated_used_tokens`!
+    let (ctx_st, ctx_body) = ovf_server.request(
+        "GET",
+        &format!("/v1/sessions/{ovf_sid}/context"),
+        Some(&ovf_server.token),
+        None,
+        &[],
+    );
+    assert_eq!(ctx_st, 200, "{ctx_body}");
+    assert_eq!(
+        ctx_body["usage"]["estimated_budget_tokens"].as_u64(),
+        Some(7_000)
+    );
+    assert!(
+        ctx_body["usage"]["estimated_used_tokens"].as_u64().unwrap() > 4_000,
+        "calibrated token estimate must reflect observed prompt_tokens density: {ctx_body}"
+    );
+
+    // Turn 2 hits HTTP 422 `max_model_len` -> recovers via elision!
+    let f2_cmd = "01900000-0000-7000-8000-000000009f21";
+    let (f2_st, _) = ovf_server.request(
+        "POST",
+        &format!("/v1/sessions/{ovf_sid}/follow-up"),
+        Some(&ovf_server.token),
+        Some(&serde_json::json!({
+            "command_id": f2_cmd,
+            "prompt": "follow up hitting 422 max_model_len",
+            "expected_session_revision": ovf_t1_rev
+        })),
+        &[("Idempotency-Key", f2_cmd)],
+    );
+    assert_eq!(f2_st, 202);
+    let ovf_t2 = wait_session_lifecycle(&ovf_server, &ovf_sid, "ready");
+    assert!(
+        ovf_t2["snapshot"]["transcript"]["entries"]
+            .to_string()
+            .contains("Recovered from 422 max_model_len overflow.")
+    );
+
+    // Manual `/compact` (now that `blob.txt` was already elided, falls through to summarizer!) verifies `tool_choice: "none"`.
+    let (cmp_st, cmp_body) = ovf_server.request(
+        "POST",
+        &format!("/v1/sessions/{ovf_sid}/compact"),
+        Some(&ovf_server.token),
+        Some(&serde_json::json!({})),
+        &[],
+    );
+    assert_eq!(cmp_st, 200, "{cmp_body}");
+
+    let ovf_reqs = ovf_provider.requests();
+    // Request 1 & 2 (Turn 1 Round 2 initial + open-turn elision retry) kept in-turn `TURN1-SECRET-FREE-COT-MARKER`,
+    // while Request 4 (Turn 2 Round 1) stripped closed Turn 1's `reasoning_content`!
+    assert!(
+        serde_json::to_string(&ovf_reqs[2].body)
+            .unwrap()
+            .contains("TURN1-SECRET-FREE-COT-MARKER")
+    );
+    let t2_wire = serde_json::to_string(&ovf_reqs[4].body).unwrap();
+    assert!(
+        !t2_wire.contains("TURN1-SECRET-FREE-COT-MARKER")
+            && !t2_wire.contains("TURN1-FINAL-COT-MARKER"),
+        "closed-turn reasoning_content must be stripped on follow-up replay: {t2_wire}"
+    );
+    assert_eq!(
+        ovf_reqs[ovf_reqs.len() - 2].body["tool_choice"].as_str(),
+        Some("none"),
+        "warm-prefix summarizer call must disable tool calls via tool_choice=none"
+    );
+    assert!(
+        ovf_reqs.last().unwrap().body.get("tools").is_none(),
+        "tool-free fallback summarizer call must omit tool schemas completely"
+    );
+
+    // 3. Server direct `cancel` on started `process` (`interrupted` with 0 reconcile ceremony!)
+    //    + short-session `/compact` below `retain_ratio` + `/model` switch + `/follow-up`
+    //    + crash/uncertain `reconcile` continuation + `/transcript?before=...` reverse paging!
+    let rec_provider = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "slow-du",
+            "process",
+            &serde_json::json!({ "argv": ["/bin/sleep", "15"] }),
+        ),
+        ProviderReply::completion("Cancelled process session resumed directly on alt model."),
+        ProviderReply::completion("SHORT-SESSION-FORCED-COMPACT-SUMMARY"),
+    ]);
+    let rec_ep = rec_provider.endpoint();
+    std::fs::write(
+        ovf_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{
+                version: 1,
+                default_model: "main/mock",
+                providers: {{
+                    main: {{
+                        type: "openai-chat",
+                        streaming: false,
+                        endpoint: {rec_ep:?},
+                        api_key: {{ source: "env", name: "TEST_OPENAI_KEY" }},
+                        models: {{
+                            mock: {{ options: {{ context_window: 8000, max_tokens: 1000 }} }},
+                            alt: {{ options: {{ context_window: 16000, max_tokens: 2000 }} }}
+                        }}
+                    }}
+                }}
+            }}"#
+        ),
+    )
+    .unwrap();
+    let rec_server = ServeChild::start_with_env(&ovf_scen, &[("TEST_OPENAI_KEY", "k")]);
+    let (_, rec_ws_body) = rec_server.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&rec_server.token),
+        Some(&serde_json::json!({ "path": ovf_root })),
+        &[],
+    );
+    let rec_ws_id = rec_ws_body["workspace_id"].as_str().unwrap().to_string();
+    let (_, rec_bindings_body) = rec_server.request(
+        "GET",
+        &format!("/v1/workspaces/{rec_ws_id}/bindings"),
+        Some(&rec_server.token),
+        None,
+        &[],
+    );
+    let rec_mock = rec_bindings_body["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["model"] == "mock")
+        .unwrap()["binding"]
+        .clone();
+    let rec_alt = rec_bindings_body["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["model"] == "alt")
+        .unwrap()["binding"]
+        .clone();
+    let _ = alt_binding;
+
+    let rec_sid = "01900000-0000-7000-8000-000000009f31";
+    let rec_create_cmd = "01900000-0000-7000-8000-000000009f32";
+    let (rec_c_st, _) = rec_server.request(
+        "POST",
+        &format!("/v1/workspaces/{rec_ws_id}/sessions"),
+        Some(&rec_server.token),
+        Some(&serde_json::json!({
+            "session_id": rec_sid,
+            "command_id": rec_create_cmd,
+            "prompt": "run slow du",
+            "binding": rec_mock,
+            "permission_mode": "full_auto"
+        })),
+        &[("Idempotency-Key", rec_create_cmd)],
+    );
+    assert_eq!(rec_c_st, 202);
+
+    // Wait until `sleep 15` has `"status": "started"`, then cancel -> `reconciliation_required`!
+    let mut started_revs = None;
+    for _ in 0..200 {
+        let (st, b) = rec_server.request(
+            "GET",
+            &format!("/v1/sessions/{rec_sid}"),
+            Some(&rec_server.token),
+            None,
+            &[],
+        );
+        if st == 200
+            && b["snapshot"]["transcript"]["entries"]
+                .as_array()
+                .is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|e| e["kind"] == "system" && e["payload"]["status"] == "started")
+                })
+        {
+            let s_rev = b["snapshot"]["revision"].as_u64().unwrap();
+            let t_rev = b["snapshot"]["turns"][0]["turn_revision"].as_u64().unwrap();
+            started_revs = Some((s_rev, t_rev));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let (s_rev, t_rev) = started_revs.expect("sleep 15 never reached started state");
+    let mut cancelled_ok = false;
+    for _ in 0..50 {
+        let (can_st, _) = rec_server.request(
+            "POST",
+            &format!("/v1/sessions/{rec_sid}/cancel"),
+            Some(&rec_server.token),
+            Some(&serde_json::json!({
+                "expected_session_revision": s_rev,
+                "expected_turn_revision": t_rev
+            })),
+            &[],
+        );
+        if can_st == 200 {
+            cancelled_ok = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        cancelled_ok,
+        "cancel never accepted against active started tool"
+    );
+    let rec_interrupted = wait_session_lifecycle(&rec_server, rec_sid, "interrupted");
+    let ack_rev = rec_interrupted["snapshot"]["revision"].as_u64().unwrap();
+
+    // Switch model AND send follow-up directly on the `interrupted` session (no reconcile step needed)!
+    let (sw_st, sw_body) = rec_server.request(
+        "POST",
+        &format!("/v1/sessions/{rec_sid}/model"),
+        Some(&rec_server.token),
+        Some(&serde_json::json!({
+            "binding": rec_alt,
+            "expected_session_revision": ack_rev
+        })),
+        &[],
+    );
+    assert_eq!(sw_st, 200, "model switch after cancel failed: {sw_body}");
+    let switched_rev = sw_body["snapshot"]["revision"].as_u64().unwrap();
+
+    let f3_cmd = "01900000-0000-7000-8000-000000009f33";
+    let (f3_st, f3_body) = rec_server.request(
+        "POST",
+        &format!("/v1/sessions/{rec_sid}/follow-up"),
+        Some(&rec_server.token),
+        Some(&serde_json::json!({
+            "command_id": f3_cmd,
+            "prompt": "发生了什么错误？",
+            "expected_session_revision": switched_rev
+        })),
+        &[("Idempotency-Key", f3_cmd)],
+    );
+    assert_eq!(f3_st, 202, "follow-up after cancel failed: {f3_body}");
+    let rec_done = wait_session_lifecycle(&rec_server, rec_sid, "ready");
+    assert_eq!(rec_done["snapshot"]["binding"]["model"], "alt");
+
+    // Verify manual `/compact` on this short 2-turn session (`< 2KB` on `alt` `16,000`-token / 64KB window!)
+    // compacts instead of refusing with `nothing_to_compress`!
+    let (sc1_st, sc1_body) = rec_server.request(
+        "POST",
+        &format!("/v1/sessions/{rec_sid}/compact"),
+        Some(&rec_server.token),
+        Some(&serde_json::json!({})),
+        &[],
+    );
+    assert_eq!(sc1_st, 200, "{sc1_body}");
+    assert_eq!(sc1_body["state"]["compacted"]["tier"], "elided");
+    let (sc2_st, sc2_body) = rec_server.request(
+        "POST",
+        &format!("/v1/sessions/{rec_sid}/compact"),
+        Some(&rec_server.token),
+        Some(&serde_json::json!({})),
+        &[],
+    );
+    assert_eq!(sc2_st, 200, "{sc2_body}");
+    assert_eq!(sc2_body["state"]["compacted"]["tier"], "summarized");
+    let max_seq = sc2_body["snapshot"]["sequence"].as_u64().unwrap();
+
+    // Verify reverse transcript pagination endpoint `GET /v1/sessions/{sid}/transcript?before=<max_seq>&limit=2`.
+    let (pg_st, pg_body) = rec_server.request(
+        "GET",
+        &format!("/v1/sessions/{rec_sid}/transcript?before={max_seq}&limit=2"),
+        Some(&rec_server.token),
+        None,
+        &[],
+    );
+    assert_eq!(pg_st, 200, "{pg_body}");
+    assert_eq!(pg_body["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(pg_body["has_more"].as_bool(), Some(true));
+    rec_provider.assert_consumed();
+}

@@ -9,10 +9,19 @@ use crate::{
         ArgumentPolicy, BUILTINS, BuiltinCommand, CommandAvailability, CommandContext,
         CommandDescriptor, SlashResolution, command_availability, resolve_slash, slash_suggestions,
     },
+    theme::{Theme, glyph},
+    ui::{
+        ActionState, ActionVariant, BreadcrumbBar, CodeReader, Composer, ComposerState, DiffReader,
+        DiffStat, DisclosureRow, EmptyState, FilterInput, FloatTray, HeaderBar, KeyAction,
+        LineSelection, ListRow, LogReader, MarkdownProse, QueueBar, SafetyKind, SafetyTray,
+        SafetyTrayLayout, SectionLabel, Segmented, SplitMode, SplitShell, StatusSignal, StepRow,
+        StepState, SurfaceBlock, TabHitboxes, TabItem as UiTabItem, TabStrip, TreeRow, WhisperBar,
+        pulse_wave_spans,
+    },
     widgets::{
-        TabBarHitboxes, TabItem, ViewerGitStatus, WorkspaceViewerProjection, WorkspaceViewerUpdate,
-        clean_tool_label_and_summary, palette, render_code_well, render_diff_well,
-        render_markdown_lines, render_tab_bar, summarize_tool_cluster, word_wrap,
+        ViewerDiffLine, ViewerDiffLineKind, ViewerFileDiff, ViewerGitStatus,
+        WorkspaceViewerProjection, WorkspaceViewerUpdate, clean_tool_label_and_summary,
+        summarize_tool_cluster, word_wrap,
     },
 };
 use crossterm::event::{
@@ -30,20 +39,18 @@ use latte_core::{SessionEvent, SessionEventEnvelope};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
-    buffer::CellWidth,
-    layout::{Constraint, Layout, Rect},
+    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    widgets::Paragraph,
 };
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::BTreeSet,
     io::{self, IsTerminal},
     sync::mpsc::Receiver,
     time::{Duration, Instant},
 };
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 const CTRL_C_EXIT_WINDOW: Duration = Duration::from_secs(2);
 const CTRL_C_DUPLICATE_WINDOW: Duration = Duration::from_millis(120);
@@ -164,12 +171,23 @@ pub enum SessionUiInput {
     /// Read-only workspace file tree, syntax-highlighted preview, or Git diff
     /// pushed asynchronously from the background `latte-lens` worker.
     ViewerUpdate(Box<WorkspaceViewerUpdate>),
+    /// One older page of transcript entries fetched for upward pagination.
+    OlderTranscriptLoaded {
+        session_id: SessionId,
+        before_sequence: u64,
+        page: Box<latte_core::TranscriptPage>,
+    },
+    OlderTranscriptError {
+        session_id: SessionId,
+        before_sequence: u64,
+        error: String,
+    },
 }
 
 /// Runtime completion delivered back to the terminal adapter. Submission
 /// feedback carries the reducer-issued identity so an old async failure can
 /// never restore a newer prompt.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SessionUiFeedback {
     SubmissionAssigned {
         submission_id: u64,
@@ -210,6 +228,11 @@ pub enum SessionUiFeedback {
     Compaction(Result<String, String>),
     SessionManagement(Result<SessionManagementOutcome, String>),
     ViewerUpdate(Box<WorkspaceViewerUpdate>),
+    OlderTranscript {
+        session_id: SessionId,
+        before_sequence: u64,
+        result: Result<latte_core::TranscriptPage, String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -310,6 +333,19 @@ impl SessionUiFeedback {
     #[must_use]
     pub fn viewer_update(update: WorkspaceViewerUpdate) -> Self {
         Self::ViewerUpdate(Box::new(update))
+    }
+
+    #[must_use]
+    pub fn older_transcript(
+        session_id: SessionId,
+        before_sequence: u64,
+        result: Result<latte_core::TranscriptPage, String>,
+    ) -> Self {
+        Self::OlderTranscript {
+            session_id,
+            before_sequence,
+            result,
+        }
     }
 }
 
@@ -425,6 +461,12 @@ pub enum SessionUiAction {
         request_id: u64,
         path: String,
     },
+    /// Request an older page of transcript entries (`seq < before_sequence`)
+    /// when the user scrolls to the top of a bounded 500-card transcript view.
+    LoadOlderTranscript {
+        session_id: SessionId,
+        before_sequence: u64,
+    },
     Quit,
 }
 
@@ -515,43 +557,66 @@ struct ModelPickerState {
 /// Alias for [`latte_core::PermissionMode`] kept on the TUI session surface.
 pub type SessionPermissionMode = latte_core::PermissionMode;
 
-/// Active tab inside the right-hand workspace pane.
+/// Active tab inside the right-hand workspace pane (`Changes` + `Checks` | `Files`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RightPaneTab {
     #[default]
-    Overview,
+    Changes,
     Files,
-    Diff,
 }
 
 impl RightPaneTab {
-    const ALL: [Self; 3] = [Self::Overview, Self::Files, Self::Diff];
+    const ALL: [Self; 2] = [Self::Changes, Self::Files];
 
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::Overview => Self::Files,
-            Self::Files => Self::Diff,
-            Self::Diff => Self::Overview,
+            Self::Changes => Self::Files,
+            Self::Files => Self::Changes,
         }
     }
 
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Overview => "Overview",
+            Self::Changes => "Changes",
             Self::Files => "Files",
-            Self::Diff => "Diff",
         }
     }
 }
 
-/// The composer is the default and owns every printable character. Transcript
-/// shortcuts are reachable only after an explicit mode switch.
+/// View mode inside the drilled-down Right File Reader (`[Diff] File` `Segmented`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileReaderMode {
+    #[default]
+    Diff,
+    Source,
+}
+
+/// Active drilled-down reader target inside the Right Workspace Pane.
+///
+/// When `None`, the Right Pane renders as a slim `~30%` Index Rail (`Changes` +
+/// `Checks` or `Files` tree). When `Some`, [`SplitMode::Elastic`] widens the
+/// Right Pane to `~54%` for full-height single-scroll inspection (`DESIGN.md` §2.1 & §3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RightReaderTarget {
+    File {
+        path: String,
+        origin: RightPaneTab,
+        mode: FileReaderMode,
+    },
+    Check {
+        index: usize,
+    },
+}
+
+/// Keyboard focus target across the Pair Workbench (`Ctrl+]` toggles
+/// `Composer ⇄ RightPane`; `Esc` or `/navigation` reaches transcript steps).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SessionFocus {
     #[default]
     Composer,
+    RightPane,
     Navigation,
 }
 
@@ -567,6 +632,25 @@ enum SlashPopupState {
     #[default]
     Eligible,
     Dismissed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScreenTextSelection {
+    bounds: Rect,
+    anchor: (u16, u16),
+    active: (u16, u16),
+    dragging: bool,
+}
+
+impl ScreenTextSelection {
+    #[must_use]
+    fn ordered_endpoints(self) -> ((u16, u16), (u16, u16)) {
+        if (self.anchor.1, self.anchor.0) <= (self.active.1, self.active.0) {
+            (self.anchor, self.active)
+        } else {
+            (self.active, self.anchor)
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -617,19 +701,27 @@ pub struct SessionUiModel {
     /// invocation, or manual compaction feedback.
     pub command_notice: Option<String>,
     pub help: bool,
-    /// Explicit command palette opened by Ctrl+P. Keeping this as local UI
-    /// state means no palette command can bypass the typed runtime boundary.
+    ///Explicit command palette opened by `Ctrl+P` inside `FloatTray`.
     pub command_palette: bool,
     pub command_index: usize,
+    command_query: String,
+    command_filter_active: bool,
     slash_index: usize,
     slash_popup_state: SlashPopupState,
+    file_mention_index: usize,
+    file_mention_dismissed: Option<String>,
     pub session_picker: bool,
     pub session_index: usize,
+    session_query: String,
+    session_filter_active: bool,
     model_picker: Option<ModelPickerState>,
     pub pending_model_selection: Option<(String, String)>,
     pub focus: SessionFocus,
     pub navigation_index: usize,
     pub expanded_actions: BTreeSet<String>,
+    /// Per-block disclosure toggle overrides for durable and live thinking blocks
+    /// (inverted against `tools_expanded` for durable blocks, and collapsed-override for `"thinking:live"`).
+    pub toggled_thinking: BTreeSet<String>,
     pub size: (u16, u16),
     /// At most one local queued composer submission, dispatched only after a
     /// freshly loaded completed/ready snapshot.
@@ -667,6 +759,10 @@ pub struct SessionUiModel {
     /// terminal input, so this barrier prevents an already-buffered `d` or
     /// Ctrl+A from resolving a request the user has never seen.
     rendered_permission_request: Option<(SessionId, String)>,
+    /// Optional keyboard/mouse selection across the 3 `Permission required` actions
+    /// (`0 = Allow once`, `1 = Auto-edit/Full-auto`, `2 = Deny`). Starts as `None`
+    /// on every new request so `Enter` never implicitly approves permission.
+    permission_focus: Option<usize>,
     input_target: Option<(SessionId, String)>,
     submission_refresh: SubmissionRefreshState,
     /// Secret-safe presentation copy for a correlated failure before the
@@ -696,40 +792,65 @@ pub struct SessionUiModel {
     /// selected one; refreshes piggyback on authoritative snapshot reloads, so
     /// it is display-only and never an authority source.
     pub context_usage: Option<(SessionId, ContextUsage)>,
-    /// Whether the right tabbed workspace pane (`Overview` / `Files` / `Diff`)
-    /// is visible on wide viewports (`width >= 104 && height >= 12`).
+    /// Resolved host-adaptive theme (`Dark`/`Light` × `TrueColor`/`Ansi256`/`Ansi16`/`None`).
+    pub theme: Theme,
+    /// Whether terminal UI mouse capture is active (`Ctrl+Y` runtime toggle).
+    pub mouse_capture_enabled: bool,
+    /// Whether the right workspace pane (`Changes` | `Files`) is open on wide
+    /// viewports (`width >= 104 && height >= 12`).
     pub right_pane_open: bool,
     /// Active tab inside the right workspace pane.
     pub right_pane_tab: RightPaneTab,
+    /// When `true`, pins the dual-pane split at `50% / 50%` (`Ctrl+\` or `z`);
+    /// when `false` (default), uses [`SplitMode::Elastic`] (`30%` Index Rail ⇄ `54%` Reader).
+    pub right_pane_pinned: bool,
     /// Optional user-resized width for the right workspace pane (`Ctrl+Left` /
-    /// `Ctrl+Right` or dragging the vertical divider). When `None`, the pane
-    /// auto-sizes to its active tab (compact for `Overview`, wider for code
-    /// preview and `Diff`).
+    /// `Ctrl+Right` or dragging the vertical divider).
     pub right_pane_width: Option<u16>,
-    /// Whether inline tool metadata and result wells are expanded in the
-    /// transcript (`Ctrl+O`).
+    /// Whether inline tool trajectories are globally expanded (`Ctrl+O`).
     pub tools_expanded: bool,
     /// Pure read-only workspace projection fed asynchronously by `latte-lens`.
     pub viewer: WorkspaceViewerProjection,
+    /// Active drilled-down reader target (`None` = `30%` Index Rail).
+    pub viewer_reader: Option<RightReaderTarget>,
+    /// Selected line/range inside `CodeReader` or `DiffReader` for `@path:line` citation.
+    pub viewer_line_selection: Option<LineSelection>,
     /// Currently selected relative file path for preview or diff inspection.
     pub viewer_selected_file: Option<String>,
     /// Selected row index inside the `Files` tree list.
     pub viewer_tree_index: usize,
-    /// When `true`, the `Files` tab displays the syntax-highlighted code
-    /// preview well instead of the file tree.
+    /// Synchronized flag indicating whether `CodeReader` source preview is open.
     pub viewer_files_in_preview: bool,
-    /// Selected index inside the `Diff` changed-files list.
+    /// Selected row index inside the `Changes` (+ `Checks`) rail list.
     pub viewer_diff_index: usize,
-    /// Vertical scroll offset inside the right workspace pane (`Files` / `Diff`).
+    /// Vertical scroll offset inside the right workspace pane.
     pub viewer_v_scroll: u16,
-    /// Horizontal pan offset inside code preview and diff wells.
+    /// Horizontal pan offset inside code, diff, and log readers.
     pub viewer_h_scroll: u16,
-    /// Active mouse drag state for the 1px vertical pane divider.
+    /// Set to `true` when the user manually navigates the Right Pane during an
+    /// active turn, pausing automatic Live Agent Follow until the next turn.
+    viewer_manual_override: bool,
+    /// Active mouse drag state for the `1ch` vertical pane divider.
     dragging_split: bool,
+    /// Active mouse drag text-selection region inside the transcript or reader pane.
+    text_selection: Option<ScreenTextSelection>,
+    /// Text queued by `reduce_mouse` on drag-release for clipboard + OSC 52 copy.
+    pub(crate) pending_clipboard_text: Option<String>,
+    /// Monotonic animation frame counter advanced by [`SessionUiInput::Tick`]
+    /// strictly while an active turn, submission, or compaction is running.
+    pub anim_frame: u64,
+    /// Wall-clock start of the currently running turn/submission for live elapsed badges.
+    active_turn_started_at: Option<(Option<TurnId>, Instant)>,
+    /// In-flight `(session_id, before_sequence)` upward transcript pagination request.
+    loading_older_transcript: Option<(SessionId, u64)>,
+    /// Sessions whose durable upward transcript history has been paged all the way to the beginning.
+    older_transcript_exhausted: BTreeSet<SessionId>,
 }
 
 impl Default for SessionUiModel {
     fn default() -> Self {
+        let mouse_capture_enabled =
+            !crate::mouse_capture_opted_out(std::env::var_os("LATTE_TUI_MOUSE_CAPTURE").as_deref());
         Self {
             startup: None,
             sessions: Vec::new(),
@@ -757,15 +878,22 @@ impl Default for SessionUiModel {
             help: false,
             command_palette: false,
             command_index: 0,
+            command_query: String::new(),
+            command_filter_active: false,
             slash_index: 0,
             slash_popup_state: SlashPopupState::Eligible,
+            file_mention_index: 0,
+            file_mention_dismissed: None,
             session_picker: false,
             session_index: 0,
+            session_query: String::new(),
+            session_filter_active: false,
             model_picker: None,
             pending_model_selection: None,
             focus: SessionFocus::Composer,
             navigation_index: 0,
             expanded_actions: BTreeSet::new(),
+            toggled_thinking: BTreeSet::new(),
             size: (80, 24),
             #[cfg(test)]
             queued_follow_up: None,
@@ -778,6 +906,7 @@ impl Default for SessionUiModel {
             pending_model_switch: None,
             pending_compaction: None,
             rendered_permission_request: None,
+            permission_focus: None,
             input_target: None,
             submission_refresh: SubmissionRefreshState::default(),
             submission_error: None,
@@ -789,18 +918,30 @@ impl Default for SessionUiModel {
             ctrl_c_exit_armed_until: None,
             ctrl_c_last_observed_at: None,
             context_usage: None,
+            theme: Theme::default(),
+            mouse_capture_enabled,
             right_pane_open: true,
-            right_pane_tab: RightPaneTab::Overview,
+            right_pane_tab: RightPaneTab::Changes,
+            right_pane_pinned: false,
             right_pane_width: None,
             tools_expanded: false,
             viewer: WorkspaceViewerProjection::default(),
+            viewer_reader: None,
+            viewer_line_selection: None,
             viewer_selected_file: None,
             viewer_tree_index: 0,
             viewer_files_in_preview: false,
             viewer_diff_index: 0,
             viewer_v_scroll: 0,
             viewer_h_scroll: 0,
+            viewer_manual_override: false,
             dragging_split: false,
+            text_selection: None,
+            pending_clipboard_text: None,
+            anim_frame: 0,
+            active_turn_started_at: None,
+            loading_older_transcript: None,
+            older_transcript_exhausted: BTreeSet::new(),
         }
     }
 }
@@ -850,13 +991,17 @@ impl SessionUiModel {
     }
 
     fn mark_selected_permission_rendered(&mut self) {
-        self.rendered_permission_request = self.selected_session().and_then(|session| {
+        let next = self.selected_session().and_then(|session| {
             let SessionPendingRequest::Permission { request_id, .. } = session.pending.as_ref()?
             else {
                 return None;
             };
             Some((session.session_id, request_id.clone()))
         });
+        if self.rendered_permission_request != next {
+            self.permission_focus = None;
+            self.rendered_permission_request = next;
+        }
     }
 
     fn permission_was_rendered(&self, session_id: SessionId, request_id: &str) -> bool {
@@ -868,14 +1013,21 @@ impl SessionUiModel {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionUiAction> {
+    let actions = reduce_inner(model, input);
+    sync_active_timer(model);
+    actions
+}
+
+#[allow(clippy::too_many_lines)]
+fn reduce_inner(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionUiAction> {
     match input {
         SessionUiInput::Resize(width, height) => model.size = (width, height),
         SessionUiInput::FrameRendered => model.mark_selected_permission_rendered(),
         SessionUiInput::Connected => {
             model.connection = ConnectionState::Connected;
             model.progress.clear();
+            model.toggled_thinking.remove("thinking:live");
             model.status = "Connected".into();
         }
         SessionUiInput::Disconnected => {
@@ -886,11 +1038,13 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
         SessionUiInput::Lagged => {
             model.connection = ConnectionState::SnapshotRequired;
             model.progress.clear();
+            model.toggled_thinking.remove("thinking:live");
             model.status = "Event gap: reloading transcript snapshot".into();
             return vec![SessionUiAction::RefreshSnapshots];
         }
-        SessionUiInput::Snapshot(sessions) => {
+        SessionUiInput::Snapshot(mut sessions) => {
             let selected_id = model.selected_session().map(|session| session.session_id);
+            preserve_loaded_older_transcript_prefixes(&model.sessions, &mut sessions);
             model.sessions = sessions;
             if model.active_session == Some(ActiveSession::SessionDraft)
                 && let Some(pending) = model.pending_submission.as_ref()
@@ -922,6 +1076,7 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             );
             model.connection = ConnectionState::Connected;
             model.progress.clear();
+            model.toggled_thinking.remove("thinking:live");
             model.status = "Transcript synchronized".into();
             if model
                 .selected_session()
@@ -1001,14 +1156,18 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             }
         }
         SessionUiInput::SessionCatalog(sessions) => {
+            model.connection = ConnectionState::Connected;
             model.session_catalog = sessions;
             model.session_index = model
                 .session_index
                 .min(model.session_catalog.len().saturating_sub(1));
         }
         SessionUiInput::SessionCatalogReady { sessions, query } => {
+            model.connection = ConnectionState::Connected;
             model.session_catalog = sessions;
             model.session_index = 0;
+            model.session_query.clear();
+            model.session_filter_active = false;
             let Some(query) = query.filter(|query| !query.is_empty()) else {
                 model.session_picker = true;
                 model.status = if model.session_catalog.is_empty() {
@@ -1042,17 +1201,24 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
             };
         }
         SessionUiInput::SessionOpened(snapshot) => {
-            let snapshot = *snapshot;
+            let mut snapshot = *snapshot;
             let session_id = snapshot.session_id;
             let same_session = model
                 .selected_session()
                 .is_some_and(|current| current.session_id == session_id);
-            if !same_session {
+            if same_session {
+                let mut wrapped = vec![snapshot];
+                preserve_loaded_older_transcript_prefixes(&model.sessions, &mut wrapped);
+                snapshot = wrapped.remove(0);
+            } else {
+                model.loading_older_transcript = None;
+                model.older_transcript_exhausted.remove(&session_id);
                 model.command_notice = None;
                 model.command_palette = false;
                 model.help = false;
                 model.uncertain_queue_retry = None;
             }
+            model.connection = ConnectionState::Connected;
             model.sessions = vec![snapshot];
             model.selected = 0;
             model.active_session = Some(ActiveSession::Existing(session_id));
@@ -1071,6 +1237,7 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                 model.command_notice = None;
             }
             model.progress.clear();
+            model.toggled_thinking.remove("thinking:live");
             model.scroll = 0;
             model.status = format!("Resumed session {session_id}");
             model.reconciliation_hint = model.selected_session().and_then(|session| {
@@ -1543,9 +1710,72 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
         }
         SessionUiInput::Key(key) => return reduce_key(model, key),
         SessionUiInput::Mouse(mouse) => return reduce_mouse(model, mouse),
-        SessionUiInput::Paste(value) => reduce_paste(model, &value),
+        SessionUiInput::Paste(value) => return reduce_paste(model, &value),
+        SessionUiInput::OlderTranscriptLoaded {
+            session_id,
+            before_sequence,
+            page,
+        } => {
+            if model.loading_older_transcript == Some((session_id, before_sequence)) {
+                model.loading_older_transcript = None;
+            }
+            if let Some(session) = model
+                .sessions
+                .iter_mut()
+                .find(|session| session.session_id == session_id)
+            {
+                let oldest = session
+                    .transcript
+                    .entries
+                    .first()
+                    .map_or(u64::MAX, |entry| entry.sequence);
+                let mut prepended: Vec<TranscriptEntry> = page
+                    .entries
+                    .into_iter()
+                    .filter(|entry| entry.sequence < oldest)
+                    .collect();
+                prepended.sort_by_key(|entry| entry.sequence);
+                prepended.dedup_by_key(|entry| entry.sequence);
+                let added = prepended.len();
+                if added > 0 {
+                    prepended.append(&mut session.transcript.entries);
+                    session.transcript.entries = prepended;
+                }
+                session.transcript.has_more = page.has_more;
+                let reached_start = !page.has_more
+                    || session
+                        .transcript
+                        .entries
+                        .first()
+                        .is_none_or(|entry| entry.sequence <= 1);
+                if reached_start {
+                    model.older_transcript_exhausted.insert(session_id);
+                } else {
+                    model.older_transcript_exhausted.remove(&session_id);
+                }
+                model.status = if added > 0 {
+                    format!("Loaded {added} earlier transcript cards")
+                } else {
+                    "Reached beginning of transcript".into()
+                };
+            }
+        }
+        SessionUiInput::OlderTranscriptError {
+            session_id,
+            before_sequence,
+            error,
+        } => {
+            if model.loading_older_transcript == Some((session_id, before_sequence)) {
+                model.loading_older_transcript = None;
+            }
+            model.status = format!("Could not load earlier transcript cards: {error}");
+        }
         SessionUiInput::ViewerUpdate(update) => {
             let is_snapshot = matches!(*update, WorkspaceViewerUpdate::Snapshot { .. });
+            let is_file_payload = matches!(
+                *update,
+                WorkspaceViewerUpdate::FilePreview { .. } | WorkspaceViewerUpdate::FileDiff { .. }
+            );
             if !model.viewer.apply(*update) {
                 return Vec::new();
             }
@@ -1556,45 +1786,299 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
                     .viewer_tree_index
                     .min(model.viewer.tree.len().saturating_sub(1));
             }
-            let diff_paths = merged_changed_files(model);
-            if diff_paths.is_empty() {
+            let total_changes_items =
+                merged_changed_files(model).len() + session_check_items(model).len();
+            if total_changes_items == 0 {
                 model.viewer_diff_index = 0;
             } else {
                 model.viewer_diff_index = model
                     .viewer_diff_index
-                    .min(diff_paths.len().saturating_sub(1));
+                    .min(total_changes_items.saturating_sub(1));
             }
-            if is_snapshot {
-                if model.right_pane_tab == RightPaneTab::Diff
-                    && model.viewer.active_diff.is_none()
-                    && model.viewer.diff_error.is_none()
-                    && let Some((target, _, _)) = diff_paths.get(model.viewer_diff_index)
-                {
-                    let target = target.clone();
-                    model.viewer_selected_file = Some(target.clone());
-                    let request_id = model.viewer.begin_diff();
-                    return vec![SessionUiAction::ViewerLoadDiff {
-                        request_id,
-                        path: target,
-                    }];
-                }
-                if model.right_pane_tab == RightPaneTab::Files
-                    && model.viewer_files_in_preview
-                    && model.viewer.active_preview.is_none()
-                    && model.viewer.preview_error.is_none()
-                    && let Some(target) = model.viewer_selected_file.clone()
-                {
-                    let request_id = model.viewer.begin_preview();
-                    return vec![SessionUiAction::ViewerLoadPreview {
-                        request_id,
-                        path: target,
-                    }];
+            if is_file_payload && model.viewer_line_selection.is_none() {
+                model.viewer_line_selection = Some(LineSelection::single(0));
+            }
+            if is_snapshot
+                && let Some(RightReaderTarget::File { path, mode, .. }) =
+                    model.viewer_reader.clone()
+            {
+                match mode {
+                    FileReaderMode::Diff
+                        if model.viewer.active_diff.is_none()
+                            && model.viewer.diff_error.is_none() =>
+                    {
+                        let request_id = model.viewer.begin_diff();
+                        return vec![SessionUiAction::ViewerLoadDiff { request_id, path }];
+                    }
+                    FileReaderMode::Source
+                        if model.viewer.active_preview.is_none()
+                            && model.viewer.preview_error.is_none() =>
+                    {
+                        let request_id = model.viewer.begin_preview();
+                        return vec![SessionUiAction::ViewerLoadPreview { request_id, path }];
+                    }
+                    FileReaderMode::Diff | FileReaderMode::Source => {}
                 }
             }
         }
-        SessionUiInput::Tick => {}
+        SessionUiInput::Tick => {
+            model.anim_frame = model.anim_frame.wrapping_add(1);
+        }
     }
     Vec::new()
+}
+
+const ANIM_TICK_INTERVAL: Duration = Duration::from_millis(180);
+
+fn is_model_actively_working(model: &SessionUiModel) -> bool {
+    model.connection == ConnectionState::Connected
+        && (model.pending_compaction.is_some()
+            || (model.pending_submission.is_some() && model.queued_submission.is_none())
+            || model
+                .selected_session()
+                .is_some_and(|s| s.lifecycle == SessionLifecycle::Running))
+}
+
+fn sync_active_timer(model: &mut SessionUiModel) {
+    if !is_model_actively_working(model) {
+        model.active_turn_started_at = None;
+        return;
+    }
+    let current_turn = model.selected_session().and_then(|s| s.active_turn_id);
+    match model.active_turn_started_at {
+        None => {
+            model.active_turn_started_at = Some((current_turn, Instant::now()));
+        }
+        Some((None, started)) if current_turn.is_some() => {
+            model.active_turn_started_at = Some((current_turn, started));
+        }
+        Some((Some(prev_turn), _)) if current_turn.is_some() && current_turn != Some(prev_turn) => {
+            model.active_turn_started_at = Some((current_turn, Instant::now()));
+        }
+        Some(_) => {}
+    }
+}
+
+fn format_elapsed_compact(elapsed: Duration) -> Option<String> {
+    let secs = elapsed.as_secs();
+    if secs == 0 {
+        None
+    } else if secs < 60 {
+        Some(format!("{secs}s"))
+    } else {
+        Some(format!("{}m {:02}s", secs / 60, secs % 60))
+    }
+}
+
+fn active_elapsed_badge(model: &SessionUiModel) -> Option<String> {
+    model
+        .active_turn_started_at
+        .and_then(|(_, started)| format_elapsed_compact(started.elapsed()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkingStatusKind {
+    WavePulse,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkingStatusLine {
+    kind: WorkingStatusKind,
+    label: String,
+}
+
+impl WorkingStatusLine {
+    fn wave(label: impl Into<String>) -> Self {
+        Self {
+            kind: WorkingStatusKind::WavePulse,
+            label: label.into(),
+        }
+    }
+
+    fn unknown(label: impl Into<String>) -> Self {
+        Self {
+            kind: WorkingStatusKind::Unknown,
+            label: label.into(),
+        }
+    }
+}
+
+fn running_tool_phase_label(tool_name: &str) -> &'static str {
+    match tool_name {
+        "read_file" | "Read" => "Reading file…",
+        "read_project_manifest" => "Reading project manifest…",
+        "list_directory" | "List" => "Exploring files…",
+        "search" | "search_files" | "grep" | "Grep" | "Glob" | "glob" => "Searching workspace…",
+        "process" | "Bash" | "bash" => "Running command…",
+        "edit_file" | "Edit" => "Editing file…",
+        "write_file" | "Write" => "Writing file…",
+        "git_diff" => "Inspecting Git diff…",
+        _ => "Executing tool…",
+    }
+}
+
+/// Derives the live active-turn status line from reported session & progress state
+/// (aligned with Continue's `executionStatus.ts` — silence is never misreported as thinking,
+/// and disconnection downgrades to `Unknown`).
+fn derive_working_status(model: &SessionUiModel) -> Option<WorkingStatusLine> {
+    let running_session = model
+        .selected_session()
+        .filter(|s| s.lifecycle == SessionLifecycle::Running);
+    let is_sending = model.pending_submission.is_some() && model.queued_submission.is_none();
+    if model.pending_compaction.is_none() && running_session.is_none() && !is_sending {
+        return None;
+    }
+    if model.connection != ConnectionState::Connected {
+        return Some(WorkingStatusLine::unknown(
+            "Connection lost · awaiting runtime state",
+        ));
+    }
+    if model.pending_compaction.is_some() {
+        return Some(WorkingStatusLine::wave("Compacting context…"));
+    }
+    if let Some(session) = running_session {
+        if model.command_notice.as_deref() == Some("Cancelling active turn…") {
+            return Some(WorkingStatusLine::wave("Stopping…"));
+        }
+        let active_turn = session.active_turn_id;
+        if model.progress.iter().any(|p| {
+            matches!(
+                p,
+                SessionTransientProgress::AssistantDelta { turn_id, text }
+                    if Some(*turn_id) == active_turn && !text.is_empty()
+            )
+        }) {
+            return Some(WorkingStatusLine::wave("Generating response…"));
+        }
+        if let Some(attempt) = model.progress.iter().find_map(|p| match p {
+            SessionTransientProgress::ProviderAttempt { turn_id, number }
+                if Some(*turn_id) == active_turn && *number >= 2 =>
+            {
+                Some(*number)
+            }
+            _ => None,
+        }) {
+            return Some(WorkingStatusLine::wave(format!(
+                "Retrying response · provider attempt {attempt}…"
+            )));
+        }
+        if model.progress.iter().any(|p| {
+            matches!(
+                p,
+                SessionTransientProgress::ThinkingDelta { turn_id, text }
+                    if Some(*turn_id) == active_turn && !text.is_empty()
+            )
+        }) {
+            return Some(WorkingStatusLine::wave("Thinking…"));
+        }
+        let running_tools: Vec<String> = project_transcript(session)
+            .into_iter()
+            .rev()
+            .find(|g| g.turn_id == active_turn || active_turn.is_none())
+            .into_iter()
+            .flat_map(|g| g.items)
+            .filter_map(|item| match item {
+                PresentationItem::Action {
+                    name,
+                    state: ActivityState::Running,
+                    ..
+                } => Some(name),
+                _ => None,
+            })
+            .collect();
+        let label = match running_tools.as_slice() {
+            [] => "Waiting for response…".into(),
+            [single] => running_tool_phase_label(single).to_owned(),
+            many => format!("Executing {} tools…", many.len()),
+        };
+        return Some(WorkingStatusLine::wave(label));
+    }
+    Some(WorkingStatusLine::wave("Sending prompt…"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckItemStatus {
+    Passed,
+    Failed,
+    Running,
+    Recorded,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionCheckItem {
+    title: String,
+    command: Option<String>,
+    output: String,
+    status: CheckItemStatus,
+}
+
+fn session_check_items(model: &SessionUiModel) -> Vec<SessionCheckItem> {
+    let Some(session) = model.selected_session() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for group in project_transcript(session) {
+        for item in group.items {
+            if let PresentationItem::Action {
+                name,
+                summary,
+                metadata,
+                state,
+                result,
+                ..
+            } = item
+                && name == "process"
+            {
+                let cmd = metadata
+                    .iter()
+                    .find(|(k, _)| k == "Command" || k == "Shell")
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| {
+                        let (_, clean) = clean_tool_label_and_summary(&name, &summary);
+                        (!clean.is_empty()).then_some(clean)
+                    });
+                let title = cmd
+                    .as_deref()
+                    .map_or_else(|| "process".into(), |c| format!("$ {c}"));
+                let status = match state {
+                    ActivityState::Succeeded => CheckItemStatus::Passed,
+                    ActivityState::Failed => CheckItemStatus::Failed,
+                    ActivityState::Running | ActivityState::Waiting => CheckItemStatus::Running,
+                    ActivityState::Recorded => CheckItemStatus::Recorded,
+                };
+                let output = result
+                    .as_ref()
+                    .map_or_else(|| summary.clone(), |r| r.text.clone());
+                out.push(SessionCheckItem {
+                    title,
+                    command: cmd,
+                    output,
+                    status,
+                });
+            }
+        }
+    }
+    let (_, evidence_list) = session_handoff_summary(session);
+    for ev in &evidence_list {
+        let formatted = format_verification_evidence(ev);
+        let status = match ev.status {
+            latte_core::VerificationStatus::Passed => CheckItemStatus::Passed,
+            latte_core::VerificationStatus::Failed => CheckItemStatus::Failed,
+            latte_core::VerificationStatus::NotRun => CheckItemStatus::Recorded,
+        };
+        out.push(SessionCheckItem {
+            title: formatted.clone(),
+            command: Some(ev.name.clone()),
+            output: if ev.summary.trim().is_empty() {
+                formatted
+            } else {
+                ev.summary.clone()
+            },
+            status,
+        });
+    }
+    out
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1602,8 +2086,17 @@ fn reduce_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<SessionUiAction>
     reduce_key_at(model, key, Instant::now())
 }
 
+fn close_right_reader(model: &mut SessionUiModel) {
+    model.viewer_reader = None;
+    model.viewer_files_in_preview = false;
+    model.viewer_line_selection = None;
+    model.viewer_v_scroll = 0;
+    model.viewer_h_scroll = 0;
+}
+
 fn switch_right_pane_tab(model: &mut SessionUiModel, tab: RightPaneTab) -> Vec<SessionUiAction> {
     model.right_pane_open = true;
+    close_right_reader(model);
     model.right_pane_tab = tab;
     model.viewer_v_scroll = 0;
     model.viewer_h_scroll = 0;
@@ -1612,70 +2105,263 @@ fn switch_right_pane_tab(model: &mut SessionUiModel, tab: RightPaneTab) -> Vec<S
         let request_id = model.viewer.begin_refresh();
         actions.push(SessionUiAction::ViewerRefresh { request_id });
     }
-    if tab == RightPaneTab::Diff {
-        let changed = merged_changed_files(model);
-        if let Some((path, _, _)) = changed
-            .get(model.viewer_diff_index)
-            .or_else(|| changed.first())
-        {
-            let needs_load = model
-                .viewer
-                .active_diff
-                .as_ref()
-                .is_none_or(|diff| diff.path != *path);
-            model.viewer_selected_file = Some(path.clone());
-            if needs_load {
-                let request_id = model.viewer.begin_diff();
-                actions.push(SessionUiAction::ViewerLoadDiff {
-                    request_id,
-                    path: path.clone(),
-                });
-            }
-        }
+    actions
+}
+
+fn open_file_in_preview_from(
+    model: &mut SessionUiModel,
+    path: String,
+    origin: RightPaneTab,
+) -> Vec<SessionUiAction> {
+    model.right_pane_open = true;
+    model.right_pane_tab = origin;
+    model.viewer_files_in_preview = true;
+    model.viewer_reader = Some(RightReaderTarget::File {
+        path: path.clone(),
+        origin,
+        mode: FileReaderMode::Source,
+    });
+    model.viewer_selected_file = Some(path.clone());
+    model.viewer_line_selection = Some(LineSelection::single(0));
+    model.viewer_v_scroll = 0;
+    model.viewer_h_scroll = 0;
+    let mut actions = Vec::new();
+    if !model.viewer.initialized {
+        let refresh_id = model.viewer.begin_refresh();
+        actions.push(SessionUiAction::ViewerRefresh {
+            request_id: refresh_id,
+        });
     }
+    let request_id = model.viewer.begin_preview();
+    actions.push(SessionUiAction::ViewerLoadPreview { request_id, path });
     actions
 }
 
 fn open_file_in_preview(model: &mut SessionUiModel, path: String) -> Vec<SessionUiAction> {
-    model.right_pane_open = true;
-    model.right_pane_tab = RightPaneTab::Files;
-    model.viewer_files_in_preview = true;
-    model.viewer_selected_file = Some(path.clone());
-    model.viewer_v_scroll = 0;
-    model.viewer_h_scroll = 0;
-    let request_id = model.viewer.begin_preview();
-    vec![SessionUiAction::ViewerLoadPreview { request_id, path }]
+    open_file_in_preview_from(model, path, RightPaneTab::Files)
 }
 
-fn open_file_in_diff(model: &mut SessionUiModel, path: String) -> Vec<SessionUiAction> {
+fn open_file_in_diff_from(
+    model: &mut SessionUiModel,
+    path: String,
+    origin: RightPaneTab,
+) -> Vec<SessionUiAction> {
     model.right_pane_open = true;
-    model.right_pane_tab = RightPaneTab::Diff;
+    model.right_pane_tab = origin;
+    model.viewer_files_in_preview = false;
+    model.viewer_reader = Some(RightReaderTarget::File {
+        path: path.clone(),
+        origin,
+        mode: FileReaderMode::Diff,
+    });
     model.viewer_selected_file = Some(path.clone());
+    model.viewer_line_selection = Some(LineSelection::single(0));
     model.viewer_v_scroll = 0;
     model.viewer_h_scroll = 0;
     let changed = merged_changed_files(model);
     if let Some(idx) = changed.iter().position(|(p, _, _)| p == &path) {
         model.viewer_diff_index = idx;
     }
+    let mut actions = Vec::new();
+    if !model.viewer.initialized {
+        let refresh_id = model.viewer.begin_refresh();
+        actions.push(SessionUiAction::ViewerRefresh {
+            request_id: refresh_id,
+        });
+    }
     let request_id = model.viewer.begin_diff();
-    vec![SessionUiAction::ViewerLoadDiff { request_id, path }]
+    actions.push(SessionUiAction::ViewerLoadDiff { request_id, path });
+    actions
+}
+
+fn open_file_in_diff(model: &mut SessionUiModel, path: String) -> Vec<SessionUiAction> {
+    open_file_in_diff_from(model, path, RightPaneTab::Changes)
+}
+
+fn open_check_in_reader(model: &mut SessionUiModel, check_index: usize) {
+    model.right_pane_open = true;
+    model.right_pane_tab = RightPaneTab::Changes;
+    model.viewer_files_in_preview = false;
+    model.viewer_reader = Some(RightReaderTarget::Check { index: check_index });
+    model.viewer_line_selection = None;
+    model.viewer_v_scroll = 0;
+    model.viewer_h_scroll = 0;
+}
+
+fn step_reader_changed_file(model: &mut SessionUiModel, delta: isize) -> Vec<SessionUiAction> {
+    let changed = merged_changed_files(model);
+    if changed.is_empty() {
+        return Vec::new();
+    }
+    let current = model
+        .viewer_selected_file
+        .as_deref()
+        .and_then(|cur| changed.iter().position(|(p, _, _)| p == cur))
+        .unwrap_or(model.viewer_diff_index.min(changed.len() - 1));
+    let next = if delta < 0 {
+        if current == 0 {
+            changed.len() - 1
+        } else {
+            current - 1
+        }
+    } else {
+        (current + 1) % changed.len()
+    };
+    model.viewer_diff_index = next;
+    let target_path = changed[next].0.clone();
+    match &model.viewer_reader {
+        Some(RightReaderTarget::File {
+            origin,
+            mode: FileReaderMode::Source,
+            ..
+        }) => open_file_in_preview_from(model, target_path, *origin),
+        Some(RightReaderTarget::File { origin, .. }) => {
+            open_file_in_diff_from(model, target_path, *origin)
+        }
+        _ => open_file_in_diff(model, target_path),
+    }
+}
+
+fn active_reader_line_count(model: &SessionUiModel) -> usize {
+    match &model.viewer_reader {
+        Some(RightReaderTarget::File {
+            mode: FileReaderMode::Diff,
+            ..
+        }) => model
+            .viewer
+            .active_diff
+            .as_ref()
+            .map_or(0, |d| d.lines.len()),
+        Some(RightReaderTarget::File {
+            mode: FileReaderMode::Source,
+            ..
+        }) => model
+            .viewer
+            .active_preview
+            .as_ref()
+            .map_or(0, |p| p.lines.len()),
+        Some(RightReaderTarget::Check { index }) => session_check_items(model)
+            .get(*index)
+            .map_or(0, |item| item.output.lines().count() + 1),
+        None => 0,
+    }
+}
+
+fn move_reader_line_selection(model: &mut SessionUiModel, delta: isize, extend: bool) {
+    let count = active_reader_line_count(model);
+    if count == 0 {
+        return;
+    }
+    if matches!(model.viewer_reader, Some(RightReaderTarget::Check { .. })) {
+        if delta < 0 {
+            model.viewer_v_scroll = model
+                .viewer_v_scroll
+                .saturating_sub(u16::try_from(delta.unsigned_abs()).unwrap_or(1));
+        } else {
+            model.viewer_v_scroll = model
+                .viewer_v_scroll
+                .saturating_add(u16::try_from(delta).unwrap_or(1));
+        }
+        return;
+    }
+    let current = model
+        .viewer_line_selection
+        .unwrap_or_else(|| LineSelection::single(usize::from(model.viewer_v_scroll)));
+    let next_active = if delta < 0 {
+        current.active.saturating_sub(delta.unsigned_abs())
+    } else {
+        current
+            .active
+            .saturating_add(usize::try_from(delta).unwrap_or(0))
+            .min(count - 1)
+    };
+    let next = if extend {
+        LineSelection {
+            anchor: current.anchor.min(count - 1),
+            active: next_active,
+        }
+    } else {
+        LineSelection::single(next_active)
+    };
+    model.viewer_line_selection = Some(next);
+    let body_h = usize::from(model.size.1.saturating_sub(3).max(1));
+    let scroll = usize::from(model.viewer_v_scroll);
+    if next_active < scroll {
+        model.viewer_v_scroll = u16::try_from(next_active).unwrap_or(0);
+    } else if next_active >= scroll + body_h {
+        model.viewer_v_scroll =
+            u16::try_from(next_active.saturating_sub(body_h.saturating_sub(1))).unwrap_or(0);
+    }
+}
+
+fn format_active_citation_token(model: &SessionUiModel) -> Option<String> {
+    match &model.viewer_reader {
+        Some(RightReaderTarget::File { path, mode, .. }) => {
+            let line_range = model.viewer_line_selection.and_then(|sel| match mode {
+                FileReaderMode::Source => model
+                    .viewer
+                    .active_preview
+                    .as_ref()
+                    .and_then(|p| sel.preview_line_range(p.lines.len())),
+                FileReaderMode::Diff => model
+                    .viewer
+                    .active_diff
+                    .as_ref()
+                    .and_then(|d| sel.diff_line_range(&d.lines)),
+            });
+            Some(match line_range {
+                Some((start, end)) if start == end => format!("@{path}:{start}"),
+                Some((start, end)) => format!("@{path}:{start}-{end}"),
+                None => format!("@{path}"),
+            })
+        }
+        Some(RightReaderTarget::Check { .. }) => None,
+        None => match model.right_pane_tab {
+            RightPaneTab::Changes => merged_changed_files(model)
+                .get(model.viewer_diff_index)
+                .map(|(path, _, _)| format!("@{path}")),
+            RightPaneTab::Files => model.viewer.tree.get(model.viewer_tree_index).map(|entry| {
+                if entry.is_dir {
+                    format!("@{}/", entry.path)
+                } else {
+                    format!("@{}", entry.path)
+                }
+            }),
+        },
+    }
+}
+
+fn cite_into_composer(model: &mut SessionUiModel) -> bool {
+    let Some(token) = format_active_citation_token(model) else {
+        return false;
+    };
+    let pos = cursor_byte_pos(&model.composer, model.composer_tail_offset);
+    let needs_lead_space = pos > 0
+        && !model.composer[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace);
+    let mut payload = String::with_capacity(token.len() + 2);
+    if needs_lead_space {
+        payload.push(' ');
+    }
+    payload.push_str(&token);
+    payload.push(' ');
+    insert_editor_text_at_cursor(
+        &mut model.composer,
+        &mut model.composer_tail_offset,
+        &payload,
+        16 * 1024,
+    );
+    model.focus = SessionFocus::Composer;
+    model.command_notice = None;
+    model.status = format!("Cited {token} in composer");
+    true
 }
 
 fn right_pane_visible(model: &SessionUiModel) -> bool {
     let area = app_rect(Rect::new(0, 0, model.size.0, model.size.1));
     model.right_pane_open && area.width >= 104 && area.height >= 12
-}
-
-fn diff_selector_window_start(selected: usize, total: usize, window: usize) -> usize {
-    if total <= window || window == 0 {
-        0
-    } else if selected >= window {
-        selected
-            .saturating_sub(window.saturating_sub(1))
-            .min(total.saturating_sub(window))
-    } else {
-        0
-    }
 }
 
 fn adjust_right_pane_width(model: &mut SessionUiModel, delta: i16) {
@@ -1685,15 +2371,915 @@ fn adjust_right_pane_width(model: &mut SessionUiModel, delta: i16) {
     }
     let state = visual_state(model);
     let current = viewport_layout(area, state, model).right_pane.width;
-    let base = if current > 0 { current } else { 28 };
-    let max_right = area.width.saturating_sub(47).max(24);
+    let base = if current > 0 { current } else { 30 };
+    let max_right = area.width.saturating_sub(47).max(26);
     let next = if delta >= 0 {
         base.saturating_add(delta.unsigned_abs()).min(max_right)
     } else {
-        base.saturating_sub(delta.unsigned_abs()).max(24)
+        base.saturating_sub(delta.unsigned_abs()).max(26)
     };
     model.right_pane_open = true;
     model.right_pane_width = Some(next);
+}
+
+#[must_use]
+const fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && col >= rect.x
+        && col < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
+}
+
+#[must_use]
+fn clamped_rail_scroll(scroll: u16, body_rows: usize, total: usize) -> usize {
+    if total <= body_rows || body_rows == 0 {
+        0
+    } else {
+        usize::from(scroll).min(total - body_rows)
+    }
+}
+
+fn active_right_pane_scroll_bounds(
+    model: &SessionUiModel,
+    layout: ViewportLayout,
+) -> (usize, usize) {
+    if model.viewer_reader.is_some() {
+        let body_rows = usize::from(right_reader_body_rect(layout.right_pane).height);
+        return (active_reader_line_count(model), body_rows);
+    }
+    if !model.viewer_manual_override
+        && let Some(diff) = pending_permission_synthetic_diff(model)
+    {
+        let body_rows = usize::from(right_reader_body_rect(layout.right_pane).height);
+        return (diff.lines.len(), body_rows);
+    }
+    let body_rows = usize::from(rail_body_rect(layout.right_pane).height);
+    let total = match model.right_pane_tab {
+        RightPaneTab::Files => model.viewer.tree.len(),
+        RightPaneTab::Changes => {
+            let changed = merged_changed_files(model);
+            let checks = session_check_items(model);
+            changes_rail_item_rows(changed.len(), checks.len()).len()
+        }
+    };
+    (total, body_rows)
+}
+
+fn sync_rail_selection_into_view(model: &mut SessionUiModel) {
+    let area = app_rect(Rect::new(0, 0, model.size.0, model.size.1));
+    let layout = viewport_layout(area, visual_state(model), model);
+    let body_rows = usize::from(rail_body_rect(layout.right_pane).height.max(1));
+    let (visual_row, total) = match model.right_pane_tab {
+        RightPaneTab::Files => {
+            let total = model.viewer.tree.len();
+            (model.viewer_tree_index.min(total.saturating_sub(1)), total)
+        }
+        RightPaneTab::Changes => {
+            let changed = merged_changed_files(model);
+            let checks = session_check_items(model);
+            let row_map = changes_rail_item_rows(changed.len(), checks.len());
+            let total_items = changed.len() + checks.len();
+            let sel = model.viewer_diff_index.min(total_items.saturating_sub(1));
+            let row = row_map
+                .iter()
+                .position(|slot| *slot == Some(sel))
+                .unwrap_or(0);
+            (row, row_map.len())
+        }
+    };
+    let max_scroll = total.saturating_sub(body_rows);
+    let cur = usize::from(model.viewer_v_scroll).min(max_scroll);
+    let next = if visual_row < cur {
+        visual_row
+    } else if visual_row >= cur + body_rows {
+        visual_row.saturating_sub(body_rows - 1)
+    } else {
+        cur
+    };
+    model.viewer_v_scroll = u16::try_from(next.min(max_scroll)).unwrap_or(u16::MAX);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveFloatTrayKind {
+    Models,
+    Sessions,
+    Commands,
+    Shortcuts,
+    Slash,
+    Files,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActiveFloatTrayGeometry {
+    kind: ActiveFloatTrayKind,
+    rect: Rect,
+    item_start_y: u16,
+    visible_items: usize,
+    scroll_start: usize,
+    total_items: usize,
+}
+
+#[allow(clippy::too_many_lines)]
+fn active_float_tray_geometry(
+    model: &SessionUiModel,
+    visual_state: VisualState,
+    layout: ViewportLayout,
+) -> Option<ActiveFloatTrayGeometry> {
+    if matches!(
+        visual_state,
+        VisualState::Permission | VisualState::Reconciliation
+    ) {
+        return None;
+    }
+    if model
+        .selected_session()
+        .is_some_and(session_blocks_overlays)
+    {
+        return None;
+    }
+    let anchor_top = if layout.queue_bar.height > 0 {
+        layout.queue_bar.y
+    } else {
+        layout.composer.y
+    };
+    let cbox = composer_box_rect(layout);
+    let composer_box = Rect::new(cbox.x, anchor_top, cbox.width, cbox.height);
+    let stage_top = layout.transcript.y;
+    let avail_h = composer_box.y.saturating_sub(stage_top);
+    if avail_h < 3 || composer_box.width < 12 {
+        return None;
+    }
+
+    let (kind, has_filter, total_items, selected_idx, visible_cap, max_rows): (
+        ActiveFloatTrayKind,
+        bool,
+        usize,
+        usize,
+        usize,
+        u16,
+    ) = if let Some(picker) = model.model_picker.as_ref() {
+        let len = filtered_model_options(model).len();
+        (
+            ActiveFloatTrayKind::Models,
+            true,
+            len,
+            picker.index.min(len.saturating_sub(1)),
+            6,
+            12,
+        )
+    } else if model.session_picker {
+        let len = filtered_sessions(model).len();
+        (
+            ActiveFloatTrayKind::Sessions,
+            true,
+            len,
+            model.session_index.min(len.saturating_sub(1)),
+            6,
+            12,
+        )
+    } else if model.command_palette {
+        let len = filtered_commands(model).len();
+        (
+            ActiveFloatTrayKind::Commands,
+            true,
+            len,
+            model.command_index.min(len.saturating_sub(1)),
+            8,
+            12,
+        )
+    } else if model.help {
+        (ActiveFloatTrayKind::Shortcuts, false, 6, 0, 6, 9)
+    } else {
+        let slash = slash_popup_suggestions(model);
+        if slash.is_empty() {
+            let files = file_mention_candidates(model);
+            if files.is_empty() {
+                return None;
+            }
+            let len = files.len();
+            (
+                ActiveFloatTrayKind::Files,
+                false,
+                len,
+                model.file_mention_index.min(len.saturating_sub(1)),
+                6,
+                9,
+            )
+        } else {
+            let len = slash.len();
+            (
+                ActiveFloatTrayKind::Slash,
+                false,
+                len,
+                model.slash_index.min(len.saturating_sub(1)),
+                6,
+                9,
+            )
+        }
+    };
+
+    let scroll_start = rail_scroll_start(selected_idx, 0, visible_cap, total_items);
+    let shown_rows = total_items.saturating_sub(scroll_start).min(visible_cap);
+    let filter_u16 = u16::from(has_filter);
+    let footer_u16 = u16::from(avail_h >= 5);
+    let body_count = u16::try_from(shown_rows.max(1)).unwrap_or(max_rows);
+    let desired_h = (2 + filter_u16 + body_count + footer_u16)
+        .min(max_rows.max(4))
+        .min(avail_h);
+    let rect = Rect::new(
+        composer_box.x,
+        composer_box.y.saturating_sub(desired_h),
+        composer_box.width,
+        desired_h,
+    );
+    let inner_h = usize::from(rect.height.saturating_sub(2));
+    let filter_rows = usize::from(has_filter && inner_h >= 2);
+    let reserve_footer = usize::from(footer_u16 > 0 && inner_h > filter_rows + 1);
+    let max_body = inner_h.saturating_sub(filter_rows + reserve_footer);
+    let item_start_y = rect
+        .y
+        .saturating_add(1 + u16::try_from(filter_rows).unwrap_or(0));
+
+    Some(ActiveFloatTrayGeometry {
+        kind,
+        rect,
+        item_start_y,
+        visible_items: shown_rows.min(max_body),
+        scroll_start,
+        total_items,
+    })
+}
+
+fn has_inplace_safety_tray(model: &SessionUiModel, visual_state: VisualState) -> bool {
+    let Some(session) = model.selected_session() else {
+        return false;
+    };
+    match visual_state {
+        VisualState::Permission => {
+            matches!(
+                session.pending,
+                Some(SessionPendingRequest::Permission { .. })
+            )
+        }
+        VisualState::Reconciliation => reconciliation_effect_id(model, session).is_some(),
+        VisualState::Idle | VisualState::Active | VisualState::Complete => false,
+    }
+}
+
+fn safety_tray_anchor(layout: ViewportLayout) -> (Rect, Rect) {
+    let cbox = composer_box_rect(layout);
+    let anchor_top = if layout.queue_bar.height > 0 {
+        layout.queue_bar.y
+    } else {
+        layout.composer.y
+    };
+    let box_rect = Rect::new(cbox.x, anchor_top, cbox.width, cbox.height);
+    let safety_anchor = if layout.app.height >= 12 && cbox.height >= 3 {
+        Rect::new(cbox.x, cbox.bottom(), cbox.width, cbox.height)
+    } else {
+        box_rect
+    };
+    (box_rect, safety_anchor)
+}
+
+fn build_permission_tray_parts<'a>(
+    model: &'a SessionUiModel,
+    session: &'a SessionSnapshot,
+    request_id: &'a str,
+    description: &'a str,
+    box_width: u16,
+) -> (Vec<Line<'static>>, [KeyAction<'a>; 3]) {
+    let theme = &model.theme;
+    let perm = permission_presentation(session, request_id, description);
+    let bg = theme.plane.elevated;
+    let inner_w = usize::from(box_width.saturating_sub(4)).max(8);
+    let mut body = vec![
+        Line::from(vec![
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(perm.operation.clone(), theme.primary_on(bg, true)),
+            Span::styled(glyph::SEP, theme.faint_on(bg)),
+            Span::styled(
+                clip_path_left(
+                    &perm.target,
+                    inner_w.saturating_sub(perm.operation.len() + 4),
+                ),
+                Style::default().fg(theme.syntax.inline_code).bg(bg),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(clip_to_width(&perm.scope, inner_w), theme.muted_on(bg)),
+        ]),
+    ];
+    for dl in perm.diff_lines.iter().take(4) {
+        body.push(Line::from(vec![
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(
+                clip_to_width(&dl.text, inner_w),
+                Style::default().fg(dl.color).bg(bg),
+            ),
+        ]));
+    }
+    let is_proc = pending_permission_tool_name(session, request_id).as_deref() == Some("process");
+    let auto_label = if is_proc { "Full-auto" } else { "Auto-edit" };
+    let chip_state = |idx: usize| {
+        if model.permission_focus == Some(idx) {
+            ActionState::Focused
+        } else {
+            ActionState::Rest
+        }
+    };
+    let actions = [
+        KeyAction {
+            key: "y",
+            label: "Allow once",
+            variant: ActionVariant::Primary,
+            state: chip_state(0),
+        },
+        KeyAction {
+            key: "a",
+            label: auto_label,
+            variant: ActionVariant::Subtle,
+            state: chip_state(1),
+        },
+        KeyAction {
+            key: "n",
+            label: "Deny",
+            variant: ActionVariant::Danger,
+            state: chip_state(2),
+        },
+    ];
+    (body, actions)
+}
+
+fn build_reconciliation_tray_parts<'a>(
+    model: &'a SessionUiModel,
+    session: &'a SessionSnapshot,
+    effect_id: &'a EffectId,
+    box_width: u16,
+) -> (Vec<Line<'static>>, Vec<KeyAction<'a>>) {
+    let theme = &model.theme;
+    let bg = theme.plane.elevated;
+    let inner_w = usize::from(box_width.saturating_sub(4)).max(8);
+    let open = model
+        .reconciliation_confirmation
+        .as_ref()
+        .is_some_and(|(sid, _)| *sid == session.session_id);
+    let body = vec![
+        Line::from(vec![
+            Span::styled(" Effect ", theme.muted_on(bg)),
+            Span::styled(
+                clip_to_width(effect_id.as_str(), inner_w.saturating_sub(8)),
+                theme.primary_on(bg, true),
+            ),
+        ]),
+        Line::from(Span::styled(
+            " Outcome unknown — never inferred as succeeded.",
+            Style::default().fg(theme.accent.caution).bg(bg),
+        )),
+    ];
+    let actions = if open {
+        vec![
+            KeyAction {
+                key: "Ctrl+A",
+                label: "Confirm failed",
+                variant: ActionVariant::Danger,
+                state: ActionState::Focused,
+            },
+            KeyAction {
+                key: "Esc",
+                label: "Cancel",
+                variant: ActionVariant::Subtle,
+                state: ActionState::Rest,
+            },
+        ]
+    } else {
+        vec![KeyAction {
+            key: "Ctrl+R",
+            label: "Review",
+            variant: ActionVariant::Primary,
+            state: ActionState::Rest,
+        }]
+    };
+    (body, actions)
+}
+
+fn active_safety_tray_layout(
+    model: &SessionUiModel,
+    visual_state: VisualState,
+    layout: ViewportLayout,
+) -> Option<SafetyTrayLayout> {
+    let session = model.selected_session()?;
+    let (box_rect, safety_anchor) = safety_tray_anchor(layout);
+    let stage_top = layout.transcript.y;
+    match visual_state {
+        VisualState::Permission => {
+            let SessionPendingRequest::Permission {
+                request_id,
+                description,
+                ..
+            } = session.pending.as_ref()?
+            else {
+                return None;
+            };
+            let (body, actions) = build_permission_tray_parts(
+                model,
+                session,
+                request_id,
+                description,
+                box_rect.width,
+            );
+            SafetyTray {
+                kind: SafetyKind::Approval,
+                body_lines: body,
+                actions: &actions,
+                trailing_note: None,
+            }
+            .layout(safety_anchor, stage_top, &model.theme)
+        }
+        VisualState::Reconciliation => {
+            let effect_id = reconciliation_effect_id(model, session)?;
+            let (body, actions) =
+                build_reconciliation_tray_parts(model, session, &effect_id, box_rect.width);
+            SafetyTray {
+                kind: SafetyKind::Reconcile,
+                body_lines: body,
+                actions: &actions,
+                trailing_note: None,
+            }
+            .layout(safety_anchor, stage_top, &model.theme)
+        }
+        VisualState::Idle | VisualState::Active | VisualState::Complete => None,
+    }
+}
+
+fn step_permission_focus(model: &mut SessionUiModel, forward: bool) {
+    model.permission_focus = Some(if forward {
+        match model.permission_focus {
+            None | Some(2) => 0,
+            Some(idx) => idx + 1,
+        }
+    } else {
+        match model.permission_focus {
+            None | Some(0) => 2,
+            Some(idx) => idx - 1,
+        }
+    });
+}
+
+fn is_permission_confirm_key(key: KeyEvent, plain_or_shift: bool) -> bool {
+    let enter_mods_ok = !key.modifiers.intersects(
+        KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
+    );
+    (key.code == KeyCode::Enter && enter_mods_ok)
+        || (plain_or_shift && matches!(key.code, KeyCode::Char(' ' | '\r' | '\n' | '\u{3000}')))
+        || (key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('j' | 'm')))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PermissionPasteOutcome {
+    Dispatch(usize),
+    StepFocus { forward: bool },
+    Ignore,
+}
+
+fn classify_permission_paste(value: &str, focused: Option<usize>) -> PermissionPasteOutcome {
+    let mut stripped = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            if matches!(chars.peek(), Some('[')) {
+                let _ = chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        stripped.push(ch);
+    }
+    let trimmed = stripped.trim_matches(char::is_whitespace);
+    if trimmed.is_empty() {
+        if stripped.contains(['\r', '\n', ' ', '\u{3000}'])
+            && let Some(choice) = focused
+        {
+            return PermissionPasteOutcome::Dispatch(choice);
+        }
+        return PermissionPasteOutcome::Ignore;
+    }
+    match trimmed {
+        "1" | "１" => return PermissionPasteOutcome::Dispatch(0),
+        "2" | "２" => return PermissionPasteOutcome::Dispatch(1),
+        "3" | "３" => return PermissionPasteOutcome::Dispatch(2),
+        "h" | "H" | "k" | "K" | "ｈ" | "Ｈ" | "ｋ" | "Ｋ" => {
+            return PermissionPasteOutcome::StepFocus { forward: false };
+        }
+        "l" | "L" | "j" | "J" | "ｌ" | "Ｌ" | "ｊ" | "Ｊ" => {
+            return PermissionPasteOutcome::StepFocus { forward: true };
+        }
+        _ => {}
+    }
+    if trimmed.chars().count() <= 8 {
+        if trimmed
+            .chars()
+            .all(|c| matches!(c, 'y' | 'Y' | 'ｙ' | 'Ｙ'))
+        {
+            return PermissionPasteOutcome::Dispatch(0);
+        }
+        if trimmed
+            .chars()
+            .all(|c| matches!(c, 'a' | 'A' | 'ａ' | 'Ａ'))
+        {
+            return PermissionPasteOutcome::Dispatch(1);
+        }
+        if trimmed
+            .chars()
+            .all(|c| matches!(c, 'n' | 'N' | 'ｎ' | 'Ｎ' | 'd' | 'D' | 'ｄ' | 'Ｄ'))
+        {
+            return PermissionPasteOutcome::Dispatch(2);
+        }
+    }
+    PermissionPasteOutcome::Ignore
+}
+
+fn dispatch_permission_choice(
+    model: &mut SessionUiModel,
+    session: &SessionSnapshot,
+    request_id: &str,
+    choice: usize,
+) -> Vec<SessionUiAction> {
+    match choice {
+        0 => vec![SessionUiAction::ResolvePermission {
+            session_id: session.session_id,
+            request_id: request_id.to_owned(),
+            allow: true,
+        }],
+        1 => {
+            let is_process =
+                pending_permission_tool_name(session, request_id).as_deref() == Some("process");
+            let next_mode = if is_process {
+                latte_core::PermissionMode::FullAuto
+            } else {
+                latte_core::PermissionMode::AutoEdit
+            };
+            let (change_id, expected_permission_mode_version) =
+                set_model_permission_mode(model, next_mode);
+            vec![
+                SessionUiAction::SetPermissionMode {
+                    change_id,
+                    session_id: Some(session.session_id),
+                    expected_permission_mode_version,
+                    mode: next_mode,
+                },
+                SessionUiAction::ResolvePermission {
+                    session_id: session.session_id,
+                    request_id: request_id.to_owned(),
+                    allow: true,
+                },
+            ]
+        }
+        _ => vec![SessionUiAction::ResolvePermission {
+            session_id: session.session_id,
+            request_id: request_id.to_owned(),
+            allow: false,
+        }],
+    }
+}
+
+fn try_reduce_safety_tray_click(
+    model: &mut SessionUiModel,
+    visual_state: VisualState,
+    layout: ViewportLayout,
+    mouse: MouseEvent,
+) -> Option<Vec<SessionUiAction>> {
+    let geo = active_safety_tray_layout(model, visual_state, layout)?;
+    if !rect_contains(geo.rect, mouse.column, mouse.row) {
+        return None;
+    }
+    model.focus = SessionFocus::Composer;
+    let clicked_idx = geo
+        .action_hitboxes
+        .iter()
+        .position(|hb| rect_contains(*hb, mouse.column, mouse.row));
+    let Some(idx) = clicked_idx else {
+        return Some(Vec::new());
+    };
+    let session = model.selected_session()?.clone();
+    match visual_state {
+        VisualState::Permission => {
+            let SessionPendingRequest::Permission { request_id, .. } = session.pending.as_ref()?
+            else {
+                return Some(Vec::new());
+            };
+            if model.authority_enabled()
+                && model.permission_was_rendered(session.session_id, request_id)
+            {
+                return Some(dispatch_permission_choice(model, &session, request_id, idx));
+            }
+            Some(Vec::new())
+        }
+        VisualState::Reconciliation => {
+            let open = model
+                .reconciliation_confirmation
+                .as_ref()
+                .is_some_and(|(sid, _)| *sid == session.session_id);
+            let key_ev = match (open, idx) {
+                (true, 0) => KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+                (true, _) => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                (false, _) => KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            };
+            Some(reduce_key(model, key_ev))
+        }
+        VisualState::Idle | VisualState::Active | VisualState::Complete => None,
+    }
+}
+
+fn try_reduce_float_tray_click(
+    model: &mut SessionUiModel,
+    tray: ActiveFloatTrayGeometry,
+    layout: ViewportLayout,
+    mouse: MouseEvent,
+) -> Option<Vec<SessionUiAction>> {
+    if rect_contains(tray.rect, mouse.column, mouse.row) {
+        if tray.kind == ActiveFloatTrayKind::Shortcuts {
+            model.help = false;
+            return Some(Vec::new());
+        }
+        if tray.total_items > 0
+            && mouse.row >= tray.item_start_y
+            && usize::from(mouse.row - tray.item_start_y) < tray.visible_items
+        {
+            let target_idx = (tray.scroll_start + usize::from(mouse.row - tray.item_start_y))
+                .min(tray.total_items - 1);
+            match tray.kind {
+                ActiveFloatTrayKind::Models => {
+                    if let Some(picker) = model.model_picker.as_mut() {
+                        picker.index = target_idx;
+                    }
+                }
+                ActiveFloatTrayKind::Sessions => model.session_index = target_idx,
+                ActiveFloatTrayKind::Commands => model.command_index = target_idx,
+                ActiveFloatTrayKind::Slash => model.slash_index = target_idx,
+                ActiveFloatTrayKind::Files => model.file_mention_index = target_idx,
+                ActiveFloatTrayKind::Shortcuts => {}
+            }
+            return Some(reduce_key(
+                model,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            ));
+        }
+        return Some(Vec::new());
+    }
+    if mouse.row < layout.composer.y {
+        return Some(reduce_key(
+            model,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        ));
+    }
+    None
+}
+
+fn render_offscreen_buffer(model: &SessionUiModel) -> ratatui::buffer::Buffer {
+    let w = model.size.0.max(1);
+    let h = model.size.1.max(1);
+    let mut term =
+        Terminal::new(ratatui::backend::TestBackend::new(w, h)).expect("TestBackend is infallible");
+    let _ = term.draw(|frame| render(frame, model));
+    term.backend().buffer().clone()
+}
+
+fn extract_selected_text(model: &SessionUiModel, sel: ScreenTextSelection) -> String {
+    let buf = render_offscreen_buffer(model);
+    let bounds = sel.bounds.intersection(buf.area);
+    if bounds.width == 0 || bounds.height == 0 {
+        return String::new();
+    }
+    let ((start_x, start_y), (end_x, end_y)) = sel.ordered_endpoints();
+    let min_y = start_y.max(bounds.y);
+    let max_y = end_y.min(bounds.bottom().saturating_sub(1));
+    if min_y > max_y {
+        return String::new();
+    }
+    let mut out_lines = Vec::with_capacity(usize::from(max_y - min_y + 1));
+    for y in min_y..=max_y {
+        let row_x0 = if y == start_y {
+            start_x.clamp(bounds.x, bounds.right() - 1)
+        } else {
+            bounds.x
+        };
+        let row_x1 = if y == end_y {
+            end_x.clamp(bounds.x, bounds.right() - 1)
+        } else {
+            bounds.right() - 1
+        };
+        if row_x0 > row_x1 {
+            continue;
+        }
+        let mut line = String::new();
+        let mut x = row_x0;
+        while x <= row_x1 {
+            let sym = buf[(x, y)].symbol();
+            line.push_str(sym);
+            let step = u16::try_from(display_width(sym).max(1)).unwrap_or(1);
+            x = x.saturating_add(step);
+        }
+        out_lines.push(line.trim_end_matches(' ').to_owned());
+    }
+    out_lines.join("\n")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TranscriptClickTarget {
+    LoadOlderHistory,
+    ToolsGlobal,
+    Action(String),
+    Thinking(String),
+}
+
+fn session_has_loadable_older_history(model: &SessionUiModel, session: &SessionSnapshot) -> bool {
+    if session.transcript.has_more {
+        return true;
+    }
+    let first_seq = session
+        .transcript
+        .entries
+        .first()
+        .map_or(1, |entry| entry.sequence);
+    first_seq > 1
+        && !model
+            .older_transcript_exhausted
+            .contains(&session.session_id)
+        && session
+            .transcript
+            .entries
+            .iter()
+            .any(|entry| entry.kind == TranscriptKind::CompactSummary)
+}
+
+fn preserve_loaded_older_transcript_prefixes(
+    previous: &[SessionSnapshot],
+    incoming: &mut [SessionSnapshot],
+) {
+    for next in incoming {
+        let Some(incoming_first_seq) = next.transcript.entries.first().map(|entry| entry.sequence)
+        else {
+            continue;
+        };
+        if incoming_first_seq <= 1 && !next.transcript.has_more {
+            continue;
+        }
+        let Some(prev) = previous
+            .iter()
+            .find(|candidate| candidate.session_id == next.session_id)
+        else {
+            continue;
+        };
+        let mut older_prefix: Vec<TranscriptEntry> = prev
+            .transcript
+            .entries
+            .iter()
+            .filter(|entry| entry.sequence < incoming_first_seq)
+            .cloned()
+            .collect();
+        if !older_prefix.is_empty() {
+            older_prefix.append(&mut next.transcript.entries);
+            next.transcript.entries = older_prefix;
+            next.transcript.has_more = prev.transcript.has_more;
+        }
+    }
+}
+
+fn trigger_older_transcript_load(model: &mut SessionUiModel) -> Vec<SessionUiAction> {
+    if !model.authority_enabled() || model.loading_older_transcript.is_some() {
+        return Vec::new();
+    }
+    let Some(session) = model.selected_session() else {
+        return Vec::new();
+    };
+    if !session_has_loadable_older_history(model, session) {
+        return Vec::new();
+    }
+    let Some(oldest_seq) = session
+        .transcript
+        .entries
+        .first()
+        .map(|entry| entry.sequence)
+        .filter(|&seq| seq > 1)
+    else {
+        return Vec::new();
+    };
+    let session_id = session.session_id;
+    model.loading_older_transcript = Some((session_id, oldest_seq));
+    vec![SessionUiAction::LoadOlderTranscript {
+        session_id,
+        before_sequence: oldest_seq,
+    }]
+}
+
+fn maybe_load_older_transcript_near_top(model: &mut SessionUiModel) -> Vec<SessionUiAction> {
+    if !model.authority_enabled() || model.loading_older_transcript.is_some() {
+        return Vec::new();
+    }
+    let has_more = model
+        .selected_session()
+        .is_some_and(|session| session_has_loadable_older_history(model, session));
+    if !has_more {
+        return Vec::new();
+    }
+    let area = Rect::new(0, 0, model.size.0, model.size.1);
+    let state = visual_state(model);
+    let layout = viewport_layout(area, state, model);
+    let t_rect = transcript_content_rect(layout);
+    if t_rect.width == 0 || t_rect.height == 0 {
+        return trigger_older_transcript_load(model);
+    }
+    let (lines, _) = build_transcript_lines(model, t_rect.width);
+    let maximum_top_offset = lines.len().saturating_sub(usize::from(t_rect.height));
+    let rows_above_tail = usize::from(model.scroll).min(maximum_top_offset);
+    let top_offset = maximum_top_offset.saturating_sub(rows_above_tail);
+    if top_offset <= 16 {
+        trigger_older_transcript_load(model)
+    } else {
+        Vec::new()
+    }
+}
+
+fn transcript_click_target_at_row(
+    model: &SessionUiModel,
+    bounds: Rect,
+    row: u16,
+) -> Option<TranscriptClickTarget> {
+    if bounds.width == 0 || bounds.height == 0 || row < bounds.y || row >= bounds.bottom() {
+        return None;
+    }
+    let (lines, targets) = build_transcript_lines(model, bounds.width);
+    let maximum_top_offset = lines.len().saturating_sub(usize::from(bounds.height));
+    let rows_above_tail = usize::from(model.scroll).min(maximum_top_offset);
+    let top_offset = maximum_top_offset.saturating_sub(rows_above_tail);
+    let line_index = top_offset.saturating_add(usize::from(row - bounds.y));
+    targets.get(&line_index).cloned()
+}
+
+fn whisper_bar_token_key(
+    model: &SessionUiModel,
+    state: VisualState,
+    layout: ViewportLayout,
+    column: u16,
+) -> Option<KeyEvent> {
+    if matches!(state, VisualState::Permission | VisualState::Reconciliation) {
+        return None;
+    }
+    let (_, right_text) = composer_meta_for_width(model, state, layout.center.width);
+    if right_text.is_empty() {
+        return None;
+    }
+    let cbox = composer_box_rect(layout);
+    let right_w = u16::try_from(display_width(&right_text)).unwrap_or(0);
+    if right_w == 0 || right_w > cbox.width {
+        return None;
+    }
+    let right_start = cbox.right().saturating_sub(right_w);
+    for (token, key_ev) in [
+        (
+            "^P commands",
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+        ),
+        (
+            "Shift+Tab mode",
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        ),
+        (
+            "^S sessions",
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        ),
+        (
+            "^C interrupt",
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ),
+        (
+            "^O details",
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        ),
+        (
+            "Ctrl+R refresh",
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        ),
+    ] {
+        if let Some(byte_idx) = right_text.find(token) {
+            let prefix_w = u16::try_from(display_width(&right_text[..byte_idx])).unwrap_or(0);
+            let token_w = u16::try_from(display_width(token)).unwrap_or(0);
+            let x0 = right_start.saturating_add(prefix_w);
+            let x1 = x0.saturating_add(token_w);
+            if column >= x0 && column < x1 {
+                return Some(key_ev);
+            }
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1701,31 +3287,52 @@ fn reduce_mouse(model: &mut SessionUiModel, mouse: MouseEvent) -> Vec<SessionUiA
     let area = app_rect(Rect::new(0, 0, model.size.0, model.size.1));
     let state = visual_state(model);
     let layout = viewport_layout(area, state, model);
-    let in_right_pane = layout.right_pane.width > 0
-        && mouse.column >= layout.right_pane.x
-        && mouse.column < layout.right_pane.right()
-        && mouse.row >= layout.right_pane.y
-        && mouse.row < layout.right_pane.bottom();
+    let in_right_pane = rect_contains(layout.right_pane, mouse.column, mouse.row);
 
     match mouse.kind {
         MouseEventKind::ScrollUp => {
             if in_right_pane {
+                model.viewer_manual_override = true;
                 if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                     model.viewer_h_scroll = model.viewer_h_scroll.saturating_sub(4);
                 } else {
-                    model.viewer_v_scroll = model.viewer_v_scroll.saturating_sub(3);
+                    let (total, body_rows) = active_right_pane_scroll_bounds(model, layout);
+                    if total == 0 {
+                        model.viewer_v_scroll = model.viewer_v_scroll.saturating_sub(3);
+                    } else {
+                        let cur = clamped_rail_scroll(model.viewer_v_scroll, body_rows, total);
+                        model.viewer_v_scroll = u16::try_from(cur.saturating_sub(3)).unwrap_or(0);
+                    }
                 }
+            } else if let Some(tray) = active_float_tray_geometry(model, state, layout)
+                && rect_contains(tray.rect, mouse.column, mouse.row)
+            {
+                return reduce_key(model, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
             } else {
                 model.scroll = model.scroll.saturating_add(3);
+                return maybe_load_older_transcript_near_top(model);
             }
         }
         MouseEventKind::ScrollDown => {
             if in_right_pane {
+                model.viewer_manual_override = true;
                 if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                     model.viewer_h_scroll = model.viewer_h_scroll.saturating_add(4);
                 } else {
-                    model.viewer_v_scroll = model.viewer_v_scroll.saturating_add(3);
+                    let (total, body_rows) = active_right_pane_scroll_bounds(model, layout);
+                    if total == 0 {
+                        model.viewer_v_scroll = model.viewer_v_scroll.saturating_add(3);
+                    } else {
+                        let max_scroll = total.saturating_sub(body_rows);
+                        let cur = usize::from(model.viewer_v_scroll).min(max_scroll);
+                        model.viewer_v_scroll =
+                            u16::try_from((cur + 3).min(max_scroll)).unwrap_or(u16::MAX);
+                    }
                 }
+            } else if let Some(tray) = active_float_tray_geometry(model, state, layout)
+                && rect_contains(tray.rect, mouse.column, mouse.row)
+            {
+                return reduce_key(model, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
             } else {
                 model.scroll = model.scroll.saturating_sub(3);
             }
@@ -1737,7 +3344,9 @@ fn reduce_mouse(model: &mut SessionUiModel, mouse: MouseEvent) -> Vec<SessionUiA
             model.viewer_h_scroll = model.viewer_h_scroll.saturating_add(4);
         }
         MouseEventKind::Down(MouseButton::Left) => {
-            // Start dragging the 1px vertical split divider (with +/-1 col forgiveness).
+            model.text_selection = None;
+
+            // 1. Start dragging the 1ch vertical split divider (with +/-1 col forgiveness).
             if let Some(div_x) = layout.divider_x
                 && mouse.column.abs_diff(div_x) <= 1
                 && mouse.row >= area.y
@@ -1746,18 +3355,173 @@ fn reduce_mouse(model: &mut SessionUiModel, mouse: MouseEvent) -> Vec<SessionUiA
                 model.dragging_split = true;
                 return Vec::new();
             }
+
+            // 2. Left Stage clicks: SafetyTray/FloatTray, HeaderBar `^B Pane «`, Composer, WhisperBar, Transcript.
             if !in_right_pane {
+                if let Some(actions) = try_reduce_safety_tray_click(model, state, layout, mouse) {
+                    return actions;
+                }
+                if let Some(tray) = active_float_tray_geometry(model, state, layout)
+                    && let Some(actions) = try_reduce_float_tray_click(model, tray, layout, mouse)
+                {
+                    return actions;
+                }
+                if mouse.row == layout.header.y
+                    && !model.right_pane_open
+                    && area.width >= 104
+                    && mouse.column >= area.right().saturating_sub(15)
+                {
+                    model.right_pane_open = true;
+                    if !model.viewer.initialized {
+                        let request_id = model.viewer.begin_refresh();
+                        return vec![SessionUiAction::ViewerRefresh { request_id }];
+                    }
+                    return Vec::new();
+                }
+                let cbox = composer_box_rect(layout);
+                if mouse.row >= cbox.y && mouse.row < cbox.bottom() {
+                    model.focus = SessionFocus::Composer;
+                    return Vec::new();
+                }
+                if mouse.row >= cbox.bottom() && mouse.row < layout.composer.bottom() {
+                    model.focus = SessionFocus::Composer;
+                    if let Some(key_ev) = whisper_bar_token_key(model, state, layout, mouse.column)
+                    {
+                        return reduce_key(model, key_ev);
+                    }
+                    return Vec::new();
+                }
+                let t_rect = transcript_content_rect(layout);
+                if rect_contains(t_rect, mouse.column, mouse.row) {
+                    model.text_selection = Some(ScreenTextSelection {
+                        bounds: t_rect,
+                        anchor: (mouse.column, mouse.row),
+                        active: (mouse.column, mouse.row),
+                        dragging: true,
+                    });
+                }
                 return Vec::new();
             }
-            // Row 0 of right pane: TabBar (`Overview` | `Files` | `Diff` | `×`).
+
+            // 3. Right Workspace Pane clicks (`30%` Index Rail vs `54%` Drilled-Down Reader).
+            model.viewer_manual_override = true;
+            model.focus = SessionFocus::RightPane;
+            if let Some(reader) = model.viewer_reader.clone() {
+                if mouse.row == layout.right_pane.y {
+                    let hits = right_reader_breadcrumb_hitboxes(model, &reader, layout.right_pane);
+                    if hits
+                        .hide
+                        .is_some_and(|r| mouse.column >= r.x && mouse.column < r.right())
+                    {
+                        model.right_pane_open = false;
+                        model.focus = SessionFocus::Composer;
+                        return Vec::new();
+                    }
+                    if hits
+                        .back
+                        .is_some_and(|r| mouse.column >= r.x && mouse.column < r.right())
+                    {
+                        close_right_reader(model);
+                        return Vec::new();
+                    }
+                    if hits
+                        .prev
+                        .is_some_and(|r| mouse.column >= r.x && mouse.column < r.right())
+                    {
+                        return step_reader_changed_file(model, -1);
+                    }
+                    if hits
+                        .next
+                        .is_some_and(|r| mouse.column >= r.x && mouse.column < r.right())
+                    {
+                        return step_reader_changed_file(model, 1);
+                    }
+                    if let RightReaderTarget::File { path, origin, .. } = reader {
+                        for (seg_idx, rect) in hits.segmented.items.iter().enumerate() {
+                            if mouse.column >= rect.x && mouse.column < rect.right() {
+                                return if seg_idx == 0 {
+                                    open_file_in_diff_from(model, path, origin)
+                                } else {
+                                    open_file_in_preview_from(model, path, origin)
+                                };
+                            }
+                        }
+                    }
+                    return Vec::new();
+                }
+                // Reader bottom WhisperBar (`@ cite ...` on left, `Esc rail` on right).
+                if layout.right_pane.height >= 4
+                    && mouse.row == layout.right_pane.bottom().saturating_sub(1)
+                {
+                    if mouse.column >= layout.right_pane.right().saturating_sub(10) {
+                        close_right_reader(model);
+                    } else if mouse.column < layout.right_pane.x + layout.right_pane.width / 2
+                        && matches!(reader, RightReaderTarget::File { .. })
+                    {
+                        let _ = cite_into_composer(model);
+                    }
+                    return Vec::new();
+                }
+                // Reader body click: select line (or Shift+Click range); gutter cites `@path:line`, body drags text!
+                let r_body = right_reader_body_rect(layout.right_pane);
+                if rect_contains(r_body, mouse.column, mouse.row) {
+                    let gutter_cols = active_reader_gutter_cols(model, r_body.width);
+                    let gutter_right = r_body.x.saturating_add(gutter_cols);
+                    if matches!(reader, RightReaderTarget::File { .. }) {
+                        let count = active_reader_line_count(model);
+                        if count > 0 {
+                            let max_scroll = count.saturating_sub(usize::from(r_body.height));
+                            let top = usize::from(model.viewer_v_scroll).min(max_scroll);
+                            let clicked_idx =
+                                (top + usize::from(mouse.row - r_body.y)).min(count - 1);
+                            let next_sel = if mouse.modifiers.contains(KeyModifiers::SHIFT)
+                                && let Some(prev) = model.viewer_line_selection
+                            {
+                                LineSelection {
+                                    anchor: prev.anchor.min(count - 1),
+                                    active: clicked_idx,
+                                }
+                            } else {
+                                LineSelection::single(clicked_idx)
+                            };
+                            model.viewer_line_selection = Some(next_sel);
+                            if mouse.column < gutter_right {
+                                let _ = cite_into_composer(model);
+                                return Vec::new();
+                            }
+                        }
+                    }
+                    if mouse.column >= gutter_right && r_body.width > gutter_cols {
+                        model.text_selection = Some(ScreenTextSelection {
+                            bounds: Rect::new(
+                                gutter_right,
+                                r_body.y,
+                                r_body.width - gutter_cols,
+                                r_body.height,
+                            ),
+                            anchor: (mouse.column, mouse.row),
+                            active: (mouse.column, mouse.row),
+                            dragging: true,
+                        });
+                    }
+                }
+                return Vec::new();
+            }
+
+            // Index Rail row 0: `TabStrip` (`Changes` | `Files` ··· `↻` | `»`).
             if mouse.row == layout.right_pane.y {
                 let hitboxes = right_pane_tab_hitboxes(model, layout.right_pane);
-                if let Some(close_rect) = hitboxes.close_button
-                    && mouse.column >= close_rect.x
-                    && mouse.column < close_rect.right()
-                {
-                    model.right_pane_open = false;
-                    return Vec::new();
+                for (act_idx, rect) in hitboxes.trailing_actions.iter().enumerate() {
+                    if mouse.column >= rect.x && mouse.column < rect.right() {
+                        if act_idx == 0 {
+                            let request_id = model.viewer.begin_refresh();
+                            set_notice(model, "Refreshing workspace changes and files");
+                            return vec![SessionUiAction::ViewerRefresh { request_id }];
+                        }
+                        model.right_pane_open = false;
+                        model.focus = SessionFocus::Composer;
+                        return Vec::new();
+                    }
                 }
                 for (idx, rect) in hitboxes.tabs.iter().enumerate() {
                     if mouse.column >= rect.x
@@ -1769,67 +3533,63 @@ fn reduce_mouse(model: &mut SessionUiModel, mouse: MouseEvent) -> Vec<SessionUiA
                 }
                 return Vec::new();
             }
-            // Body clicks inside `Files` or `Diff` or `Overview`.
-            let body_top = layout.right_pane.y.saturating_add(2);
-            if mouse.row < body_top {
+
+            // Index Rail bottom WhisperBar (`Elastic`/`Pinned 50%` on left, `^] focus · ^B hide` on right).
+            if layout.right_pane.height >= 5
+                && mouse.row == layout.right_pane.bottom().saturating_sub(1)
+            {
+                if mouse.column >= layout.right_pane.right().saturating_sub(9) {
+                    model.right_pane_open = false;
+                    model.focus = SessionFocus::Composer;
+                } else if mouse.column >= layout.right_pane.right().saturating_sub(19) {
+                    model.focus = SessionFocus::Composer;
+                } else {
+                    model.right_pane_pinned = !model.right_pane_pinned;
+                    model.right_pane_width = None;
+                }
                 return Vec::new();
             }
-            let rel_row = usize::from(mouse.row - body_top);
+
+            // Index Rail body rows (`rail_body_rect`).
+            let body = rail_body_rect(layout.right_pane);
+            if !rect_contains(body, mouse.column, mouse.row) {
+                return Vec::new();
+            }
+            let rel_row = usize::from(mouse.row - body.y);
+            let body_rows = usize::from(body.height);
             match model.right_pane_tab {
                 RightPaneTab::Files => {
-                    if model.viewer_files_in_preview {
-                        if rel_row == 0 {
-                            // Clicking header row toggles back to tree (left side) or jumps to Diff (right side).
-                            let mid =
-                                layout.right_pane.x + layout.right_pane.width.saturating_sub(8);
-                            if mouse.column >= mid
-                                && let Some(path) = model.viewer_selected_file.clone()
-                            {
-                                return open_file_in_diff(model, path);
-                            }
-                            model.viewer_files_in_preview = false;
-                            model.viewer_v_scroll = 0;
-                            model.viewer_h_scroll = 0;
-                        }
-                    } else {
-                        let idx = usize::from(model.viewer_v_scroll).saturating_add(rel_row);
-                        if let Some(entry) = model.viewer.tree.get(idx).cloned() {
-                            model.viewer_tree_index = idx;
-                            if entry.is_dir {
-                                if entry.is_expanded {
-                                    model.viewer.collapse_directory(&entry.path);
-                                } else {
-                                    return vec![SessionUiAction::ViewerExpandDir {
-                                        refresh_gen: model.viewer.refresh_gen(),
-                                        path: entry.path,
-                                    }];
-                                }
+                    let total = model.viewer.tree.len();
+                    let start = clamped_rail_scroll(model.viewer_v_scroll, body_rows, total);
+                    let idx = start + rel_row;
+                    if let Some(entry) = model.viewer.tree.get(idx).cloned() {
+                        model.viewer_tree_index = idx;
+                        if entry.is_dir {
+                            if entry.is_expanded {
+                                model.viewer.collapse_directory(&entry.path);
                             } else {
-                                return open_file_in_preview(model, entry.path);
+                                return vec![SessionUiAction::ViewerExpandDir {
+                                    refresh_gen: model.viewer.refresh_gen(),
+                                    path: entry.path,
+                                }];
                             }
+                        } else {
+                            return open_file_in_preview(model, entry.path);
                         }
                     }
                 }
-                RightPaneTab::Diff => {
+                RightPaneTab::Changes => {
                     let changed = merged_changed_files(model);
-                    let selector_rows = changed.len().min(4);
-                    let selected = model.viewer_diff_index.min(changed.len().saturating_sub(1));
-                    let start = diff_selector_window_start(selected, changed.len(), selector_rows);
-                    if rel_row < selector_rows
-                        && let Some((path, _, _)) = changed.get(start + rel_row)
-                    {
-                        return open_file_in_diff(model, path.clone());
-                    }
-                }
-                RightPaneTab::Overview => {
-                    // Clicking any changed file listed in Overview jumps directly to Diff.
-                    let changed = merged_changed_files(model);
-                    let list_start = overview_changed_files_row_offset(model);
-                    if rel_row >= list_start {
-                        let file_idx = rel_row - list_start;
-                        if let Some((path, _, _)) = changed.get(file_idx) {
-                            return open_file_in_diff(model, path.clone());
+                    let checks = session_check_items(model);
+                    let row_map = changes_rail_item_rows(changed.len(), checks.len());
+                    let start =
+                        clamped_rail_scroll(model.viewer_v_scroll, body_rows, row_map.len());
+                    if let Some(Some(item_idx)) = row_map.get(start + rel_row).copied() {
+                        model.viewer_diff_index = item_idx;
+                        if item_idx < changed.len() {
+                            return open_file_in_diff(model, changed[item_idx].0.clone());
                         }
+                        open_check_in_reader(model, item_idx - changed.len());
                     }
                 }
             }
@@ -1837,16 +3597,98 @@ fn reduce_mouse(model: &mut SessionUiModel, mouse: MouseEvent) -> Vec<SessionUiA
         MouseEventKind::Drag(MouseButton::Left) if model.dragging_split => {
             if area.width >= 104 {
                 let desired_right = area.right().saturating_sub(mouse.column.saturating_add(1));
-                let max_right = area.width.saturating_sub(47).max(24);
-                model.right_pane_width = Some(desired_right.clamp(24, max_right));
+                let max_right = area.width.saturating_sub(47).max(26);
+                model.right_pane_width = Some(desired_right.clamp(26, max_right));
+            }
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if let Some(sel) = model.text_selection.as_mut()
+                && sel.dragging
+                && sel.bounds.width > 0
+                && sel.bounds.height > 0
+            {
+                let cx = mouse
+                    .column
+                    .clamp(sel.bounds.x, sel.bounds.right().saturating_sub(1));
+                let cy = mouse
+                    .row
+                    .clamp(sel.bounds.y, sel.bounds.bottom().saturating_sub(1));
+                sel.active = (cx, cy);
             }
         }
         MouseEventKind::Up(_) => {
             model.dragging_split = false;
+            if let Some(mut sel) = model.text_selection.take() {
+                sel.dragging = false;
+                if sel.anchor == sel.active {
+                    let t_rect = transcript_content_rect(layout);
+                    if sel.bounds == t_rect
+                        && let Some(target) =
+                            transcript_click_target_at_row(model, t_rect, sel.anchor.1)
+                    {
+                        match target {
+                            TranscriptClickTarget::LoadOlderHistory => {
+                                return trigger_older_transcript_load(model);
+                            }
+                            TranscriptClickTarget::ToolsGlobal => {
+                                model.tools_expanded = !model.tools_expanded;
+                                model.expanded_actions.clear();
+                            }
+                            TranscriptClickTarget::Action(key) => {
+                                if !model.expanded_actions.remove(&key) {
+                                    model.expanded_actions.insert(key);
+                                }
+                            }
+                            TranscriptClickTarget::Thinking(key) => {
+                                if !model.toggled_thinking.remove(&key) {
+                                    model.toggled_thinking.insert(key);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let extracted = extract_selected_text(model, sel);
+                    if !extracted.trim().is_empty() {
+                        let chars = extracted.chars().count();
+                        model.pending_clipboard_text = Some(extracted);
+                        set_notice(model, format!("Copied {chars} chars to clipboard"));
+                    }
+                }
+            }
         }
         _ => {}
     }
     Vec::new()
+}
+
+fn rail_scroll_start(selected: usize, scroll: usize, body_rows: usize, total: usize) -> usize {
+    if total <= body_rows || body_rows == 0 {
+        0
+    } else if selected >= scroll + body_rows {
+        selected.saturating_sub(body_rows - 1)
+    } else {
+        scroll.min(selected).min(total - body_rows)
+    }
+}
+
+/// Maps each visual line in the `Changes` rail to `Some(item_index)` (`0..changes`
+/// for changed files, `changes..changes+checks` for check rows) or `None` for blank
+/// spacer / `Checks` section heading rows.
+fn changes_rail_item_rows(changes_len: usize, checks_len: usize) -> Vec<Option<usize>> {
+    let mut map = Vec::new();
+    for i in 0..changes_len {
+        map.push(Some(i));
+    }
+    if checks_len > 0 {
+        if changes_len > 0 {
+            map.push(None);
+        }
+        map.push(None); // SectionLabel("Checks")
+        for j in 0..checks_len {
+            map.push(Some(changes_len + j));
+        }
+    }
+    map
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1854,7 +3696,10 @@ fn reduce_key_at(model: &mut SessionUiModel, key: KeyEvent, now: Instant) -> Vec
     if key.kind == KeyEventKind::Release {
         return Vec::new();
     }
-    if key.code == KeyCode::F(10) {
+    model.text_selection = None;
+    if key.code == KeyCode::F(10)
+        || (key.code == KeyCode::Char('q') && key.modifiers == KeyModifiers::CONTROL)
+    {
         return vec![SessionUiAction::Quit];
     }
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1890,6 +3735,18 @@ fn reduce_key_at(model: &mut SessionUiModel, key: KeyEvent, now: Instant) -> Vec
     }
     model.ctrl_c_exit_armed_until = None;
     model.ctrl_c_last_observed_at = None;
+    if key.code == KeyCode::Char('y') && key.modifiers == KeyModifiers::CONTROL {
+        model.mouse_capture_enabled = !model.mouse_capture_enabled;
+        set_notice(
+            model,
+            if model.mouse_capture_enabled {
+                "Mouse: UI click & scroll enabled (Ctrl+Y for native select)"
+            } else {
+                "Mouse: native terminal select enabled (Ctrl+Y for UI mouse)"
+            },
+        );
+        return Vec::new();
+    }
     if key.code == KeyCode::Char('r')
         && key.modifiers.contains(KeyModifiers::CONTROL)
         && model.connection != ConnectionState::Connected
@@ -1940,48 +3797,72 @@ fn reduce_key_at(model: &mut SessionUiModel, key: KeyEvent, now: Instant) -> Vec
             if model.authority_enabled()
                 && model.permission_was_rendered(session.session_id, request_id)
             {
-                if matches!(key.code, KeyCode::Char('d' | 'n')) && key.modifiers.is_empty() {
-                    return vec![SessionUiAction::ResolvePermission {
-                        session_id: session.session_id,
-                        request_id: request_id.clone(),
-                        allow: false,
-                    }];
+                let plain_or_shift = !key.modifiers.intersects(
+                    KeyModifiers::CONTROL
+                        | KeyModifiers::ALT
+                        | KeyModifiers::SUPER
+                        | KeyModifiers::HYPER
+                        | KeyModifiers::META,
+                );
+                if key.code == KeyCode::Esc
+                    || (plain_or_shift
+                        && matches!(
+                            key.code,
+                            KeyCode::Char(
+                                'd' | 'D' | 'n' | 'N' | '3' | 'ｄ' | 'Ｄ' | 'ｎ' | 'Ｎ' | '３'
+                            )
+                        ))
+                {
+                    return dispatch_permission_choice(model, &session, request_id, 2);
                 }
                 if (key.code == KeyCode::Char('a') && key.modifiers == KeyModifiers::CONTROL)
-                    || (key.code == KeyCode::Char('y') && key.modifiers.is_empty())
+                    || (plain_or_shift
+                        && matches!(
+                            key.code,
+                            KeyCode::Char('y' | 'Y' | '1' | 'ｙ' | 'Ｙ' | '１')
+                        ))
                 {
-                    return vec![SessionUiAction::ResolvePermission {
-                        session_id: session.session_id,
-                        request_id: request_id.clone(),
-                        allow: true,
-                    }];
+                    return dispatch_permission_choice(model, &session, request_id, 0);
                 }
-                if key.code == KeyCode::Char('a') && key.modifiers.is_empty() {
-                    let is_process = pending_permission_tool_name(&session, request_id).as_deref()
-                        == Some("process");
-                    let next_mode = if is_process {
-                        latte_core::PermissionMode::FullAuto
-                    } else {
-                        latte_core::PermissionMode::AutoEdit
-                    };
-                    let (change_id, expected_permission_mode_version) =
-                        set_model_permission_mode(model, next_mode);
-                    return vec![
-                        SessionUiAction::SetPermissionMode {
-                            change_id,
-                            session_id: Some(session.session_id),
-                            expected_permission_mode_version,
-                            mode: next_mode,
-                        },
-                        SessionUiAction::ResolvePermission {
-                            session_id: session.session_id,
-                            request_id: request_id.clone(),
-                            allow: true,
-                        },
-                    ];
+                if plain_or_shift
+                    && matches!(
+                        key.code,
+                        KeyCode::Char('a' | 'A' | '2' | 'ａ' | 'Ａ' | '２')
+                    )
+                {
+                    return dispatch_permission_choice(model, &session, request_id, 1);
+                }
+                if matches!(key.code, KeyCode::Left | KeyCode::Up | KeyCode::BackTab)
+                    || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
+                    || (plain_or_shift
+                        && matches!(
+                            key.code,
+                            KeyCode::Char('h' | 'H' | 'k' | 'K' | 'ｈ' | 'Ｈ' | 'ｋ' | 'Ｋ')
+                        ))
+                {
+                    step_permission_focus(model, false);
+                    return Vec::new();
+                }
+                if matches!(key.code, KeyCode::Right | KeyCode::Down | KeyCode::Tab)
+                    || (plain_or_shift
+                        && matches!(
+                            key.code,
+                            KeyCode::Char('l' | 'L' | 'j' | 'J' | 'ｌ' | 'Ｌ' | 'ｊ' | 'Ｊ')
+                        ))
+                {
+                    step_permission_focus(model, true);
+                    return Vec::new();
+                }
+                // `Enter` is strictly inert until the user has explicitly selected an
+                // option (`AGENTS.md` — Enter never implicitly approves), and once an
+                // option is selected every Enter/Return/Space variant confirms it.
+                if is_permission_confirm_key(key, plain_or_shift)
+                    && let Some(choice) = model.permission_focus
+                {
+                    return dispatch_permission_choice(model, &session, request_id, choice);
                 }
             }
-            // Permission owns the entire event. Enter, printable characters,
+            // Permission owns the entire event. Untouched Enter, printable characters,
             // and navigation keys cannot mutate any pending input/composer.
             return Vec::new();
         }
@@ -2035,31 +3916,96 @@ fn reduce_key_at(model: &mut SessionUiModel, key: KeyEvent, now: Instant) -> Vec
     if model.command_palette {
         return reduce_palette_key(model, key);
     }
-    if let Some(actions) = reduce_slash_popup_key(model, key) {
-        return actions;
-    }
     if key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::CONTROL {
         model.command_palette = true;
         model.command_index = 0;
+        model.command_query.clear();
+        model.command_filter_active = false;
         model.help = false;
         return Vec::new();
+    }
+    if key.code == KeyCode::Char('s') && key.modifiers == KeyModifiers::CONTROL {
+        model.help = false;
+        return dispatch_builtin(model, BuiltinCommand::Sessions, String::new());
+    }
+    if key.code == KeyCode::Char('k') && key.modifiers == KeyModifiers::CONTROL {
+        model.help = false;
+        return dispatch_builtin(model, BuiltinCommand::Model, String::new());
+    }
+    if model.help {
+        if key.code == KeyCode::Char('q')
+            && key.modifiers.is_empty()
+            && model.focus == SessionFocus::Navigation
+        {
+            return vec![SessionUiAction::Quit];
+        }
+        if matches!(
+            key.code,
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?' | 'q')
+        ) {
+            model.help = false;
+        }
+        return Vec::new();
+    }
+    if let Some(actions) = reduce_slash_popup_key(model, key) {
+        return actions;
+    }
+    if let Some(actions) = reduce_file_mention_key(model, key) {
+        return actions;
     }
     if key.code == KeyCode::F(3)
         || (key.code == KeyCode::Char('i') && key.modifiers == KeyModifiers::CONTROL)
         || (key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL)
     {
         model.right_pane_open = !model.right_pane_open;
+        if !model.right_pane_open && model.focus == SessionFocus::RightPane {
+            model.focus = SessionFocus::Composer;
+        }
         if model.right_pane_open && !model.viewer.initialized {
             let request_id = model.viewer.begin_refresh();
             return vec![SessionUiAction::ViewerRefresh { request_id }];
         }
         return Vec::new();
     }
+    if matches!(key.code, KeyCode::Char(']' | '5' | '\u{1d}'))
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+    {
+        if model.focus == SessionFocus::RightPane {
+            model.focus = SessionFocus::Composer;
+        } else {
+            model.right_pane_open = true;
+            model.focus = SessionFocus::RightPane;
+            if !model.viewer.initialized {
+                let request_id = model.viewer.begin_refresh();
+                return vec![SessionUiAction::ViewerRefresh { request_id }];
+            }
+        }
+        return Vec::new();
+    }
+    if matches!(key.code, KeyCode::Char('\\' | '4' | '\u{1c}'))
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+    {
+        model.right_pane_open = true;
+        model.right_pane_pinned = !model.right_pane_pinned;
+        model.right_pane_width = None;
+        set_notice(
+            model,
+            if model.right_pane_pinned {
+                "Workspace split pinned (50% / 50%)"
+            } else {
+                "Workspace split elastic (30% rail / 54% reader)"
+            },
+        );
+        return Vec::new();
+    }
     if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
         model.tools_expanded = !model.tools_expanded;
+        model.expanded_actions.clear();
+        model.toggled_thinking.clear();
         return Vec::new();
     }
     if key.code == KeyCode::F(6) {
+        model.viewer_manual_override = true;
         let next_tab = model.right_pane_tab.next();
         return switch_right_pane_tab(model, next_tab);
     }
@@ -2077,93 +4023,212 @@ fn reduce_key_at(model: &mut SessionUiModel, key: KeyEvent, now: Instant) -> Vec
         }
     }
     if key.modifiers == KeyModifiers::ALT {
+        model.viewer_manual_override = true;
         match key.code {
-            KeyCode::Char('1') => return switch_right_pane_tab(model, RightPaneTab::Overview),
+            KeyCode::Char('1') => return switch_right_pane_tab(model, RightPaneTab::Changes),
             KeyCode::Char('2') => return switch_right_pane_tab(model, RightPaneTab::Files),
-            KeyCode::Char('3') => return switch_right_pane_tab(model, RightPaneTab::Diff),
             KeyCode::Up if right_pane_visible(model) => {
-                match model.right_pane_tab {
-                    RightPaneTab::Files if model.viewer_files_in_preview => {
-                        model.viewer_v_scroll = model.viewer_v_scroll.saturating_sub(3);
-                    }
-                    RightPaneTab::Files => {
-                        model.viewer_tree_index = model.viewer_tree_index.saturating_sub(1);
-                    }
-                    RightPaneTab::Diff => {
-                        let changed = merged_changed_files(model);
-                        if !changed.is_empty() {
-                            model.viewer_diff_index = model.viewer_diff_index.saturating_sub(1);
-                            if let Some((path, _, _)) = changed.get(model.viewer_diff_index) {
-                                return open_file_in_diff(model, path.clone());
-                            }
-                        }
-                    }
-                    RightPaneTab::Overview => {}
-                }
-                return Vec::new();
+                return reduce_right_pane_key(
+                    model,
+                    KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+                );
             }
             KeyCode::Down if right_pane_visible(model) => {
-                match model.right_pane_tab {
-                    RightPaneTab::Files if model.viewer_files_in_preview => {
-                        model.viewer_v_scroll = model.viewer_v_scroll.saturating_add(3);
-                    }
-                    RightPaneTab::Files if !model.viewer.tree.is_empty() => {
-                        model.viewer_tree_index = (model.viewer_tree_index + 1)
-                            .min(model.viewer.tree.len().saturating_sub(1));
-                    }
-                    RightPaneTab::Diff => {
-                        let changed = merged_changed_files(model);
-                        if !changed.is_empty() {
-                            model.viewer_diff_index =
-                                (model.viewer_diff_index + 1).min(changed.len().saturating_sub(1));
-                            if let Some((path, _, _)) = changed.get(model.viewer_diff_index) {
-                                return open_file_in_diff(model, path.clone());
-                            }
-                        }
-                    }
-                    RightPaneTab::Files | RightPaneTab::Overview => {}
-                }
-                return Vec::new();
+                return reduce_right_pane_key(
+                    model,
+                    KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                );
             }
             KeyCode::Left if right_pane_visible(model) => {
-                if model.viewer_h_scroll > 0 {
-                    model.viewer_h_scroll = model.viewer_h_scroll.saturating_sub(6);
-                } else if model.right_pane_tab == RightPaneTab::Files
-                    && model.viewer_files_in_preview
-                {
-                    model.viewer_files_in_preview = false;
-                    model.viewer_v_scroll = 0;
-                }
-                return Vec::new();
+                return reduce_right_pane_key(
+                    model,
+                    KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+                );
             }
             KeyCode::Right if right_pane_visible(model) => {
-                model.viewer_h_scroll = model.viewer_h_scroll.saturating_add(6);
-                return Vec::new();
+                return reduce_right_pane_key(
+                    model,
+                    KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+                );
             }
-            KeyCode::Enter
-                if right_pane_visible(model) && model.right_pane_tab == RightPaneTab::Files =>
-            {
-                if let Some(entry) = model.viewer.tree.get(model.viewer_tree_index).cloned() {
-                    if entry.is_dir {
-                        if entry.is_expanded {
-                            model.viewer.collapse_directory(&entry.path);
-                            return Vec::new();
-                        }
-                        return vec![SessionUiAction::ViewerExpandDir {
-                            refresh_gen: model.viewer.refresh_gen(),
-                            path: entry.path,
-                        }];
-                    }
-                    return open_file_in_preview(model, entry.path);
-                }
+            KeyCode::Enter if right_pane_visible(model) => {
+                return reduce_right_pane_key(
+                    model,
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                );
             }
             _ => {}
         }
     }
     match model.focus {
         SessionFocus::Composer => reduce_composer_key(model, key),
+        SessionFocus::RightPane => reduce_right_pane_key(model, key),
         SessionFocus::Navigation => reduce_navigation_key(model, key),
     }
+}
+
+#[allow(clippy::too_many_lines)]
+fn reduce_right_pane_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<SessionUiAction> {
+    model.viewer_manual_override = true;
+    match key.code {
+        KeyCode::Char('1') if key.modifiers.is_empty() => {
+            return switch_right_pane_tab(model, RightPaneTab::Changes);
+        }
+        KeyCode::Char('2') if key.modifiers.is_empty() => {
+            return switch_right_pane_tab(model, RightPaneTab::Files);
+        }
+        KeyCode::Tab if key.modifiers.is_empty() => {
+            let next_tab = model.right_pane_tab.next();
+            return switch_right_pane_tab(model, next_tab);
+        }
+        KeyCode::Char('z') if key.modifiers.is_empty() => {
+            model.right_pane_pinned = !model.right_pane_pinned;
+            model.right_pane_width = None;
+            return Vec::new();
+        }
+        KeyCode::Char('?') if key.modifiers.is_empty() => {
+            model.help = true;
+            return Vec::new();
+        }
+        KeyCode::Char('@') => {
+            let _ = cite_into_composer(model);
+            return Vec::new();
+        }
+        _ => {}
+    }
+
+    if let Some(reader) = model.viewer_reader.clone() {
+        match key.code {
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('h') if key.modifiers.is_empty() => {
+                close_right_reader(model);
+            }
+            KeyCode::Left if key.modifiers.is_empty() => {
+                if model.viewer_h_scroll > 0 {
+                    model.viewer_h_scroll = model.viewer_h_scroll.saturating_sub(6);
+                } else {
+                    close_right_reader(model);
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') if key.modifiers.is_empty() => {
+                model.viewer_h_scroll = model.viewer_h_scroll.saturating_add(6);
+            }
+            KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
+                move_reader_line_selection(model, -1, false);
+            }
+            KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
+                move_reader_line_selection(model, 1, false);
+            }
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                move_reader_line_selection(model, -1, true);
+            }
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                move_reader_line_selection(model, 1, true);
+            }
+            KeyCode::Char('K') => move_reader_line_selection(model, -1, true),
+            KeyCode::Char('J') => move_reader_line_selection(model, 1, true),
+            KeyCode::PageUp => move_reader_line_selection(model, -10, false),
+            KeyCode::PageDown => move_reader_line_selection(model, 10, false),
+            KeyCode::Char('[') if key.modifiers.is_empty() => {
+                return step_reader_changed_file(model, -1);
+            }
+            KeyCode::Char(']') if key.modifiers.is_empty() => {
+                return step_reader_changed_file(model, 1);
+            }
+            KeyCode::Char('d') if key.modifiers.is_empty() => {
+                if let RightReaderTarget::File { path, origin, .. } = reader {
+                    return open_file_in_diff_from(model, path, origin);
+                }
+            }
+            KeyCode::Char('p' | 'f') if key.modifiers.is_empty() => {
+                if let RightReaderTarget::File { path, origin, .. } = reader {
+                    return open_file_in_preview_from(model, path, origin);
+                }
+            }
+            _ => {}
+        }
+        return Vec::new();
+    }
+
+    // Index Rail keyboard handling (`Changes` + `Checks` | `Files` tree).
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('i') if key.modifiers.is_empty() => {
+            model.focus = SessionFocus::Composer;
+        }
+        KeyCode::Char('q') if key.modifiers.is_empty() => {
+            return vec![SessionUiAction::Quit];
+        }
+        KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
+            match model.right_pane_tab {
+                RightPaneTab::Changes => {
+                    model.viewer_diff_index = model.viewer_diff_index.saturating_sub(1);
+                }
+                RightPaneTab::Files => {
+                    model.viewer_tree_index = model.viewer_tree_index.saturating_sub(1);
+                }
+            }
+            sync_rail_selection_into_view(model);
+        }
+        KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
+            match model.right_pane_tab {
+                RightPaneTab::Changes => {
+                    let total =
+                        merged_changed_files(model).len() + session_check_items(model).len();
+                    if total > 0 {
+                        model.viewer_diff_index = (model.viewer_diff_index + 1).min(total - 1);
+                    }
+                }
+                RightPaneTab::Files => {
+                    let total = model.viewer.tree.len();
+                    if total > 0 {
+                        model.viewer_tree_index = (model.viewer_tree_index + 1).min(total - 1);
+                    }
+                }
+            }
+            sync_rail_selection_into_view(model);
+        }
+        KeyCode::Left | KeyCode::Char('h') if key.modifiers.is_empty() => {
+            if model.right_pane_tab == RightPaneTab::Files
+                && let Some(entry) = model.viewer.tree.get(model.viewer_tree_index).cloned()
+                && entry.is_dir
+                && entry.is_expanded
+            {
+                model.viewer.collapse_directory(&entry.path);
+            }
+        }
+        KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') if key.modifiers.is_empty() => {
+            match model.right_pane_tab {
+                RightPaneTab::Changes => {
+                    let changed = merged_changed_files(model);
+                    let checks = session_check_items(model);
+                    let idx = model.viewer_diff_index;
+                    if idx < changed.len() {
+                        return open_file_in_diff(model, changed[idx].0.clone());
+                    } else if idx < changed.len() + checks.len() {
+                        open_check_in_reader(model, idx - changed.len());
+                    }
+                }
+                RightPaneTab::Files => {
+                    if let Some(entry) = model.viewer.tree.get(model.viewer_tree_index).cloned() {
+                        if entry.is_dir {
+                            if entry.is_expanded {
+                                if key.code == KeyCode::Enter {
+                                    model.viewer.collapse_directory(&entry.path);
+                                }
+                                return Vec::new();
+                            }
+                            return vec![SessionUiAction::ViewerExpandDir {
+                                refresh_gen: model.viewer.refresh_gen(),
+                                path: entry.path,
+                            }];
+                        }
+                        return open_file_in_preview(model, entry.path);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Vec::new()
 }
 
 fn session_blocks_overlays(session: &SessionSnapshot) -> bool {
@@ -2175,10 +4240,18 @@ fn session_blocks_overlays(session: &SessionSnapshot) -> bool {
     ) || session.pending.is_some()
 }
 
+fn session_accepts_prompt_submission(session: &SessionSnapshot) -> bool {
+    latte_core::snapshot_accepts_idle_follow_up(session)
+}
+
 fn close_overlays_for_blocking_session(model: &mut SessionUiModel) {
     model.command_palette = false;
+    model.command_query.clear();
+    model.command_filter_active = false;
     model.help = false;
     model.session_picker = false;
+    model.session_query.clear();
+    model.session_filter_active = false;
     model.model_picker = None;
 }
 
@@ -2281,23 +4354,226 @@ fn reduce_slash_popup_key(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileMentionCandidate {
+    path: String,
+    is_dir: bool,
+    is_expanded: bool,
+    status: Option<ViewerGitStatus>,
+}
+
+/// Returns `(token_byte_start, token_byte_end, query_without_at)` when the
+/// token immediately before the cursor in `model.composer` is an active `@`
+/// workspace file mention.
+fn active_file_mention_token(model: &SessionUiModel) -> Option<(usize, usize, String)> {
+    if model.focus != SessionFocus::Composer
+        || model.pending_submission.is_some()
+        || model.help
+        || model.command_palette
+        || model.session_picker
+        || model.model_picker.is_some()
+        || model
+            .selected_session()
+            .is_some_and(session_blocks_overlays)
+    {
+        return None;
+    }
+    let caret = cursor_byte_pos(&model.composer, model.composer_tail_offset);
+    let prefix = &model.composer[..caret];
+    let token_start = prefix.rfind(char::is_whitespace).map_or(0, |ws| {
+        ws + prefix[ws..].chars().next().map_or(1, char::len_utf8)
+    });
+    let token = &model.composer[token_start..caret];
+    let query = token.strip_prefix('@')?;
+    if query.contains(':') || query.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if model.file_mention_dismissed.as_deref() == Some(token) {
+        return None;
+    }
+    Some((token_start, caret, query.to_owned()))
+}
+
+fn file_mention_candidates(model: &SessionUiModel) -> Vec<FileMentionCandidate> {
+    let Some((_, _, query)) = active_file_mention_token(model) else {
+        return Vec::new();
+    };
+    let q_lower = query.to_ascii_lowercase();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for entry in &model.viewer.tree {
+        if seen.insert(entry.path.clone()) {
+            out.push(FileMentionCandidate {
+                path: entry.path.clone(),
+                is_dir: entry.is_dir,
+                is_expanded: entry.is_expanded,
+                status: entry.status,
+            });
+        }
+    }
+    for (path, status, _) in merged_changed_files(model) {
+        if seen.insert(path.clone()) {
+            out.push(FileMentionCandidate {
+                path,
+                is_dir: false,
+                is_expanded: false,
+                status: Some(status),
+            });
+        }
+    }
+    out.retain(|cand| q_lower.is_empty() || cand.path.to_ascii_lowercase().contains(&q_lower));
+    out.sort_by_key(|cand| {
+        let lower = cand.path.to_ascii_lowercase();
+        let prefix_rank = u8::from(!lower.starts_with(&q_lower));
+        let base_rank = u8::from(
+            !lower
+                .rsplit('/')
+                .next()
+                .is_some_and(|b| b.starts_with(&q_lower)),
+        );
+        (prefix_rank, base_rank, cand.path.len())
+    });
+    out.truncate(24);
+    out
+}
+
+fn apply_file_mention_completion(
+    model: &mut SessionUiModel,
+    candidate: &FileMentionCandidate,
+) -> Vec<SessionUiAction> {
+    let Some((start, end, _)) = active_file_mention_token(model) else {
+        return Vec::new();
+    };
+    let replacement = if candidate.is_dir {
+        format!("@{}/", candidate.path)
+    } else {
+        format!("@{} ", candidate.path)
+    };
+    model.composer.replace_range(start..end, &replacement);
+    let new_caret = start + replacement.len();
+    model.composer_tail_offset = model.composer.len().saturating_sub(new_caret);
+    model.file_mention_index = 0;
+    model.file_mention_dismissed = None;
+    if candidate.is_dir && !candidate.is_expanded {
+        return vec![SessionUiAction::ViewerExpandDir {
+            refresh_gen: model.viewer.refresh_gen(),
+            path: candidate.path.clone(),
+        }];
+    }
+    Vec::new()
+}
+
+fn reduce_file_mention_key(
+    model: &mut SessionUiModel,
+    key: KeyEvent,
+) -> Option<Vec<SessionUiAction>> {
+    let (start, end, _) = active_file_mention_token(model)?;
+    let candidates = file_mention_candidates(model);
+    if candidates.is_empty() {
+        return None;
+    }
+    match key.code {
+        KeyCode::Esc => {
+            model.file_mention_dismissed = Some(model.composer[start..end].to_owned());
+            Some(Vec::new())
+        }
+        KeyCode::Up if key.modifiers.is_empty() => {
+            model.file_mention_index = model.file_mention_index.saturating_sub(1);
+            Some(Vec::new())
+        }
+        KeyCode::Down if key.modifiers.is_empty() => {
+            model.file_mention_index =
+                (model.file_mention_index + 1).min(candidates.len().saturating_sub(1));
+            Some(Vec::new())
+        }
+        KeyCode::Tab | KeyCode::Enter if key.modifiers.is_empty() => {
+            let idx = model.file_mention_index.min(candidates.len() - 1);
+            Some(apply_file_mention_completion(model, &candidates[idx]))
+        }
+        _ => None,
+    }
+}
+
+fn filtered_commands(model: &SessionUiModel) -> Vec<&'static CommandDescriptor> {
+    let q = model
+        .command_query
+        .trim()
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    BUILTINS
+        .iter()
+        .filter(|cmd| {
+            q.is_empty()
+                || cmd.name.to_ascii_lowercase().contains(&q)
+                || cmd
+                    .aliases
+                    .iter()
+                    .any(|a| a.to_ascii_lowercase().contains(&q))
+                || cmd.description.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
 fn reduce_palette_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<SessionUiAction> {
+    let commands = filtered_commands(model);
     match key.code {
         KeyCode::Esc => {
             model.command_palette = false;
+            model.command_query.clear();
+            model.command_filter_active = false;
         }
         KeyCode::Char('p') if key.modifiers == KeyModifiers::CONTROL => {
             model.command_palette = false;
+            model.command_query.clear();
+            model.command_filter_active = false;
         }
-        KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
+        KeyCode::Up if key.modifiers.is_empty() => {
             model.command_index = model.command_index.saturating_sub(1);
         }
-        KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
-            model.command_index = (model.command_index + 1).min(BUILTINS.len() - 1);
+        KeyCode::Down if key.modifiers.is_empty() => {
+            model.command_index = (model.command_index + 1).min(commands.len().saturating_sub(1));
+        }
+        KeyCode::Char('k')
+            if key.modifiers.is_empty()
+                && !model.command_filter_active
+                && model.command_query.is_empty() =>
+        {
+            model.command_index = model.command_index.saturating_sub(1);
+        }
+        KeyCode::Char('j')
+            if key.modifiers.is_empty()
+                && !model.command_filter_active
+                && model.command_query.is_empty() =>
+        {
+            model.command_index = (model.command_index + 1).min(commands.len().saturating_sub(1));
+        }
+        KeyCode::Char('/')
+            if key.modifiers.is_empty()
+                && !model.command_filter_active
+                && model.command_query.is_empty() =>
+        {
+            model.command_filter_active = true;
+        }
+        KeyCode::Backspace if key.modifiers.is_empty() => {
+            pop_grapheme(&mut model.command_query);
+            model.command_index = 0;
+        }
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) && !ch.is_control() => {
+            if model.command_query.len() < 128 {
+                model.command_filter_active = true;
+                model.command_query.push(ch);
+                model.command_index = 0;
+            }
         }
         KeyCode::Enter => {
-            let command = &BUILTINS[model.command_index.min(BUILTINS.len().saturating_sub(1))];
+            let Some(&command) =
+                commands.get(model.command_index.min(commands.len().saturating_sub(1)))
+            else {
+                return Vec::new();
+            };
             model.command_palette = false;
+            model.command_query.clear();
+            model.command_filter_active = false;
             if let CommandAvailability::Disabled { reason } =
                 command_availability(command.id, &command_context(model))
             {
@@ -2319,21 +4595,90 @@ fn reduce_palette_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<SessionU
     Vec::new()
 }
 
+fn filtered_sessions(model: &SessionUiModel) -> Vec<&SessionSummary> {
+    let q = model.session_query.trim().to_ascii_lowercase();
+    model
+        .session_catalog
+        .iter()
+        .filter(|s| {
+            q.is_empty()
+                || s.title.to_ascii_lowercase().contains(&q)
+                || s.model.to_ascii_lowercase().contains(&q)
+                || s.session_id.to_string().to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
 fn reduce_session_picker_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<SessionUiAction> {
+    let sessions = filtered_sessions(model);
     match key.code {
-        KeyCode::Esc => model.session_picker = false,
-        KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
+        KeyCode::Esc => {
+            if model.session_filter_active || !model.session_query.is_empty() {
+                model.session_query.clear();
+                model.session_filter_active = false;
+                model.session_index = 0;
+            } else {
+                model.session_picker = false;
+            }
+        }
+        KeyCode::Char('s') if key.modifiers == KeyModifiers::CONTROL => {
+            model.session_picker = false;
+            model.session_query.clear();
+            model.session_filter_active = false;
+        }
+        KeyCode::Up if key.modifiers.is_empty() => {
             model.session_index = model.session_index.saturating_sub(1);
         }
-        KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
-            model.session_index =
-                (model.session_index + 1).min(model.session_catalog.len().saturating_sub(1));
+        KeyCode::Down if key.modifiers.is_empty() => {
+            model.session_index = (model.session_index + 1).min(sessions.len().saturating_sub(1));
+        }
+        KeyCode::Char('k')
+            if key.modifiers.is_empty()
+                && !model.session_filter_active
+                && model.session_query.is_empty() =>
+        {
+            model.session_index = model.session_index.saturating_sub(1);
+        }
+        KeyCode::Char('j')
+            if key.modifiers.is_empty()
+                && !model.session_filter_active
+                && model.session_query.is_empty() =>
+        {
+            model.session_index = (model.session_index + 1).min(sessions.len().saturating_sub(1));
+        }
+        KeyCode::Char('/')
+            if key.modifiers.is_empty()
+                && !model.session_filter_active
+                && model.session_query.is_empty() =>
+        {
+            model.session_filter_active = true;
+        }
+        KeyCode::Backspace if key.modifiers.is_empty() => {
+            pop_grapheme(&mut model.session_query);
+            if model.session_query.is_empty() {
+                model.session_filter_active = false;
+            }
+            model.session_index = 0;
+        }
+        KeyCode::Char(ch)
+            if model.session_filter_active
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !ch.is_control() =>
+        {
+            if model.session_query.len() < 128 {
+                model.session_query.push(ch);
+                model.session_index = 0;
+            }
         }
         KeyCode::Enter => {
-            if let Some(session) = model.session_catalog.get(model.session_index) {
-                return vec![SessionUiAction::OpenSession {
-                    session_id: session.session_id,
-                }];
+            if let Some(session) = sessions
+                .get(model.session_index.min(sessions.len().saturating_sub(1)))
+                .copied()
+            {
+                let session_id = session.session_id;
+                model.session_query.clear();
+                model.session_filter_active = false;
+                return vec![SessionUiAction::OpenSession { session_id }];
             }
         }
         _ => {}
@@ -2414,6 +4759,9 @@ fn reduce_model_picker_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<Ses
     };
     match key.code {
         KeyCode::Esc => model.model_picker = None,
+        KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => {
+            model.model_picker = None;
+        }
         KeyCode::Up if key.modifiers.is_empty() => {
             picker.index = picker.index.saturating_sub(1);
         }
@@ -2436,10 +4784,13 @@ fn reduce_model_picker_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<Ses
             };
             model.model_picker = None;
             if let Some(session) = model.selected_session() {
-                if !session.lifecycle.accepts_follow_up()
-                    || session.active_turn_id.is_some()
-                    || session.pending.is_some()
-                {
+                if !session_accepts_prompt_submission(session) {
+                    if session.lifecycle == SessionLifecycle::Failed {
+                        set_notice(
+                            model,
+                            "Model switching is unavailable on a failed session — use /new or /fork",
+                        );
+                    }
                     model.status =
                         "Model switching is disabled while work or a request is active".into();
                     return Vec::new();
@@ -2523,6 +4874,7 @@ fn dispatch_builtin(
             model.command_notice = None;
             model.submission_error = None;
             model.progress.clear();
+            model.toggled_thinking.remove("thinking:live");
             model.scroll = 0;
             model.status = "New session draft".into();
             Vec::new()
@@ -2725,6 +5077,7 @@ fn dispatch_session_search(model: &mut SessionUiModel, argument: &str) -> Vec<Se
     }]
 }
 
+#[allow(clippy::too_many_lines)]
 fn reduce_composer_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<SessionUiAction> {
     match key.code {
         KeyCode::Esc => {
@@ -2757,7 +5110,7 @@ fn reduce_composer_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<Session
         }
         KeyCode::PageUp => {
             model.scroll = model.scroll.saturating_add(8);
-            return Vec::new();
+            return maybe_load_older_transcript_near_top(model);
         }
         KeyCode::PageDown => {
             model.scroll = model.scroll.saturating_sub(8);
@@ -2821,7 +5174,13 @@ fn reduce_composer_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<Session
         model.history_index = None;
         model.slash_index = 0;
         model.slash_popup_state = SlashPopupState::Eligible;
+        model.file_mention_index = 0;
+        model.file_mention_dismissed = None;
         model.command_notice = None;
+        if active_file_mention_token(model).is_some() && !model.viewer.initialized {
+            let request_id = model.viewer.begin_refresh();
+            return vec![SessionUiAction::ViewerRefresh { request_id }];
+        }
     }
     Vec::new()
 }
@@ -2841,9 +5200,15 @@ fn reduce_navigation_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<Sessi
         KeyCode::Down | KeyCode::Char('j') => {
             model.navigation_index = (model.navigation_index + 1).min(keys.len().saturating_sub(1));
         }
-        KeyCode::PageUp => model.scroll = model.scroll.saturating_add(8),
+        KeyCode::PageUp => {
+            model.scroll = model.scroll.saturating_add(8);
+            return maybe_load_older_transcript_near_top(model);
+        }
         KeyCode::PageDown => model.scroll = model.scroll.saturating_sub(8),
-        KeyCode::Home => model.scroll = u16::MAX,
+        KeyCode::Home => {
+            model.scroll = u16::MAX;
+            return trigger_older_transcript_load(model);
+        }
         KeyCode::Enter | KeyCode::Char(' ') => {
             if let Some(key) = keys.get(model.navigation_index)
                 && !model.expanded_actions.remove(key)
@@ -2866,20 +5231,45 @@ fn reduce_navigation_key(model: &mut SessionUiModel, key: KeyEvent) -> Vec<Sessi
     Vec::new()
 }
 
-fn reduce_paste(model: &mut SessionUiModel, value: &str) {
+fn append_bounded_filter_query(target: &mut String, value: &str, max_bytes: usize) -> bool {
+    let before = target.len();
+    for ch in value.chars().filter(|ch| !ch.is_control()) {
+        if target.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        target.push(ch);
+    }
+    target.len() != before
+}
+
+fn reduce_paste(model: &mut SessionUiModel, value: &str) -> Vec<SessionUiAction> {
     model.ctrl_c_exit_armed_until = None;
     model.ctrl_c_last_observed_at = None;
+    if let Some(session) = model.selected_session().cloned()
+        && let Some(SessionPendingRequest::Permission { request_id, .. }) = session.pending.as_ref()
+    {
+        if model.authority_enabled()
+            && model.permission_was_rendered(session.session_id, request_id)
+        {
+            match classify_permission_paste(value, model.permission_focus) {
+                PermissionPasteOutcome::Dispatch(choice) => {
+                    return dispatch_permission_choice(model, &session, request_id, choice);
+                }
+                PermissionPasteOutcome::StepFocus { forward } => {
+                    step_permission_focus(model, forward);
+                }
+                PermissionPasteOutcome::Ignore => {}
+            }
+        }
+        return Vec::new();
+    }
     let blocked = model.pending_input_submission.is_some()
         || model.reconciliation_confirmation.is_some()
-        || model.selected_session().is_some_and(|session| {
-            session.lifecycle == SessionLifecycle::ReconciliationRequired
-                || matches!(
-                    session.pending,
-                    Some(SessionPendingRequest::Permission { .. })
-                )
-        });
+        || model
+            .selected_session()
+            .is_some_and(|session| session.lifecycle == SessionLifecycle::ReconciliationRequired);
     if blocked {
-        return;
+        return Vec::new();
     }
     if model
         .selected_session()
@@ -2891,7 +5281,32 @@ fn reduce_paste(model: &mut SessionUiModel, value: &str) {
             value,
             16 * 1024,
         );
-    } else if model.focus == SessionFocus::Composer {
+        return Vec::new();
+    }
+    if model.help {
+        return Vec::new();
+    }
+    if let Some(picker) = model.model_picker.as_mut() {
+        if append_bounded_filter_query(&mut picker.query, value, 256) {
+            picker.index = 0;
+        }
+        return Vec::new();
+    }
+    if model.session_picker {
+        if append_bounded_filter_query(&mut model.session_query, value, 128) {
+            model.session_filter_active = true;
+            model.session_index = 0;
+        }
+        return Vec::new();
+    }
+    if model.command_palette {
+        if append_bounded_filter_query(&mut model.command_query, value, 128) {
+            model.command_filter_active = true;
+            model.command_index = 0;
+        }
+        return Vec::new();
+    }
+    if model.focus == SessionFocus::Composer {
         insert_editor_text_at_cursor(
             &mut model.composer,
             &mut model.composer_tail_offset,
@@ -2903,6 +5318,7 @@ fn reduce_paste(model: &mut SessionUiModel, value: &str) {
         model.slash_popup_state = SlashPopupState::Eligible;
         model.command_notice = None;
     }
+    Vec::new()
 }
 
 fn record_progress(model: &mut SessionUiModel, progress: SessionTransientProgress) {
@@ -2910,6 +5326,26 @@ fn record_progress(model: &mut SessionUiModel, progress: SessionTransientProgres
         return;
     }
     match progress {
+        SessionTransientProgress::ThinkingDelta { turn_id, text } => {
+            if let Some(SessionTransientProgress::ThinkingDelta {
+                text: current, ..
+            }) = model.progress.iter_mut().rev().find(|item| {
+                matches!(
+                    item,
+                    SessionTransientProgress::ThinkingDelta { turn_id: candidate, .. }
+                        if *candidate == turn_id
+                )
+            }) {
+                append_bounded(current, &text, latte_core::SESSION_TEXT_CAP_BYTES);
+                return;
+            }
+            if model.progress.len() >= 64 {
+                model.progress.remove(0);
+            }
+            model
+                .progress
+                .push(SessionTransientProgress::ThinkingDelta { turn_id, text });
+        }
         SessionTransientProgress::AssistantDelta { turn_id, text } => {
             if let Some(SessionTransientProgress::AssistantDelta {
                 turn_id: current_turn,
@@ -3294,17 +5730,23 @@ fn submit_composer(model: &mut SessionUiModel) -> Vec<SessionUiAction> {
         return Vec::new();
     }
     if let Some(session) = model.selected_session()
-        && session.lifecycle != SessionLifecycle::Ready
+        && !session_accepts_prompt_submission(session)
         && !(session.lifecycle == SessionLifecycle::Running
             && session.active_turn_id.is_some()
             && session.pending.is_none())
     {
+        set_notice(
+            model,
+            "Session ended with a terminal failure — use /new, /fork, or /sessions",
+        );
         model.status =
             "This session has no runnable child; use /new or /sessions before submitting".into();
         return Vec::new();
     }
     let prompt = std::mem::take(&mut model.composer);
     model.composer_tail_offset = 0;
+    model.viewer_manual_override = false;
+    model.file_mention_dismissed = None;
     model.history_index = None;
     model.history_saved_draft.clear();
     if model.history.last() != Some(&prompt) {
@@ -3342,7 +5784,7 @@ fn dispatch_confirmed_session_submission(
         #[cfg(not(test))]
         let queue_free = true;
         session.session_id == session_id
-            && (session.lifecycle == SessionLifecycle::Ready
+            && (session_accepts_prompt_submission(session)
                 || (session.lifecycle == SessionLifecycle::Running
                     && session.active_turn_id.is_some()
                     && session.pending.is_none()
@@ -3386,12 +5828,13 @@ fn dispatch_prompt_submission_now(
     });
     model.queued_submission = None;
     model.submission_error = None;
+    model.viewer_manual_override = false;
     let prior_uncertain = model.uncertain_queue_retry.take();
     let matching_uncertain_qid =
         matching_uncertain_queue_id(prior_uncertain.as_ref(), session_id, &prompt);
     match model.selected_session() {
         None => dispatch_draft_submission(model, submission_id, prompt),
-        Some(session) if session.lifecycle == SessionLifecycle::Ready => {
+        Some(session) if session_accepts_prompt_submission(session) => {
             let session_id = session.session_id;
             let expected_session_revision = session.session_revision;
             let expected_permission_mode = Some(session.permission_mode);
@@ -4000,24 +6443,24 @@ enum VisualState {
     Complete,
 }
 
-pub const TERMINAL: Color = palette::CANVAS;
-pub const TERMINAL_DEEP: Color = palette::PANE;
-pub const SURFACE: Color = palette::COMPOSER;
-pub const SURFACE_STRONG: Color = palette::USER_CARD;
-pub const LINE: Color = palette::BORDER;
-pub const LINE_SOFT: Color = palette::HAIRLINE;
-pub const TEXT: Color = palette::TEXT;
-pub const TEXT_SOFT: Color = palette::TEXT_SOFT;
-pub const MUTED: Color = palette::MUTED;
-pub const FAINT: Color = palette::FAINT;
-pub const LATTE: Color = palette::LATTE;
-pub const LATTE_BRIGHT: Color = palette::LATTE_BRIGHT;
-pub const GREEN: Color = palette::SUCCESS;
-pub const CYAN: Color = palette::INFO;
-pub const RED: Color = palette::DANGER;
-pub const AMBER: Color = palette::WARNING;
-pub const DIFF_ADD: Color = palette::SUCCESS;
-pub const DIFF_REMOVE: Color = palette::DANGER;
+pub const TERMINAL: Color = Color::Reset;
+pub const TERMINAL_DEEP: Color = Color::Rgb(0x10, 0x10, 0x0F);
+pub const SURFACE: Color = Color::Rgb(0x19, 0x18, 0x17);
+pub const SURFACE_STRONG: Color = Color::Rgb(0x20, 0x1F, 0x1D);
+pub const LINE: Color = Color::Rgb(0x30, 0x30, 0x36);
+pub const LINE_SOFT: Color = Color::Rgb(0x56, 0x56, 0x60);
+pub const TEXT: Color = Color::Rgb(0xE4, 0xE4, 0xE7);
+pub const TEXT_SOFT: Color = Color::Rgb(0xA8, 0xA8, 0xB0);
+pub const MUTED: Color = Color::Rgb(0x74, 0x74, 0x7C);
+pub const FAINT: Color = Color::Rgb(0x52, 0x52, 0x5A);
+pub const LATTE: Color = Color::Rgb(0x7C, 0xA6, 0xF2);
+pub const LATTE_BRIGHT: Color = Color::Rgb(0x7C, 0xA6, 0xF2);
+pub const GREEN: Color = Color::Rgb(0x6B, 0xC4, 0x8D);
+pub const CYAN: Color = Color::Rgb(0x8A, 0xB8, 0xE6);
+pub const RED: Color = Color::Rgb(0xE5, 0x73, 0x73);
+pub const AMBER: Color = Color::Rgb(0xE5, 0xB5, 0x67);
+pub const DIFF_ADD: Color = Color::Rgb(0x6B, 0xC4, 0x8D);
+pub const DIFF_REMOVE: Color = Color::Rgb(0xE5, 0x73, 0x73);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewportTier {
@@ -4026,65 +6469,27 @@ enum ViewportTier {
     Narrow,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IdleComposition {
-    Expanded,
-    Wide,
-    Stacked,
-    Compact,
-}
-
-impl IdleComposition {
-    const fn for_area(area: Rect, tier: ViewportTier) -> Self {
-        match (tier, area.height) {
-            (ViewportTier::Wide, 52..) => Self::Expanded,
-            (ViewportTier::Wide, _) => Self::Wide,
-            (ViewportTier::Medium, _) => Self::Stacked,
-            (ViewportTier::Narrow, _) => Self::Compact,
-        }
-    }
-
-    const fn header_height(self) -> u16 {
-        match self {
-            Self::Expanded => 20,
-            Self::Wide | Self::Compact => 12,
-            Self::Stacked => 15,
-        }
-    }
-}
-
 impl ViewportTier {
     const fn for_width(width: u16) -> Self {
         if width >= 110 {
             Self::Wide
-        } else if width >= 78 {
+        } else if width >= 76 {
             Self::Medium
         } else {
             Self::Narrow
         }
     }
 
-    const fn compact_inset(self) -> u16 {
+    const fn stage_inset(self) -> u16 {
         match self {
             Self::Wide | Self::Medium => 3,
             Self::Narrow => 2,
         }
     }
 
-    const fn idle_inset(self) -> u16 {
-        match self {
-            Self::Wide => 7,
-            Self::Medium => 4,
-            Self::Narrow => 2,
-        }
-    }
-
+    #[cfg(test)]
     const fn idle_composer_inset(self) -> u16 {
-        match self {
-            Self::Wide => 6,
-            Self::Medium => 4,
-            Self::Narrow => 2,
-        }
+        self.stage_inset()
     }
 }
 
@@ -4097,10 +6502,11 @@ struct ViewportLayout {
     center: Rect,
     header: Rect,
     transcript: Rect,
+    queue_bar: Rect,
     composer: Rect,
+    whisper_rows: u16,
     transcript_inset: u16,
     composer_inset: u16,
-    idle_composition: IdleComposition,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4125,6 +6531,10 @@ struct PermissionPresentation {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PresentationItem {
+    Thinking {
+        key: String,
+        text: String,
+    },
     Message {
         kind: TranscriptKind,
         text: String,
@@ -4268,7 +6678,15 @@ fn project_transcript(session: &SessionSnapshot) -> Vec<TurnPresentation> {
                             })
                         });
                         if let Some(PresentationItem::Action { state, .. }) = folded {
-                            *state = ActivityState::Running;
+                            *state = if turn_id == session.active_turn_id
+                                && matches!(
+                                    session.lifecycle,
+                                    SessionLifecycle::Running | SessionLifecycle::WaitingInput
+                                ) {
+                                ActivityState::Running
+                            } else {
+                                ActivityState::Recorded
+                            };
                         } else {
                             items.push(PresentationItem::Message {
                                 kind: TranscriptKind::System,
@@ -4281,6 +6699,21 @@ fn project_transcript(session: &SessionSnapshot) -> Vec<TurnPresentation> {
                         }
                     }
                     TranscriptKind::Completion => {
+                        if let Some(thinking) = assistant_thinking_text(entry) {
+                            let duplicate_prior = items.iter().rev().any(|item| {
+                                matches!(
+                                    item,
+                                    PresentationItem::Thinking { text: prior, .. }
+                                        if prior.trim() == thinking.trim()
+                                )
+                            });
+                            if !duplicate_prior {
+                                items.push(PresentationItem::Thinking {
+                                    key: format!("thinking:{}", entry.entry_id),
+                                    text: thinking,
+                                });
+                            }
+                        }
                         let text = presentation_text(
                             &entry.text,
                             latte_core::SESSION_TEXT_CAP_BYTES,
@@ -4304,6 +6737,14 @@ fn project_transcript(session: &SessionSnapshot) -> Vec<TurnPresentation> {
                         });
                     }
                     kind => {
+                        if kind == TranscriptKind::Assistant
+                            && let Some(thinking) = assistant_thinking_text(entry)
+                        {
+                            items.push(PresentationItem::Thinking {
+                                key: format!("thinking:{}", entry.entry_id),
+                                text: thinking,
+                            });
+                        }
                         let text =
                             presentation_text(&entry.text, latte_core::SESSION_TEXT_CAP_BYTES);
                         if !text.is_empty() {
@@ -4326,6 +6767,82 @@ fn project_transcript(session: &SessionSnapshot) -> Vec<TurnPresentation> {
             }
         })
         .collect()
+}
+
+fn assistant_thinking_text(entry: &TranscriptEntry) -> Option<String> {
+    let payload = entry.payload.as_ref()?;
+    if let Some(raw) = payload
+        .get("reasoning_content")
+        .and_then(serde_json::Value::as_str)
+    {
+        let clean = presentation_text(raw, latte_core::SESSION_TEXT_CAP_BYTES);
+        if !clean.trim().is_empty() {
+            return Some(clean);
+        }
+    }
+    if let Some(blocks) = payload
+        .get("thinking_blocks")
+        .and_then(serde_json::Value::as_array)
+    {
+        let mut parts = Vec::new();
+        let mut saw_redacted = false;
+        for block in blocks {
+            match block.get("type").and_then(serde_json::Value::as_str) {
+                Some("thinking") => {
+                    if let Some(text) = block.get("thinking").and_then(serde_json::Value::as_str) {
+                        let clean = presentation_text(text, latte_core::SESSION_TEXT_CAP_BYTES);
+                        if !clean.trim().is_empty() {
+                            parts.push(clean);
+                        }
+                    }
+                }
+                Some("redacted_thinking") => {
+                    saw_redacted = true;
+                }
+                _ => {}
+            }
+        }
+        if !parts.is_empty() {
+            return Some(parts.join("\n\n"));
+        }
+        if saw_redacted {
+            return Some("[Redacted reasoning]".into());
+        }
+    }
+    None
+}
+
+fn thinking_preview_summary(label: &str, text: &str, prefer_last_line: bool) -> String {
+    let candidate = if prefer_last_line {
+        text.lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+    } else {
+        text.lines().map(str::trim).find(|line| !line.is_empty())
+    };
+    let Some(raw_line) = candidate else {
+        return label.to_owned();
+    };
+    let stripped = raw_line.trim_start_matches(['#', '-', '*', '>']).trim();
+    let compact = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return label.to_owned();
+    }
+    let multi_line = text.lines().filter(|line| !line.trim().is_empty()).count() > 1;
+    let mut preview = String::new();
+    let mut truncated = false;
+    for (idx, ch) in compact.chars().enumerate() {
+        if idx >= 88 {
+            truncated = true;
+            break;
+        }
+        preview.push(ch);
+    }
+    if (truncated || multi_line) && !preview.ends_with('…') {
+        preview.push('…');
+    }
+    format!("{label} · {preview}")
 }
 
 fn payload_string(entry: &TranscriptEntry, path: &[&str]) -> Option<String> {
@@ -4397,7 +6914,11 @@ fn tool_metadata(entry: &TranscriptEntry) -> Vec<(String, String)> {
         if !command.is_empty() {
             metadata.push(("Command".into(), presentation_text(&command, 512)));
         }
-    } else if let Some(shell) = input.get("shell").and_then(serde_json::Value::as_str) {
+    } else if let Some(shell) = input
+        .get("shell")
+        .or_else(|| input.get("command"))
+        .and_then(serde_json::Value::as_str)
+    {
         let command = presentation_text(shell, 512);
         if !command.is_empty() {
             metadata.push(("Shell".into(), command));
@@ -4448,7 +6969,13 @@ fn turn_heading(session: &SessionSnapshot, turn_id: Option<TurnId>) -> String {
         .find(|turn| turn.turn_id == turn_id)
         .map_or_else(
             || "Turn activity".into(),
-            |turn| format!("Turn {} · {}", turn.turn_ordinal, turn_outcome_label(turn)),
+            |turn| {
+                format!(
+                    "Turn {} · {}",
+                    turn.turn_ordinal.saturating_add(1),
+                    turn_outcome_label(turn)
+                )
+            },
         )
 }
 
@@ -4457,16 +6984,6 @@ const fn turn_outcome_label(turn: &SessionTurnSummary) -> &'static str {
         (SessionTurnStatus::Failed, Some(FailureCode::PermissionDenied)) => "Permission denied",
         (SessionTurnStatus::Failed, Some(FailureCode::Cancelled)) => "Cancelled",
         (status, _) => turn_status_label(status),
-    }
-}
-
-const fn turn_outcome_color(turn: &SessionTurnSummary) -> Color {
-    match (turn.status, turn.failure_code) {
-        (
-            SessionTurnStatus::Failed,
-            Some(FailureCode::PermissionDenied | FailureCode::Cancelled),
-        ) => AMBER,
-        (status, _) => turn_status_color(status),
     }
 }
 
@@ -4490,6 +7007,9 @@ fn session_status_presentation(session: &SessionSnapshot) -> (&'static str, Colo
             SessionLifecycle::Failed,
             Some((SessionTurnStatus::Failed, Some(FailureCode::Cancelled))),
         ) => ("Cancelled", AMBER),
+        (SessionLifecycle::Failed, _) if latte_core::snapshot_is_reconciled_turn(session) => {
+            ("Reconciled", AMBER)
+        }
         (lifecycle, _) => (lifecycle_label(lifecycle), lifecycle_color(lifecycle)),
     }
 }
@@ -4514,537 +7034,322 @@ fn action_keys(session: Option<&SessionSnapshot>) -> Vec<String> {
             .flat_map(|group| group.items)
             .filter_map(|item| match item {
                 PresentationItem::Action { key, .. } => Some(key),
-                PresentationItem::Message { .. } | PresentationItem::Completion { .. } => None,
+                PresentationItem::Thinking { .. }
+                | PresentationItem::Message { .. }
+                | PresentationItem::Completion { .. } => None,
             })
             .collect()
     })
 }
 
-/// Renders one focused Editorial Stage transcript, rounded composer, and
-/// optional right-hand tabbed workspace pane (`Overview` | `Files` | `Diff`).
+/// Renders the Dual-Pane Pair Workbench (`Left P0 Stage` + `│` + `Right P1 Workspace`)
+/// assembled strictly from [`crate::ui`] primitives and [`crate::theme::Theme`] tokens.
 pub fn render(frame: &mut Frame<'_>, model: &SessionUiModel) {
+    let theme = &model.theme;
     let area = app_rect(frame.area());
     let visual_state = visual_state(model);
-    frame.render_widget(
-        Block::default().style(Style::default().bg(TERMINAL)),
-        frame.area(),
-    );
+    let split = SplitShell {
+        right_open: model.right_pane_open,
+        mode: active_split_mode(model),
+        custom_right_width: model.right_pane_width,
+        right_focused: model.focus == SessionFocus::RightPane || model.dragging_split,
+    };
+    let _ = split.render(frame, area, theme);
     if area.width == 0 || area.height == 0 {
         return;
     }
     let layout = viewport_layout(area, visual_state, model);
-    if let Some(div_x) = layout.divider_x {
-        let div_lines = (0..area.height)
-            .map(|_| {
-                Line::from(Span::styled(
-                    "│",
-                    Style::default().fg(LINE_SOFT).bg(TERMINAL),
-                ))
-            })
-            .collect::<Vec<_>>();
-        frame.render_widget(
-            Paragraph::new(div_lines),
-            Rect::new(div_x, area.y, 1, area.height),
-        );
-    }
     if layout.right_pane.width > 0 {
-        render_right_pane(frame, model, visual_state, layout);
+        render_right_pane(frame, model, layout);
     }
     render_header(frame, model, visual_state, layout);
-    let blocking = matches!(
-        visual_state,
-        VisualState::Permission | VisualState::Reconciliation
-    ) || model
-        .selected_session()
-        .is_some_and(session_blocks_overlays);
-    if visual_state == VisualState::Idle {
+    if visual_state == VisualState::Idle && model.pending_submission.is_none() {
         render_welcome(frame, model, layout);
     } else {
         render_transcript(frame, model, visual_state, layout);
     }
+    render_queue_bar(frame, model, layout);
     render_composer(frame, model, visual_state, layout);
-    if !blocking {
-        render_slash_suggestions(frame, model, layout);
-    }
-    if model.help && !blocking {
-        let overlay = centered(area, 78, 65);
-        frame.render_widget(Clear, overlay);
-        frame.render_widget(
-            Paragraph::new("Single-session transcript\nComposer owns every printable character. Enter sends; Shift+Enter inserts a newline.\nWorkspace Pane: Ctrl+I / F3 toggles the right pane; F6 or Alt+1..3 switches Overview / Files / Diff; Ctrl+Left/Right resizes split; Alt+Up/Down selects files; Alt+Enter opens; Alt+Left/Right pans code horizontally.\nTool Details: Ctrl+O expands or collapses inline tool output without leaving Composer.\nThe mouse wheel or PgUp/PgDn scrolls history. Esc enters Navigation; j/k selects actions, and Enter/Space expands. Esc or i returns to Composer; q quits only from Navigation; F10 quits from either mode.\nCtrl+C interrupts active work; press it again within 2 seconds to exit. Permission: y/Ctrl+A allows, a auto, n/d denies, and Enter does nothing.\nReconciliation: Ctrl+R opens acknowledgement, Ctrl+A confirms, and Enter does nothing.\nEvent gaps clear transient progress and reload an authoritative snapshot.")
-                .style(Style::default().fg(TEXT_SOFT).bg(TERMINAL_DEEP))
-                .wrap(Wrap { trim: true })
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(LINE))
-                        .title(" Help "),
-                ),
-            overlay,
-        );
-    }
-    if model.command_palette && !blocking {
-        render_command_palette(frame, model, area);
-    }
-    if model.session_picker && !blocking {
-        render_session_picker(frame, model, area);
-    }
-    if model.model_picker.is_some() && !blocking {
-        render_model_picker(frame, model, area);
+    render_overlay_tray(frame, model, visual_state, layout);
+    if let Some(sel) = model.text_selection {
+        paint_screen_text_selection(frame, sel);
     }
 }
 
-fn render_slash_suggestions(frame: &mut Frame<'_>, model: &SessionUiModel, layout: ViewportLayout) {
-    let suggestions = slash_popup_suggestions(model);
-    let available_height = layout.composer.y.saturating_sub(layout.center.y);
-    let inset = bounded_inset(layout.composer.width, layout.composer_inset);
-    let width = layout
-        .composer
-        .width
-        .saturating_sub(inset.saturating_mul(2));
-    if suggestions.is_empty() || available_height < 4 || width < 12 {
+fn paint_screen_text_selection(frame: &mut Frame<'_>, sel: ScreenTextSelection) {
+    if sel.anchor == sel.active {
         return;
     }
-    let height = u16::try_from(suggestions.len().saturating_add(3))
-        .unwrap_or(available_height)
-        .min(available_height);
-    let visible = usize::from(height.saturating_sub(3));
-    if visible == 0 {
+    let buf = frame.buffer_mut();
+    let bounds = sel.bounds.intersection(buf.area);
+    if bounds.width == 0 || bounds.height == 0 {
         return;
     }
-    let ctx = command_context(model);
-    let selected = model.slash_index.min(suggestions.len().saturating_sub(1));
-    let start = selected
-        .saturating_add(1)
-        .saturating_sub(visible)
-        .min(suggestions.len().saturating_sub(visible));
-    let mut lines = suggestions
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(visible)
-        .map(|(index, command)| {
-            let selected = index == selected;
-            let availability = command_availability(command.id, &ctx);
-            let argument = command
-                .argument_hint
-                .map_or_else(String::new, |hint| format!(" {hint}"));
-            let mut spans = vec![
-                Span::styled(
-                    if selected { "› " } else { "  " },
-                    Style::default().fg(LATTE_BRIGHT),
-                ),
-                Span::styled(
-                    format!("/{}{}  {}", command.name, argument, command.description),
-                    Style::default()
-                        .fg(match (selected, availability) {
-                            (_, CommandAvailability::Disabled { .. }) => MUTED,
-                            (true, CommandAvailability::Enabled) => TEXT,
-                            (false, CommandAvailability::Enabled) => TEXT_SOFT,
-                        })
-                        .add_modifier(if selected && availability.is_enabled() {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        }),
-                ),
-            ];
-            if let CommandAvailability::Disabled { reason } = availability {
-                spans.push(Span::styled(
-                    format!("  ({reason})"),
-                    Style::default().fg(FAINT),
-                ));
-            }
-            Line::from(spans)
-        })
-        .collect::<Vec<_>>();
-    lines.push(Line::from(Span::styled(
-        "↑/↓ select · Enter run · Esc close",
-        Style::default().fg(MUTED),
-    )));
-    let overlay = Rect::new(
-        layout.composer.x.saturating_add(inset),
-        layout.composer.y.saturating_sub(height),
-        width,
-        height,
-    );
-    frame.render_widget(Clear, overlay);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(Style::default().bg(TERMINAL_DEEP))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(LINE))
-                    .title(" Suggestions "),
-            ),
-        overlay,
-    );
-}
-
-fn render_command_palette(frame: &mut Frame<'_>, model: &SessionUiModel, area: Rect) {
-    let overlay = centered(area, 86, 52);
-    frame.render_widget(Clear, overlay);
-    let ctx = command_context(model);
-    let visible = usize::from(overlay.height.saturating_sub(4)).max(1);
-    let selected_index = model.command_index.min(BUILTINS.len().saturating_sub(1));
-    let start = selected_index
-        .saturating_add(1)
-        .saturating_sub(visible)
-        .min(BUILTINS.len().saturating_sub(visible));
-    let lines = BUILTINS
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(visible)
-        .map(|(index, command)| {
-            let selected = index == selected_index;
-            let availability = command_availability(command.id, &ctx);
-            let mut spans = vec![
-                Span::styled(
-                    if selected { "› " } else { "  " },
-                    Style::default().fg(LATTE_BRIGHT),
-                ),
-                Span::styled(
-                    format!("/{:<12} {}", command.name, command.description),
-                    Style::default()
-                        .fg(match (selected, availability) {
-                            (_, CommandAvailability::Disabled { .. }) => MUTED,
-                            (true, CommandAvailability::Enabled) => TEXT,
-                            (false, CommandAvailability::Enabled) => TEXT_SOFT,
-                        })
-                        .add_modifier(if selected && availability.is_enabled() {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        }),
-                ),
-            ];
-            if let CommandAvailability::Disabled { reason } = availability {
-                spans.push(Span::styled(
-                    format!("  ({reason})"),
-                    Style::default().fg(FAINT),
-                ));
-            }
-            Line::from(spans)
-        })
-        .chain(std::iter::once(Line::from("")))
-        .chain(std::iter::once(Line::from(Span::styled(
-            "↑/↓ select · Enter run · Esc close",
-            Style::default().fg(MUTED),
-        ))))
-        .collect::<Vec<_>>();
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(Style::default().bg(TERMINAL_DEEP))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(LINE))
-                    .title(" Commands "),
-            ),
-        overlay,
-    );
-}
-
-fn render_session_picker(frame: &mut Frame<'_>, model: &SessionUiModel, area: Rect) {
-    let overlay = centered(area, 76, 54);
-    frame.render_widget(Clear, overlay);
-    let mut lines = model
-        .session_catalog
-        .iter()
-        .take(50)
-        .enumerate()
-        .flat_map(|(index, session)| {
-            let selected = index == model.session_index;
-            let marker = if selected { "› " } else { "  " };
-            let title = presentation_text(&session.title, 120);
-            let workspace = presentation_text(&session.workspace_root, 180);
-            [
-                Line::from(vec![
-                    Span::styled(marker, Style::default().fg(LATTE_BRIGHT)),
-                    Span::styled(
-                        title,
-                        Style::default()
-                            .fg(if selected { TEXT } else { TEXT_SOFT })
-                            .add_modifier(if selected {
-                                Modifier::BOLD
-                            } else {
-                                Modifier::empty()
-                            }),
-                    ),
-                    Span::styled(
-                        format!("  {} · {:?}", session.model, session.lifecycle),
-                        Style::default().fg(MUTED),
-                    ),
-                ]),
-                Line::from(Span::styled(
-                    format!("    {workspace}  ·  {}", session.session_id),
-                    Style::default().fg(FAINT),
-                )),
-            ]
-        })
-        .collect::<Vec<_>>();
-    if lines.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  No saved sessions",
-            Style::default().fg(MUTED),
-        )));
+    let ((start_x, start_y), (end_x, end_y)) = sel.ordered_endpoints();
+    let min_y = start_y.max(bounds.y);
+    let max_y = end_y.min(bounds.bottom().saturating_sub(1));
+    if min_y > max_y {
+        return;
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "↑/↓ select · Enter resume · Esc close",
-        Style::default().fg(MUTED),
-    )));
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(Style::default().bg(TERMINAL_DEEP))
-            .wrap(Wrap { trim: true })
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(LINE))
-                    .title(" Sessions "),
-            ),
-        overlay,
-    );
-}
-
-fn render_model_picker(frame: &mut Frame<'_>, model: &SessionUiModel, area: Rect) {
-    let overlay = centered(area, 72, 68);
-    frame.render_widget(Clear, overlay);
-    let options = filtered_model_options(model);
-    let selected_index = model.model_picker.as_ref().map_or(0, |picker| {
-        picker.index.min(options.len().saturating_sub(1))
-    });
-    let current = selected_provider_model(model);
-    let visible_rows = usize::from(overlay.height.saturating_sub(7)).max(1);
-    let start = selected_index
-        .saturating_add(1)
-        .saturating_sub(visible_rows)
-        .min(options.len().saturating_sub(visible_rows));
-    let mut previous_provider: Option<&str> = None;
-    let mut lines = Vec::new();
-    for (index, option) in options.iter().enumerate().skip(start).take(visible_rows) {
-        if previous_provider != Some(option.provider_name.as_str()) {
-            lines.push(Line::from(Span::styled(
-                format!(" {}", option.provider_name),
-                Style::default()
-                    .fg(LATTE_BRIGHT)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            previous_provider = Some(&option.provider_name);
+    for y in min_y..=max_y {
+        let row_x0 = if y == start_y {
+            start_x.clamp(bounds.x, bounds.right() - 1)
+        } else {
+            bounds.x
+        };
+        let row_x1 = if y == end_y {
+            end_x.clamp(bounds.x, bounds.right() - 1)
+        } else {
+            bounds.right() - 1
+        };
+        for x in row_x0..=row_x1 {
+            buf[(x, y)].set_style(Style::default().add_modifier(Modifier::REVERSED));
         }
-        let selected = index == selected_index;
-        let is_current = current.as_ref().is_some_and(|(provider, selected_model)| {
-            provider == &option.provider_name && selected_model == &option.model
-        });
-        lines.push(Line::from(vec![
-            Span::styled(
-                if selected { "› " } else { "  " },
-                Style::default().fg(LATTE_BRIGHT),
-            ),
-            Span::styled(
-                if is_current { "● " } else { "  " },
-                Style::default().fg(LATTE_BRIGHT),
-            ),
-            Span::styled(
-                option.name.clone().unwrap_or_else(|| option.model.clone()),
-                Style::default()
-                    .fg(if selected { TEXT } else { TEXT_SOFT })
-                    .add_modifier(if selected {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
-            ),
-            Span::styled(
-                option
-                    .name
-                    .as_ref()
-                    .map_or_else(String::new, |_| format!("  {}", option.model)),
-                Style::default().fg(MUTED),
-            ),
-            Span::styled(
-                if option.is_default { "  default" } else { "" },
-                Style::default().fg(MUTED),
-            ),
-        ]));
     }
-    if options.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  No matching provider models",
-            Style::default().fg(MUTED),
-        )));
-    }
-    let query = model
-        .model_picker
-        .as_ref()
-        .map_or("", |picker| picker.query.as_str());
-    lines.insert(
-        0,
-        Line::from(vec![
-            Span::styled(" Search: ", Style::default().fg(MUTED)),
-            Span::styled(query, Style::default().fg(TEXT)),
-        ]),
-    );
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Type to filter · ↑/↓ select · Enter switch · Esc close",
-        Style::default().fg(MUTED),
-    )));
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(Style::default().bg(TERMINAL_DEEP))
-            .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(LINE))
-                    .title(" Select provider / model "),
-            ),
-        overlay,
-    );
 }
 
-fn app_rect(area: Rect) -> Rect {
-    let width = area.width.min(200);
+fn active_split_mode(model: &SessionUiModel) -> SplitMode {
+    if model.right_pane_pinned {
+        SplitMode::Pinned
+    } else {
+        let in_reader = model.viewer_reader.is_some()
+            || (!model.viewer_manual_override
+                && pending_permission_synthetic_diff(model).is_some());
+        SplitMode::Elastic { in_reader }
+    }
+}
+
+fn pending_permission_synthetic_diff(model: &SessionUiModel) -> Option<ViewerFileDiff> {
+    let session = model.selected_session()?;
+    let SessionPendingRequest::Permission { request_id, .. } = session.pending.as_ref()? else {
+        return None;
+    };
+    let descriptor = session.transcript.entries.iter().rev().find_map(|entry| {
+        if entry.kind != TranscriptKind::ToolCall {
+            return None;
+        }
+        let desc = entry.payload.as_ref()?.get("descriptor")?;
+        (desc.get("effect_id").and_then(serde_json::Value::as_str) == Some(request_id))
+            .then_some(desc)
+    })?;
+    let name = descriptor.get("name").and_then(serde_json::Value::as_str)?;
+    let input = descriptor.get("input")?;
+    let path = input
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .map(|p| presentation_text(p, 360))?;
+    let mut lines = Vec::new();
+    let mut added = 0usize;
+    let mut deleted = 0usize;
+    match name {
+        "edit_file" => {
+            if let Some(before) = input
+                .get("before")
+                .or_else(|| input.get("anchor"))
+                .and_then(serde_json::Value::as_str)
+            {
+                for (i, row) in before.lines().take(200).enumerate() {
+                    deleted += 1;
+                    lines.push(ViewerDiffLine {
+                        text: format!("-{}", presentation_text(row, 320)),
+                        kind: ViewerDiffLineKind::Removed,
+                        old_line: Some(i + 1),
+                        new_line: None,
+                    });
+                }
+            }
+            if let Some(after) = input.get("after").and_then(serde_json::Value::as_str) {
+                for (i, row) in after.lines().take(200).enumerate() {
+                    added += 1;
+                    lines.push(ViewerDiffLine {
+                        text: format!("+{}", presentation_text(row, 320)),
+                        kind: ViewerDiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(i + 1),
+                    });
+                }
+            }
+        }
+        "write_file" => {
+            if let Some(content) = input.get("content").and_then(serde_json::Value::as_str) {
+                for (i, row) in content.lines().take(200).enumerate() {
+                    added += 1;
+                    lines.push(ViewerDiffLine {
+                        text: format!("+{}", presentation_text(row, 320)),
+                        kind: ViewerDiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(i + 1),
+                    });
+                }
+            }
+        }
+        _ => return None,
+    }
+    (!lines.is_empty()).then_some(ViewerFileDiff {
+        path,
+        status: Some(if name == "write_file" {
+            ViewerGitStatus::Added
+        } else {
+            ViewerGitStatus::Modified
+        }),
+        lines,
+        added,
+        deleted,
+    })
+}
+
+const fn app_rect(area: Rect) -> Rect {
+    area
+}
+
+fn transcript_content_rect(layout: ViewportLayout) -> Rect {
+    let inset = layout.transcript_inset;
+    let top_gap = u16::from(layout.transcript.height >= 6);
     Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y,
-        width,
-        area.height,
+        layout.center.x + inset,
+        layout.transcript.y + top_gap,
+        layout.center.width.saturating_sub(inset * 2),
+        layout.transcript.height.saturating_sub(top_gap),
     )
+}
+
+fn rail_body_rect(right_pane: Rect) -> Rect {
+    let top_spacer = u16::from(right_pane.height >= 8);
+    let reserve_footer = u16::from(right_pane.height >= 5);
+    Rect::new(
+        right_pane.x,
+        right_pane.y.saturating_add(1 + top_spacer),
+        right_pane.width,
+        right_pane
+            .height
+            .saturating_sub(1 + top_spacer + reserve_footer),
+    )
+}
+
+fn right_reader_body_rect(right_pane: Rect) -> Rect {
+    let top_rule = u16::from(right_pane.height >= 10);
+    let reserve_footer = u16::from(right_pane.height >= 4);
+    Rect::new(
+        right_pane.x,
+        right_pane.y.saturating_add(1 + top_rule),
+        right_pane.width,
+        right_pane
+            .height
+            .saturating_sub(1 + top_rule + reserve_footer),
+    )
+}
+
+fn active_reader_gutter_cols(model: &SessionUiModel, body_width: u16) -> u16 {
+    match &model.viewer_reader {
+        Some(RightReaderTarget::File {
+            path,
+            mode: FileReaderMode::Diff,
+            ..
+        }) => model
+            .viewer
+            .active_diff
+            .as_ref()
+            .filter(|d| d.path == *path && !d.lines.is_empty())
+            .map_or(2, |d| DiffReader::gutter_cols(d, body_width)),
+        Some(RightReaderTarget::File {
+            path,
+            mode: FileReaderMode::Source,
+            ..
+        }) => model
+            .viewer
+            .active_preview
+            .as_ref()
+            .filter(|p| p.path == *path && p.unsupported_reason.is_none() && !p.lines.is_empty())
+            .map_or(2, |p| CodeReader::gutter_cols(p, body_width)),
+        Some(RightReaderTarget::Check { .. }) => 2,
+        None => pending_permission_synthetic_diff(model)
+            .filter(|_| !model.viewer_manual_override)
+            .map_or(0, |d| DiffReader::gutter_cols(&d, body_width)),
+    }
 }
 
 fn bounded_inset(width: u16, desired: u16) -> u16 {
     desired.min(width.saturating_sub(1) / 2)
 }
 
-#[allow(clippy::too_many_lines)]
+fn queued_follow_up_preview(model: &SessionUiModel) -> Option<&str> {
+    if model.queued_submission.is_some()
+        && let Some(pending) = model.pending_submission.as_ref()
+    {
+        return Some(pending.prompt.as_str());
+    }
+    None
+}
+
 fn viewport_layout(area: Rect, state: VisualState, model: &SessionUiModel) -> ViewportLayout {
     let tier = ViewportTier::for_width(area.width);
-    let show_right_pane = area.width >= 104 && area.height >= 12 && model.right_pane_open;
-    let (divider_x, right_pane, center) = if show_right_pane {
-        let wide_viewer_tab = model.right_pane_tab == RightPaneTab::Diff
-            || (model.right_pane_tab == RightPaneTab::Files && model.viewer_files_in_preview);
-        let default_right = if wide_viewer_tab {
-            area.width
-                .saturating_mul(42)
-                .saturating_div(100)
-                .clamp(38, 72)
-        } else if area.width >= 140 {
-            34
-        } else {
-            32
-        };
-        let max_right = area.width.saturating_sub(47).max(24);
-        let right_width = model
-            .right_pane_width
-            .unwrap_or(default_right)
-            .clamp(24, max_right);
-        let left_width = area.width.saturating_sub(right_width.saturating_add(1));
-        let div_x = area.x + left_width;
-        let center = Rect::new(area.x, area.y, left_width, area.height);
-        let right_pane = Rect::new(div_x + 1, area.y, right_width, area.height);
-        (Some(div_x), right_pane, center)
-    } else {
-        (None, Rect::default(), area)
+    let split = SplitShell {
+        right_open: model.right_pane_open,
+        mode: active_split_mode(model),
+        custom_right_width: model.right_pane_width,
+        right_focused: model.focus == SessionFocus::RightPane || model.dragging_split,
     };
+    let geo = split.layout(area);
+    let center = geo.left;
     let center_tier = ViewportTier::for_width(center.width);
-    let idle_composition = IdleComposition::for_area(center, center_tier);
-    let desired_header_height = match state {
-        VisualState::Idle => idle_composition.header_height(),
-        VisualState::Active
-        | VisualState::Permission
-        | VisualState::Reconciliation
-        | VisualState::Complete => {
-            let has_context_meter = model.selected_session().is_some_and(|session| {
-                model
-                    .context_usage
-                    .as_ref()
-                    .is_some_and(|(meter_session, _)| *meter_session == session.session_id)
-            });
-            if has_context_meter && center_tier != ViewportTier::Narrow && center.height >= 10 {
-                3
-            } else {
-                2
-            }
-        }
-    };
-    // Unified rounded composer cockpit: 2+ prompt rows plus integrated inner
-    // action bar on standard viewports; compact fallback on tiny screens.
-    let mut base_composer_height: u16 = match (state, center_tier) {
-        (VisualState::Permission | VisualState::Reconciliation, _) if center.height < 18 => 3,
-        (VisualState::Permission | VisualState::Reconciliation, _) => 4,
-        (_, ViewportTier::Narrow) => 6,
-        _ if center.height >= 16 => 6,
-        _ => 5,
-    };
-    // Single Vertical Ruler: header, transcript, and composer share one inset on active sessions.
-    let stage_inset = if state == VisualState::Idle {
-        bounded_inset(center.width, center_tier.idle_composer_inset())
-    } else {
-        bounded_inset(center.width, center_tier.compact_inset())
-    };
-    let composer_inset = stage_inset;
-    let inner_composer_width = center
-        .width
-        .saturating_sub(composer_inset.saturating_mul(2));
-    if composer_notice_active(model, state)
-        && inner_composer_width > 0
-        && display_width(&composer_meta(model, state).0) > usize::from(inner_composer_width)
-    {
-        base_composer_height = base_composer_height.saturating_add(1);
-    }
-    let editor = editor_text(model);
-    let editor_width = inner_composer_width.saturating_sub(6).max(1);
-    let editor_lines = composer_text_layout(editor.as_str(), editor_width)
-        .rows
-        .len();
-    // Min 2 inner rows are already reserved inside base_composer_height (5); grow beyond 2 up to 5.
-    let extra = u16::try_from(editor_lines.saturating_sub(2).min(3)).unwrap_or(3);
-    let desired_composer_height = base_composer_height + extra;
-    let compact_idle_header = state == VisualState::Idle
-        && (center.width < 40
-            || center.height
-                < desired_header_height
-                    .saturating_add(desired_composer_height)
-                    .saturating_add(1));
-    let desired_header_height = if compact_idle_header {
-        match center.height {
-            0..=2 => 0,
-            3..=5 => 1,
-            6..=9 => 2,
-            _ => 5,
-        }
-    } else {
-        desired_header_height
-    };
-    let minimum_composer_height = center.height.min(2);
+    let inset = bounded_inset(center.width, center_tier.stage_inset());
+
+    let show_top_rule = center.height >= 10;
+    let show_context_row = center.height >= 10
+        && center.width >= 32
+        && model.selected_session().is_some_and(|session| {
+            model
+                .context_usage
+                .as_ref()
+                .is_some_and(|(sid, _)| *sid == session.session_id)
+        });
     let header_height =
-        desired_header_height.min(center.height.saturating_sub(minimum_composer_height));
-    let reserve_transcript = u16::from(
-        center.height
-            >= header_height
-                .saturating_add(minimum_composer_height)
-                .saturating_add(1),
-    );
-    let composer_height = desired_composer_height.min(
-        center
-            .height
-            .saturating_sub(header_height)
-            .saturating_sub(reserve_transcript),
-    );
+        u16::from(center.height >= 4) + u16::from(show_top_rule || show_context_row);
+    let queue_height = u16::from(queued_follow_up_preview(model).is_some() && center.height >= 8);
+
+    // Single-frame Composer (top border + 1..=5 prompt rows + bottom border) + 1 WhisperBar row.
+    let inner_w = center.width.saturating_sub(inset * 2);
+    let content_w = inner_w.saturating_sub(6).max(1);
+    let editor = editor_text(model);
+    let editor_rows = if editor.is_empty() {
+        1usize
+    } else {
+        composer_text_layout(editor.as_str(), content_w).rows.len()
+    };
+    let prompt_rows = u16::try_from(editor_rows.clamp(1, 5)).unwrap_or(1);
+    let (meta_left, meta_right) = composer_meta_for_width(model, state, center.width);
+    let whisper_rows = if center.height >= 12
+        && meta_right.is_empty()
+        && composer_notice_active(model, state)
+        && display_width(&meta_left) > usize::from(inner_w)
+    {
+        2
+    } else {
+        u16::from(center.height >= 5)
+    };
+    let desired_composer = if center.height >= 5 {
+        prompt_rows + 2 + whisper_rows
+    } else {
+        center.height.min(2)
+    };
+
+    let reserve_transcript = u16::from(center.height >= header_height + queue_height + 3);
+    let max_composer = center
+        .height
+        .saturating_sub(header_height + queue_height + reserve_transcript);
+    let composer_height = desired_composer.min(max_composer.max(center.height.min(1)));
     let transcript_height = center
         .height
-        .saturating_sub(header_height)
-        .saturating_sub(composer_height);
-    let transcript_inset = stage_inset;
+        .saturating_sub(header_height + queue_height + composer_height);
+
+    let queue_y = center
+        .bottom()
+        .saturating_sub(composer_height + queue_height);
     ViewportLayout {
         app: area,
         tier,
-        divider_x,
-        right_pane,
+        divider_x: geo.divider_x,
+        right_pane: geo.right,
         center,
         header: Rect::new(center.x, center.y, center.width, header_height),
         transcript: Rect::new(
@@ -5053,16 +7358,31 @@ fn viewport_layout(area: Rect, state: VisualState, model: &SessionUiModel) -> Vi
             center.width,
             transcript_height,
         ),
+        queue_bar: Rect::new(center.x, queue_y, center.width, queue_height),
         composer: Rect::new(
             center.x,
             center.bottom().saturating_sub(composer_height),
             center.width,
             composer_height,
         ),
-        transcript_inset,
-        composer_inset,
-        idle_composition,
+        whisper_rows,
+        transcript_inset: inset,
+        composer_inset: inset,
     }
+}
+
+fn composer_box_rect(layout: ViewportLayout) -> Rect {
+    let inset = bounded_inset(layout.composer.width, layout.composer_inset);
+    let inner_w = layout.composer.width.saturating_sub(inset * 2);
+    let whisper_rows = if layout.composer.height >= 4 {
+        layout
+            .whisper_rows
+            .min(layout.composer.height.saturating_sub(3))
+    } else {
+        0
+    };
+    let box_h = layout.composer.height.saturating_sub(whisper_rows).max(1);
+    Rect::new(layout.composer.x + inset, layout.composer.y, inner_w, box_h)
 }
 
 fn editor_text(model: &SessionUiModel) -> String {
@@ -5080,6 +7400,7 @@ fn editor_text_and_tail(model: &SessionUiModel) -> (&str, usize) {
     }
 }
 
+#[cfg(test)]
 fn wrapped_line_count(text: &str, width: u16) -> usize {
     wrap_text(text, width).len().max(1)
 }
@@ -5163,18 +7484,6 @@ fn active_workspace_display(model: &SessionUiModel) -> Option<String> {
         })
 }
 
-fn status_badge(model: &SessionUiModel, visual_state: VisualState) -> (&'static str, Color) {
-    match visual_state {
-        VisualState::Idle => ("Ready", LATTE),
-        VisualState::Reconciliation => ("Reconciliation required", AMBER),
-        VisualState::Permission => ("Waiting for approval", AMBER),
-        VisualState::Complete => ("Ready", GREEN),
-        VisualState::Active => model
-            .selected_session()
-            .map_or(("Starting", CYAN), session_status_presentation),
-    }
-}
-
 fn session_handoff_summary(session: &SessionSnapshot) -> (Vec<String>, Vec<latte_core::Evidence>) {
     let mut files = Vec::new();
     let mut evidence = Vec::new();
@@ -5195,9 +7504,6 @@ fn session_handoff_summary(session: &SessionSnapshot) -> (Vec<String>, Vec<latte
     (files, evidence)
 }
 
-/// Returns the deduplicated list of changed files combining live `latte-lens`
-/// Git status with durable session handoff file changes:
-/// `(path, status, optional_diff_stat)`.
 fn merged_changed_files(
     model: &SessionUiModel,
 ) -> Vec<(
@@ -5220,726 +7526,630 @@ fn merged_changed_files(
     out
 }
 
-fn right_pane_tabs(model: &SessionUiModel) -> [TabItem<'static>; 3] {
-    let diff_count = merged_changed_files(model).len();
+fn right_pane_tabs(model: &SessionUiModel) -> [UiTabItem<'static>; 2] {
+    let changes_count = merged_changed_files(model).len();
     [
-        TabItem {
-            label: RightPaneTab::Overview.label(),
-            badge: None,
-            active: model.right_pane_tab == RightPaneTab::Overview,
+        UiTabItem {
+            label: RightPaneTab::Changes.label(),
+            count: (changes_count > 0).then_some(changes_count),
+            active: model.right_pane_tab == RightPaneTab::Changes,
         },
-        TabItem {
+        UiTabItem {
             label: RightPaneTab::Files.label(),
-            badge: None,
+            count: None,
             active: model.right_pane_tab == RightPaneTab::Files,
-        },
-        TabItem {
-            label: RightPaneTab::Diff.label(),
-            badge: (diff_count > 0).then_some(diff_count),
-            active: model.right_pane_tab == RightPaneTab::Diff,
         },
     ]
 }
 
-fn right_pane_tab_hitboxes(model: &SessionUiModel, pane: Rect) -> TabBarHitboxes {
-    let mut hitboxes = TabBarHitboxes::default();
-    if pane.width == 0 || pane.height == 0 {
-        return hitboxes;
-    }
-    let close_cols: u16 = if pane.width >= 6 { 3 } else { 0 };
-    let usable_right = pane.right().saturating_sub(close_cols);
+const RIGHT_RAIL_TRAILING_ACTIONS: [&str; 2] = [glyph::PANE_REFRESH, glyph::PANE_HIDE];
+
+fn right_pane_tab_hitboxes(model: &SessionUiModel, pane: Rect) -> TabHitboxes {
     let tabs = right_pane_tabs(model);
-    let total_wide: usize = tabs
-        .iter()
-        .map(|tab| {
-            let badge_w = tab
-                .badge
-                .filter(|&c| c > 0)
-                .map_or(0, |c| 1 + c.to_string().len());
-            display_width(tab.label) + badge_w + 3
-        })
-        .sum();
-    let compact = total_wide + 1 > usize::from(usable_right.saturating_sub(pane.x));
-    let mut x = pane.x.saturating_add(1);
-    for tab in tabs {
-        let label = match (tab.badge, compact) {
-            (Some(count), true) if count > 0 => format!(" {}{count}", tab.label),
-            (Some(count), false) if count > 0 => format!(" {} {count} ", tab.label),
-            (_, true | false) => format!(" {} ", tab.label),
-        };
-        let label_cols = u16::try_from(display_width(&label)).unwrap_or(u16::MAX);
-        if x.saturating_add(label_cols) > usable_right {
-            break;
-        }
-        hitboxes.tabs.push(Rect::new(x, pane.y, label_cols, 1));
-        x = x.saturating_add(label_cols);
-        if !compact {
-            x = x.saturating_add(1);
-        }
-    }
-    if close_cols > 0 {
-        hitboxes.close_button = Some(Rect::new(usable_right, pane.y, close_cols, 1));
-    }
-    hitboxes
+    let strip = TabStrip {
+        items: &tabs,
+        trailing_actions: &RIGHT_RAIL_TRAILING_ACTIONS,
+        bg: model.theme.plane.recessed,
+    };
+    // Measure hitboxes deterministically using an offscreen 1-row TestBackend frame.
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(
+        pane.right().max(1),
+        pane.y.saturating_add(1).max(1),
+    ))
+    .expect("TestBackend is infallible");
+    let mut out = TabHitboxes::default();
+    let _ = term.draw(|f| {
+        out = strip.render(f, Rect::new(pane.x, pane.y, pane.width, 1), &model.theme);
+    });
+    out
 }
 
-fn overview_changed_files_row_offset(model: &SessionUiModel) -> usize {
-    // Keep synchronized with `render_overview_tab`:
-    // CONTEXT header + bar + tokens (+ optional compaction/discarded) + rule
-    // + WORKSPACE header (+ workspace path) (+ git ref) + model + mode + rule
-    // + CHANGES header.
-    let active_usage = model.selected_session().and_then(|session| {
-        model
-            .context_usage
-            .as_ref()
-            .filter(|(meter_session, _)| *meter_session == session.session_id)
-            .map(|(_, usage)| usage)
+fn right_reader_breadcrumb_hitboxes(
+    model: &SessionUiModel,
+    reader: &RightReaderTarget,
+    pane: Rect,
+) -> crate::ui::BreadcrumbHitboxes {
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(
+        pane.right().max(1),
+        pane.y.saturating_add(1).max(1),
+    ))
+    .expect("TestBackend is infallible");
+    let mut out = crate::ui::BreadcrumbHitboxes::default();
+    let _ = term.draw(|f| {
+        out = render_reader_breadcrumb(f, model, reader, Rect::new(pane.x, pane.y, pane.width, 1));
     });
-    let mut rows = 3; // CONTEXT + bar + tokens/idle
-    if let Some(usage) = active_usage
-        && (usage.proactive_compaction_due || usage.discarded_segments > 0)
-    {
-        rows += 1;
+    out
+}
+
+fn render_reader_breadcrumb(
+    frame: &mut Frame<'_>,
+    model: &SessionUiModel,
+    reader: &RightReaderTarget,
+    row: Rect,
+) -> crate::ui::BreadcrumbHitboxes {
+    let theme = &model.theme;
+    let bg = theme.plane.recessed;
+    match reader {
+        RightReaderTarget::File { path, origin, mode } => {
+            let changed = merged_changed_files(model);
+            let stat = model
+                .viewer
+                .active_diff
+                .as_ref()
+                .filter(|d| d.path == *path && (d.added > 0 || d.deleted > 0))
+                .map(|d| DiffStat {
+                    added: d.added,
+                    deleted: d.deleted,
+                    binary: false,
+                })
+                .or_else(|| {
+                    changed
+                        .iter()
+                        .find(|(p, _, _)| p == path)
+                        .and_then(|(_, _, st)| st.map(DiffStat::from_viewer))
+                });
+            let active_seg = match mode {
+                FileReaderMode::Diff => 0,
+                FileReaderMode::Source => 1,
+            };
+            let bar = BreadcrumbBar {
+                parent: origin.label(),
+                subject: path,
+                diff_stat: stat,
+                has_stepper: changed.len() > 1,
+                segmented: Some(Segmented {
+                    options: &["Diff", "File"],
+                    active: active_seg,
+                    bg,
+                }),
+                bg,
+            };
+            bar.render(frame, row, theme)
+        }
+        RightReaderTarget::Check { index } => {
+            let checks = session_check_items(model);
+            let title = checks.get(*index).map_or("Check", |c| c.title.as_str());
+            let bar = BreadcrumbBar {
+                parent: RightPaneTab::Changes.label(),
+                subject: title,
+                diff_stat: None,
+                has_stepper: false,
+                segmented: None,
+                bg,
+            };
+            bar.render(frame, row, theme)
+        }
     }
-    rows += 2; // rule + WORKSPACE header
-    if active_workspace_display(model).is_some() {
-        rows += 1;
-    }
-    if model.viewer.branch.is_some() {
-        rows += 1;
-    }
-    rows += 4; // model + mode + rule + CHANGES header
-    rows
 }
 
 #[allow(clippy::too_many_lines)]
-fn render_right_pane(
-    frame: &mut Frame<'_>,
-    model: &SessionUiModel,
-    _visual_state: VisualState,
-    layout: ViewportLayout,
-) {
+fn render_right_pane(frame: &mut Frame<'_>, model: &SessionUiModel, layout: ViewportLayout) {
     let area = layout.right_pane;
     if area.width < 8 || area.height < 4 {
         return;
     }
-    frame.render_widget(
-        Block::default().style(Style::default().bg(TERMINAL_DEEP)),
-        area,
-    );
-    let tabs = right_pane_tabs(model);
-    let _ = render_tab_bar(
-        frame,
-        Rect::new(area.x, area.y, area.width, 1),
-        &tabs,
-        true,
-        TERMINAL_DEEP,
-    );
-    frame.render_widget(
-        Paragraph::new("─".repeat(usize::from(area.width)))
-            .style(Style::default().fg(LINE_SOFT).bg(TERMINAL_DEEP)),
-        Rect::new(area.x, area.y + 1, area.width, 1),
-    );
-    let body = Rect::new(
-        area.x,
-        area.y + 2,
-        area.width,
-        area.height.saturating_sub(2),
-    );
-    match model.right_pane_tab {
-        RightPaneTab::Overview => render_overview_tab(frame, model, body),
-        RightPaneTab::Files => render_files_tab(frame, model, body),
-        RightPaneTab::Diff => render_diff_tab(frame, model, body),
-    }
-}
+    let theme = &model.theme;
+    let bg = theme.plane.recessed;
 
-#[allow(clippy::too_many_lines)]
-fn render_overview_tab(frame: &mut Frame<'_>, model: &SessionUiModel, area: Rect) {
-    if area.width < 4 || area.height == 0 {
+    // 0. Live Agent Follow: auto-preview pending approval diff in Right Reader when open!
+    if model.viewer_reader.is_none()
+        && !model.viewer_manual_override
+        && let Some(diff) = pending_permission_synthetic_diff(model)
+    {
+        let _ = BreadcrumbBar {
+            parent: "Approval",
+            subject: &diff.path,
+            diff_stat: Some(DiffStat {
+                added: diff.added,
+                deleted: diff.deleted,
+                binary: false,
+            }),
+            has_stepper: false,
+            segmented: None,
+            bg,
+        }
+        .render(frame, Rect::new(area.x, area.y, area.width, 1), theme);
+        let body = right_reader_body_rect(area);
+        DiffReader {
+            diff: &diff,
+            v_scroll: model.viewer_v_scroll,
+            h_scroll: model.viewer_h_scroll,
+            selection: None,
+        }
+        .render(frame, body, theme);
+        if area.height >= 4 {
+            WhisperBar {
+                left: vec![
+                    Span::styled(" ", Style::default().bg(bg)),
+                    Span::styled(
+                        format!("{} Proposed edit", glyph::GATE),
+                        Style::default().fg(theme.accent.caution).bg(bg),
+                    ),
+                ],
+                right: "j/k scroll · ←/→ pan ",
+                bg,
+            }
+            .render(
+                frame,
+                Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1),
+                theme,
+            );
+        }
         return;
     }
-    let inner = usize::from(area.width.saturating_sub(2));
-    let active_usage = model.selected_session().and_then(|session| {
-        model
-            .context_usage
-            .as_ref()
-            .filter(|(meter_session, _)| *meter_session == session.session_id)
-            .map(|(_, usage)| usage)
-    });
-    let changed_files = merged_changed_files(model);
-    let evidence_list = model
-        .selected_session()
-        .map_or_else(Vec::new, |session| session_handoff_summary(session).1);
 
-    let mut lines = Vec::new();
-    lines.push(Line::from(Span::styled(
-        " CONTEXT",
-        Style::default()
-            .fg(MUTED)
-            .bg(TERMINAL_DEEP)
-            .add_modifier(Modifier::BOLD),
-    )));
-    let bar_width = inner.saturating_sub(6).max(6);
-    if let Some(usage) = active_usage {
-        let budget = usage.request_budget_bytes.max(1);
-        let percent = usage.used_bytes.saturating_mul(100).min(100 * budget) / budget;
-        let filled = (percent.saturating_mul(bar_width) / 100).min(bar_width);
-        let fill_color = if usage.proactive_compaction_due || percent >= 80 {
-            AMBER
-        } else {
-            LATTE
-        };
-        lines.push(Line::from(vec![
-            Span::styled(" ", Style::default().bg(TERMINAL_DEEP)),
-            Span::styled(
-                "█".repeat(filled),
-                Style::default().fg(fill_color).bg(TERMINAL_DEEP),
-            ),
-            Span::styled(
-                "░".repeat(bar_width.saturating_sub(filled)),
-                Style::default().fg(LINE_SOFT).bg(TERMINAL_DEEP),
-            ),
-            Span::styled(
-                format!(" {percent:>3}%"),
-                Style::default()
-                    .fg(TEXT)
-                    .bg(TERMINAL_DEEP)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        lines.push(Line::from(Span::styled(
-            format!(
-                " {}",
-                clip_to_width(
-                    &format!(
-                        "~{}/{} tokens",
-                        usage.estimated_used_tokens, usage.estimated_budget_tokens
-                    ),
-                    inner,
-                )
-            ),
-            Style::default().fg(MUTED).bg(TERMINAL_DEEP),
-        )));
-        if usage.proactive_compaction_due {
-            lines.push(Line::from(Span::styled(
-                " ! compaction due",
-                Style::default()
-                    .fg(AMBER)
-                    .bg(TERMINAL_DEEP)
-                    .add_modifier(Modifier::BOLD),
-            )));
-        } else if usage.discarded_segments > 0 {
-            lines.push(Line::from(Span::styled(
-                format!(" · {} older omitted", usage.discarded_segments),
-                Style::default().fg(AMBER).bg(TERMINAL_DEEP),
-            )));
-        }
-    } else {
-        lines.push(Line::from(vec![
-            Span::styled(" ", Style::default().bg(TERMINAL_DEEP)),
-            Span::styled(
-                "░".repeat(bar_width),
-                Style::default().fg(LINE_SOFT).bg(TERMINAL_DEEP),
-            ),
-            Span::styled("  --%", Style::default().fg(FAINT).bg(TERMINAL_DEEP)),
-        ]));
-        lines.push(Line::from(Span::styled(
-            " Idle · no active usage",
-            Style::default().fg(FAINT).bg(TERMINAL_DEEP),
-        )));
-    }
-
-    lines.push(Line::from(Span::styled(
-        format!(" {}", "─".repeat(inner)),
-        Style::default().fg(LINE_SOFT).bg(TERMINAL_DEEP),
-    )));
-    lines.push(Line::from(Span::styled(
-        " WORKSPACE",
-        Style::default()
-            .fg(MUTED)
-            .bg(TERMINAL_DEEP)
-            .add_modifier(Modifier::BOLD),
-    )));
-    if let Some(workspace) = active_workspace_display(model) {
-        lines.push(Line::from(Span::styled(
-            format!(" {}", clip_path_left(&workspace, inner)),
-            Style::default().fg(CYAN).bg(TERMINAL_DEEP),
-        )));
-    }
-    if let Some(head_ref) = model.viewer.branch.as_deref() {
-        lines.push(Line::from(Span::styled(
-            format!(
-                " git:   {}",
-                clip_to_width(head_ref, inner.saturating_sub(7))
-            ),
-            Style::default().fg(LATTE_BRIGHT).bg(TERMINAL_DEEP),
-        )));
-    }
-    lines.push(Line::from(Span::styled(
-        format!(
-            " model: {}",
-            clip_to_width(&active_model_label(model), inner.saturating_sub(7))
-        ),
-        Style::default().fg(TEXT_SOFT).bg(TERMINAL_DEEP),
-    )));
-    lines.push(Line::from(Span::styled(
-        format!(" mode:  {}", model.permission_mode.label()),
-        Style::default().fg(AMBER).bg(TERMINAL_DEEP),
-    )));
-
-    lines.push(Line::from(Span::styled(
-        format!(" {}", "─".repeat(inner)),
-        Style::default().fg(LINE_SOFT).bg(TERMINAL_DEEP),
-    )));
-    let changes_count = changed_files.len().to_string();
-    let chg_pad = " ".repeat(inner.saturating_sub(7 + changes_count.len()));
-    lines.push(Line::from(vec![
-        Span::styled(
-            " CHANGES",
-            Style::default()
-                .fg(MUTED)
-                .bg(TERMINAL_DEEP)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(chg_pad, Style::default().bg(TERMINAL_DEEP)),
-        Span::styled(
-            changes_count,
-            Style::default()
-                .fg(if changed_files.is_empty() {
-                    FAINT
+    // 1. Drilled-down Full-Height Reader (`54%` Elastic or `50%` Pinned).
+    if let Some(reader) = model.viewer_reader.as_ref() {
+        let _ = render_reader_breadcrumb(
+            frame,
+            model,
+            reader,
+            Rect::new(area.x, area.y, area.width, 1),
+        );
+        let reserve_footer = u16::from(area.height >= 4);
+        let body = right_reader_body_rect(area);
+        match reader {
+            RightReaderTarget::File {
+                path,
+                mode: FileReaderMode::Diff,
+                ..
+            } => {
+                if let Some(diff) = model
+                    .viewer
+                    .active_diff
+                    .as_ref()
+                    .filter(|d| d.path == *path)
+                {
+                    DiffReader {
+                        diff,
+                        v_scroll: model.viewer_v_scroll,
+                        h_scroll: model.viewer_h_scroll,
+                        selection: model.viewer_line_selection,
+                    }
+                    .render(frame, body, theme);
+                } else if let Some(error) = model.viewer.diff_error.as_deref() {
+                    let msg = format!(
+                        "  {} {}",
+                        glyph::FAIL,
+                        clip_to_width(error, usize::from(body.width.saturating_sub(5)))
+                    );
+                    frame.render_widget(
+                        Paragraph::new(Line::from(Span::styled(
+                            msg,
+                            Style::default().fg(theme.accent.danger).bg(bg),
+                        )))
+                        .style(Style::default().bg(bg)),
+                        body,
+                    );
                 } else {
-                    GREEN
-                })
-                .bg(TERMINAL_DEEP),
-        ),
-    ]));
-
-    let reserve_footer = usize::from(area.height >= 10);
-    let max_body_rows = usize::from(area.height).saturating_sub(reserve_footer);
-    if changed_files.is_empty() && evidence_list.is_empty() {
-        lines.push(Line::from(Span::styled(
-            " Clean working tree",
-            Style::default().fg(FAINT).bg(TERMINAL_DEEP),
-        )));
-    } else {
-        for (path, status, diff_stat) in &changed_files {
-            if lines.len() >= max_body_rows {
-                break;
+                    let empty = ViewerFileDiff {
+                        path: path.clone(),
+                        status: None,
+                        lines: Vec::new(),
+                        added: 0,
+                        deleted: 0,
+                    };
+                    if model.viewer.initialized {
+                        frame.render_widget(
+                            Paragraph::new(Line::from(Span::styled(
+                                format!("  {} Loading diff…", glyph::PULSE),
+                                theme.muted_on(bg),
+                            )))
+                            .style(Style::default().bg(bg)),
+                            body,
+                        );
+                    } else {
+                        DiffReader {
+                            diff: &empty,
+                            v_scroll: 0,
+                            h_scroll: 0,
+                            selection: None,
+                        }
+                        .render(frame, body, theme);
+                    }
+                }
             }
-            let stat = diff_stat
-                .map(crate::widgets::ViewerDiffStat::format_badge)
-                .unwrap_or_default();
-            let path_budget = inner.saturating_sub(3 + stat.len());
-            let mut row_spans = vec![
-                Span::styled(
-                    format!(" {} ", status.badge()),
-                    Style::default().fg(status.color()).bg(TERMINAL_DEEP),
-                ),
-                Span::styled(
-                    clip_path_left(path, path_budget),
-                    Style::default().fg(TEXT_SOFT).bg(TERMINAL_DEEP),
-                ),
-            ];
-            if !stat.is_empty() {
-                row_spans.push(Span::styled(
-                    stat,
-                    Style::default().fg(MUTED).bg(TERMINAL_DEEP),
-                ));
+            RightReaderTarget::File {
+                path,
+                mode: FileReaderMode::Source,
+                ..
+            } => {
+                if let Some(preview) = model
+                    .viewer
+                    .active_preview
+                    .as_ref()
+                    .filter(|p| p.path == *path)
+                {
+                    CodeReader {
+                        preview,
+                        v_scroll: model.viewer_v_scroll,
+                        h_scroll: model.viewer_h_scroll,
+                        selection: model.viewer_line_selection,
+                    }
+                    .render(frame, body, theme);
+                } else if let Some(error) = model.viewer.preview_error.as_deref() {
+                    let msg = format!(
+                        "  {} {}",
+                        glyph::FAIL,
+                        clip_to_width(error, usize::from(body.width.saturating_sub(5)))
+                    );
+                    frame.render_widget(
+                        Paragraph::new(Line::from(Span::styled(
+                            msg,
+                            Style::default().fg(theme.accent.danger).bg(bg),
+                        )))
+                        .style(Style::default().bg(bg)),
+                        body,
+                    );
+                } else {
+                    frame.render_widget(
+                        Paragraph::new(Line::from(Span::styled(
+                            format!("  {} Loading preview…", glyph::PULSE),
+                            theme.muted_on(bg),
+                        )))
+                        .style(Style::default().bg(bg)),
+                        body,
+                    );
+                }
             }
-            lines.push(Line::from(row_spans));
+            RightReaderTarget::Check { index } => {
+                let checks = session_check_items(model);
+                if let Some(item) = checks.get(*index) {
+                    LogReader {
+                        command: item.command.as_deref(),
+                        output: &item.output,
+                        failed: item.status == CheckItemStatus::Failed,
+                        v_scroll: model.viewer_v_scroll,
+                        h_scroll: model.viewer_h_scroll,
+                    }
+                    .render(frame, body, theme);
+                }
+            }
         }
-        for ev in &evidence_list {
-            if lines.len() >= max_body_rows {
-                break;
+        if reserve_footer > 0 {
+            let mut cite_label = format_active_citation_token(model)
+                .map_or_else(|| "Esc rail".to_owned(), |tok| format!("@ cite {tok}"));
+            if model.viewer_h_scroll > 0 {
+                use std::fmt::Write as _;
+                let _ = write!(cite_label, " · col +{}", model.viewer_h_scroll);
             }
-            let (sym, color) = match ev.status {
-                latte_core::VerificationStatus::Passed => ("✓", GREEN),
-                latte_core::VerificationStatus::Failed => ("×", RED),
-                latte_core::VerificationStatus::NotRun => ("·", AMBER),
+            let right_hint = if matches!(reader, RightReaderTarget::File { .. }) {
+                "j/k line · d/p mode · Esc rail"
+            } else {
+                "j/k scroll · Esc rail"
             };
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!(" {sym} "),
-                    Style::default().fg(color).bg(TERMINAL_DEEP),
-                ),
-                Span::styled(
-                    clip_to_width(&format_verification_evidence(ev), inner.saturating_sub(2)),
-                    Style::default().fg(MUTED).bg(TERMINAL_DEEP),
-                ),
-            ]));
+            WhisperBar {
+                left: vec![
+                    Span::styled(" ", Style::default().bg(bg)),
+                    Span::styled(cite_label, Style::default().fg(theme.accent.focus).bg(bg)),
+                ],
+                right: right_hint,
+                bg,
+            }
+            .render(
+                frame,
+                Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1),
+                theme,
+            );
         }
+        return;
+    }
+
+    // 2. Slim `~30%` Index Rail (`Changes` + `Checks` | `Files` tree).
+    let tabs = right_pane_tabs(model);
+    let _ = TabStrip {
+        items: &tabs,
+        trailing_actions: &RIGHT_RAIL_TRAILING_ACTIONS,
+        bg,
+    }
+    .render(frame, Rect::new(area.x, area.y, area.width, 1), theme);
+
+    let reserve_footer = u16::from(area.height >= 5);
+    let body = rail_body_rect(area);
+    match model.right_pane_tab {
+        RightPaneTab::Changes => render_changes_rail(frame, model, body),
+        RightPaneTab::Files => render_files_rail(frame, model, body),
     }
 
     if reserve_footer > 0 {
-        while lines.len() < max_body_rows {
-            lines.push(Line::from(Span::styled(
-                "",
-                Style::default().bg(TERMINAL_DEEP),
-            )));
+        let pin_label = if model.right_pane_pinned {
+            "Pinned 50%"
+        } else {
+            "Elastic"
+        };
+        let branch_or_pin = model
+            .viewer
+            .branch
+            .as_deref()
+            .map_or_else(|| pin_label.to_owned(), |b| format!("{b} · {pin_label}"));
+        WhisperBar {
+            left: vec![
+                Span::styled(" ", Style::default().bg(bg)),
+                Span::styled(branch_or_pin, theme.muted_on(bg)),
+            ],
+            right: "^] focus · ^B hide ",
+            bg,
         }
-        lines.push(Line::from(Span::styled(
-            format!(" {}", clip_to_width("F6 tabs · Ctrl+←/→ · F3 hide", inner)),
-            Style::default().fg(FAINT).bg(TERMINAL_DEEP),
-        )));
+        .render(
+            frame,
+            Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1),
+            theme,
+        );
     }
-    frame.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(TERMINAL_DEEP)),
-        area,
-    );
+}
+
+fn split_change_filename_and_dir(path: &str, max_dir_width: usize) -> (&str, Option<String>) {
+    let trimmed = path.trim_end_matches('/');
+    let Some((dir, base)) = trimmed.rsplit_once('/') else {
+        return (trimmed, None);
+    };
+    if base.is_empty() || dir.is_empty() || max_dir_width < 4 {
+        return (if base.is_empty() { trimmed } else { base }, None);
+    }
+    if display_width(dir) <= max_dir_width {
+        return (base, Some(dir.to_owned()));
+    }
+    let segs: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() >= 2 {
+        let first = segs[0];
+        let last = segs[segs.len() - 1];
+        let two_seg = format!("{first}/.../{last}");
+        if display_width(&two_seg) <= max_dir_width {
+            return (base, Some(two_seg));
+        }
+        let tail_seg = format!(".../{last}");
+        if display_width(&tail_seg) <= max_dir_width {
+            return (base, Some(tail_seg));
+        }
+    }
+    let clipped = clip_path_left(dir, max_dir_width);
+    if clipped.is_empty() {
+        (base, None)
+    } else {
+        (base, Some(clipped))
+    }
 }
 
 #[allow(clippy::too_many_lines)]
-fn render_files_tab(frame: &mut Frame<'_>, model: &SessionUiModel, area: Rect) {
-    if area.width < 4 || area.height == 0 {
+fn render_changes_rail(frame: &mut Frame<'_>, model: &SessionUiModel, area: Rect) {
+    if area.width == 0 || area.height == 0 {
         return;
     }
-    let inner = usize::from(area.width.saturating_sub(2));
-    if model.viewer_files_in_preview {
-        let selected_label = model
-            .viewer
-            .active_preview
-            .as_ref()
-            .map(|p| p.path.as_str())
-            .or(model.viewer_selected_file.as_deref())
-            .unwrap_or("preview");
-        let back_chip = " ← Files ";
-        let diff_chip = " Diff ";
-        let path_budget =
-            inner.saturating_sub(display_width(back_chip) + display_width(diff_chip) + 2);
-        let clipped_path = clip_path_left(selected_label, path_budget);
-        let pad = " ".repeat(path_budget.saturating_sub(display_width(&clipped_path)));
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    back_chip,
-                    Style::default().fg(LATTE_BRIGHT).bg(TERMINAL_DEEP),
-                ),
-                Span::styled(" ", Style::default().bg(TERMINAL_DEEP)),
-                Span::styled(
-                    clipped_path,
-                    Style::default()
-                        .fg(TEXT)
-                        .bg(TERMINAL_DEEP)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(pad, Style::default().bg(TERMINAL_DEEP)),
-                Span::styled(diff_chip, Style::default().fg(MUTED).bg(SURFACE)),
-            ]))
-            .style(Style::default().bg(TERMINAL_DEEP)),
-            Rect::new(area.x, area.y, area.width, 1),
-        );
-        if area.height <= 1 {
-            return;
-        }
-        let reserve_footer = u16::from(area.height >= 4);
-        let well_area = Rect::new(
-            area.x,
-            area.y + 1,
-            area.width,
-            area.height.saturating_sub(1 + reserve_footer),
-        );
-        if let Some(preview) = model.viewer.active_preview.as_ref() {
-            render_code_well(
-                frame,
-                well_area,
-                preview,
-                model.viewer_v_scroll,
-                model.viewer_h_scroll,
-            );
-        } else if let Some(error) = model.viewer.preview_error.as_deref() {
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    format!(" ! {}", clip_to_width(error, inner.saturating_sub(2))),
-                    Style::default().fg(RED).bg(palette::WELL),
-                )))
-                .style(Style::default().bg(palette::WELL)),
-                well_area,
-            );
+    let theme = &model.theme;
+    let bg = theme.plane.recessed;
+    let changed = merged_changed_files(model);
+    let checks = session_check_items(model);
+
+    if changed.is_empty() && checks.is_empty() {
+        let hint = if model.viewer.initialized && !model.viewer.is_git_repo {
+            "Not a Git repository · turn edits and checks appear here."
         } else {
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    " Loading preview…",
-                    Style::default().fg(MUTED).bg(palette::WELL),
-                )))
-                .style(Style::default().bg(palette::WELL)),
-                well_area,
-            );
+            "Modified files and verification checks appear here."
+        };
+        EmptyState {
+            mark: &[],
+            title: "Working tree clean",
+            subtitle: None,
+            hint,
+            meta_line: None,
+            shortcuts: &[],
+            bg,
         }
-        if reserve_footer > 0 {
-            let pan_hint = if model.viewer_h_scroll > 0 {
-                format!(
-                    "col +{} · Alt+←/→ pan · Alt+↑/↓ scroll",
-                    model.viewer_h_scroll
-                )
-            } else {
-                "Alt+← back · Alt+→ pan · Alt+↑/↓ scroll".into()
-            };
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    format!(" {}", clip_to_width(&pan_hint, inner)),
-                    Style::default().fg(FAINT).bg(TERMINAL_DEEP),
-                ))),
-                Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1),
-            );
-        }
+        .render(
+            frame,
+            Rect::new(
+                area.x.saturating_add(1),
+                area.y,
+                area.width.saturating_sub(2),
+                area.height,
+            ),
+            theme,
+        );
         return;
     }
 
-    let reserve_footer = usize::from(area.height >= 6);
-    let body_rows = usize::from(area.height).saturating_sub(reserve_footer);
-    let mut lines = Vec::new();
+    let total_items = changed.len() + checks.len();
+    let selected_item = model.viewer_diff_index.min(total_items.saturating_sub(1));
+    let rail_focused = model.focus == SessionFocus::RightPane;
+    let mut all_lines = Vec::new();
+
+    for (idx, (path, status, stat)) in changed.iter().enumerate() {
+        let is_cur = idx == selected_item;
+        let is_sel = is_cur && rail_focused;
+        let diff_stat = stat.map(DiffStat::from_viewer);
+        let stat_w = diff_stat.map_or(0, DiffStat::width);
+        let show_stat = stat_w > 0 && usize::from(area.width) > stat_w + 10;
+        let right_reserve = if show_stat { stat_w + 2 } else { 1 };
+        let body_budget = usize::from(area.width)
+            .saturating_sub(3 + right_reserve)
+            .max(1);
+        let raw_base =
+            path.trim_end_matches('/')
+                .rsplit_once('/')
+                .map_or(
+                    path.as_str(),
+                    |(_, b)| if b.is_empty() { path.as_str() } else { b },
+                );
+        let dir_budget = body_budget.saturating_sub(display_width(raw_base) + 2);
+        let (filename, parent_dir) = split_change_filename_and_dir(path, dir_budget);
+        all_lines.push(
+            ListRow {
+                lead: status.badge(),
+                lead_color: Some(theme.git_status_color(*status)),
+                title: filename,
+                title_color: (is_cur && !rail_focused).then_some(theme.ink.primary),
+                clip_title_left: false,
+                detail: parent_dir.as_deref(),
+                right_text: None,
+                diff_stat,
+                selected: is_sel,
+                disabled: false,
+                rest_bg: bg,
+            }
+            .to_line(area.width, theme),
+        );
+    }
+
+    if !checks.is_empty() {
+        if !changed.is_empty() {
+            all_lines.push(Line::from(Span::styled("", Style::default().bg(bg))));
+        }
+        all_lines.push(
+            SectionLabel {
+                title: "Checks",
+                count: Some(checks.len()),
+                bg,
+            }
+            .to_line(area.width, theme),
+        );
+        for (c_idx, item) in checks.iter().enumerate() {
+            let item_idx = changed.len() + c_idx;
+            let (lead, color) = match item.status {
+                CheckItemStatus::Passed => (glyph::CHECK, theme.accent.positive),
+                CheckItemStatus::Failed => (glyph::FAIL, theme.accent.danger),
+                CheckItemStatus::Running => (glyph::TERM_PROMPT, theme.accent.positive),
+                CheckItemStatus::Recorded => ("·", theme.ink.muted),
+            };
+            all_lines.push(
+                ListRow {
+                    lead,
+                    lead_color: Some(color),
+                    title: &item.title,
+                    title_color: None,
+                    clip_title_left: false,
+                    detail: None,
+                    right_text: None,
+                    diff_stat: None,
+                    selected: item_idx == selected_item && rail_focused,
+                    disabled: false,
+                    rest_bg: bg,
+                }
+                .to_line(area.width, theme),
+            );
+        }
+    }
+
+    let body_rows = usize::from(area.height);
+    let start = clamped_rail_scroll(model.viewer_v_scroll, body_rows, all_lines.len());
+    let visible: Vec<Line<'static>> = all_lines.into_iter().skip(start).take(body_rows).collect();
+    frame.render_widget(Paragraph::new(visible).style(Style::default().bg(bg)), area);
+}
+
+fn render_files_rail(frame: &mut Frame<'_>, model: &SessionUiModel, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let theme = &model.theme;
+    let bg = theme.plane.recessed;
     if let Some(error) = model.viewer.error.as_deref() {
-        lines.push(Line::from(Span::styled(
-            format!(" ! {}", clip_to_width(error, inner.saturating_sub(2))),
-            Style::default().fg(RED).bg(TERMINAL_DEEP),
-        )));
-    } else if model.viewer.tree.is_empty() {
+        let msg = format!(
+            " {} {}",
+            glyph::FAIL,
+            clip_to_width(error, usize::from(area.width.saturating_sub(4)))
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                msg,
+                Style::default().fg(theme.accent.danger).bg(bg),
+            )))
+            .style(Style::default().bg(bg)),
+            area,
+        );
+        return;
+    }
+    if model.viewer.tree.is_empty() {
         let msg = if model.viewer.initialized {
             " Workspace is empty"
         } else {
             " Loading workspace files…"
         };
-        lines.push(Line::from(Span::styled(
-            msg,
-            Style::default().fg(FAINT).bg(TERMINAL_DEEP),
-        )));
-    } else {
-        let total = model.viewer.tree.len();
-        let selected = model.viewer_tree_index.min(total.saturating_sub(1));
-        let start = if selected >= usize::from(model.viewer_v_scroll) + body_rows {
-            selected.saturating_sub(body_rows.saturating_sub(1))
-        } else {
-            usize::from(model.viewer_v_scroll).min(selected)
-        };
-        for (idx, entry) in model
-            .viewer
-            .tree
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(body_rows)
-        {
-            let is_selected = idx == selected;
-            let row_bg = if is_selected {
-                palette::HOVER
-            } else {
-                TERMINAL_DEEP
-            };
-            let indent = "  ".repeat(entry.depth.min(6));
-            let icon = if entry.is_dir {
-                if entry.is_expanded { "▾ " } else { "▸ " }
-            } else {
-                "  "
-            };
-            let badge_cols = usize::from(entry.status.is_some()) * 2;
-            let name_budget = inner.saturating_sub(indent.len() + 2 + badge_cols).max(4);
-            let name = clip_to_width(&entry.name, name_budget);
-            let used = indent.len() + 2 + display_width(&name) + badge_cols;
-            let pad = " ".repeat(inner.saturating_sub(used));
-            let mut spans = vec![
-                Span::styled(
-                    format!(" {indent}{icon}"),
-                    Style::default().fg(MUTED).bg(row_bg),
-                ),
-                Span::styled(
-                    name,
-                    Style::default()
-                        .fg(if is_selected {
-                            TEXT
-                        } else if entry.is_dir {
-                            LATTE_BRIGHT
-                        } else {
-                            TEXT_SOFT
-                        })
-                        .bg(row_bg),
-                ),
-                Span::styled(pad, Style::default().bg(row_bg)),
-            ];
-            if let Some(status) = entry.status {
-                spans.push(Span::styled(
-                    format!("{} ", status.badge()),
-                    Style::default().fg(status.color()).bg(row_bg),
-                ));
-            }
-            lines.push(Line::from(spans));
-        }
-    }
-    if reserve_footer > 0 {
-        while lines.len() < body_rows {
-            lines.push(Line::from(Span::styled(
-                "",
-                Style::default().bg(TERMINAL_DEEP),
-            )));
-        }
-        lines.push(Line::from(Span::styled(
-            format!(
-                " {}",
-                clip_to_width("Alt+↑/↓ select · Alt+Enter open", inner)
-            ),
-            Style::default().fg(FAINT).bg(TERMINAL_DEEP),
-        )));
-    }
-    frame.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(TERMINAL_DEEP)),
-        area,
-    );
-}
-
-#[allow(clippy::too_many_lines)]
-fn render_diff_tab(frame: &mut Frame<'_>, model: &SessionUiModel, area: Rect) {
-    if area.width < 4 || area.height == 0 {
-        return;
-    }
-    let inner = usize::from(area.width.saturating_sub(2));
-    let changed = merged_changed_files(model);
-    if changed.is_empty() && model.viewer.active_diff.is_none() {
-        let msg = if model.viewer.initialized && !model.viewer.is_git_repo {
-            " Not a Git repository · no recorded changes"
-        } else {
-            " Working tree clean · no diffs to inspect"
-        };
         frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(Span::styled("", Style::default().bg(TERMINAL_DEEP))),
-                Line::from(Span::styled(
-                    clip_to_width(msg, inner + 1),
-                    Style::default().fg(FAINT).bg(TERMINAL_DEEP),
-                )),
-            ])
-            .style(Style::default().bg(TERMINAL_DEEP)),
+            Paragraph::new(Line::from(Span::styled(msg, theme.muted_on(bg))))
+                .style(Style::default().bg(bg)),
             area,
         );
         return;
     }
-
-    let selector_rows = u16::try_from(changed.len().min(4)).unwrap_or(4);
-    let show_selector = selector_rows > 0 && area.height >= selector_rows + 3;
-    let selected = model.viewer_diff_index.min(changed.len().saturating_sub(1));
-    let mut y = area.y;
-    if show_selector {
-        let mut selector_lines = Vec::new();
-        let window_start =
-            diff_selector_window_start(selected, changed.len(), usize::from(selector_rows));
-        for (idx, (path, status, diff_stat)) in changed
-            .iter()
-            .enumerate()
-            .skip(window_start)
-            .take(usize::from(selector_rows))
-        {
-            let is_selected = idx == selected;
-            let row_bg = if is_selected {
-                palette::HOVER
-            } else {
-                TERMINAL_DEEP
-            };
-            let stat = diff_stat
-                .map(crate::widgets::ViewerDiffStat::format_badge)
-                .unwrap_or_default();
-            let path_budget = inner.saturating_sub(3 + stat.len());
-            let clipped = clip_path_left(path, path_budget);
-            let pad = " ".repeat(inner.saturating_sub(3 + display_width(&clipped) + stat.len()));
-            let mut spans = vec![
-                Span::styled(
-                    format!(" {} ", status.badge()),
-                    Style::default().fg(status.color()).bg(row_bg),
-                ),
-                Span::styled(
-                    clipped,
-                    Style::default()
-                        .fg(if is_selected { TEXT } else { TEXT_SOFT })
-                        .bg(row_bg),
-                ),
-                Span::styled(pad, Style::default().bg(row_bg)),
-            ];
-            if !stat.is_empty() {
-                spans.push(Span::styled(stat, Style::default().fg(MUTED).bg(row_bg)));
+    let total = model.viewer.tree.len();
+    let selected = model.viewer_tree_index.min(total.saturating_sub(1));
+    let body_rows = usize::from(area.height);
+    let start = clamped_rail_scroll(model.viewer_v_scroll, body_rows, total);
+    let rail_focused = model.focus == SessionFocus::RightPane;
+    let lines: Vec<Line<'static>> = model
+        .viewer
+        .tree
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(body_rows)
+        .map(|(idx, entry)| {
+            TreeRow {
+                depth: entry.depth,
+                is_dir: entry.is_dir,
+                is_expanded: entry.is_expanded,
+                name: &entry.name,
+                status: entry.status,
+                selected: idx == selected && rail_focused,
+                rest_bg: bg,
             }
-            selector_lines.push(Line::from(spans));
-        }
-        frame.render_widget(
-            Paragraph::new(selector_lines).style(Style::default().bg(TERMINAL_DEEP)),
-            Rect::new(area.x, y, area.width, selector_rows),
-        );
-        y += selector_rows;
-        frame.render_widget(
-            Paragraph::new("─".repeat(usize::from(area.width)))
-                .style(Style::default().fg(LINE_SOFT).bg(TERMINAL_DEEP)),
-            Rect::new(area.x, y, area.width, 1),
-        );
-        y += 1;
-    }
+            .to_line(area.width, theme)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines).style(Style::default().bg(bg)), area);
+}
 
-    let remaining = area.bottom().saturating_sub(y);
-    if remaining == 0 {
-        return;
+fn header_status_signal<'a>(
+    model: &SessionUiModel,
+    visual_state: VisualState,
+    running_label: &'a str,
+) -> StatusSignal<'a> {
+    if model.connection != ConnectionState::Connected {
+        return StatusSignal::Unknown(connection_label(model.connection));
     }
-    let reserve_footer = u16::from(remaining >= 3);
-    let well_area = Rect::new(
-        area.x,
-        y,
-        area.width,
-        remaining.saturating_sub(reserve_footer),
-    );
-    if let Some(diff) = model.viewer.active_diff.as_ref() {
-        render_diff_well(
-            frame,
-            well_area,
-            diff,
-            model.viewer_v_scroll,
-            model.viewer_h_scroll,
-        );
-    } else if let Some(error) = model.viewer.diff_error.as_deref() {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                format!(" ! {}", clip_to_width(error, inner.saturating_sub(2))),
-                Style::default().fg(RED).bg(palette::WELL),
-            )))
-            .style(Style::default().bg(palette::WELL)),
-            well_area,
-        );
-    } else {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                " Loading diff…",
-                Style::default().fg(MUTED).bg(palette::WELL),
-            )))
-            .style(Style::default().bg(palette::WELL)),
-            well_area,
-        );
+    if model.pending_compaction.is_some() {
+        return StatusSignal::Compacting;
     }
-    if reserve_footer > 0 {
-        let pos_prefix = if changed.len() > usize::from(selector_rows) || !show_selector {
-            let active_name = changed
-                .get(selected)
-                .map_or("", |(path, _, _)| path.as_str());
-            format!(
-                "{}/{} {} · ",
-                selected + 1,
-                changed.len().max(1),
-                clip_path_left(active_name, 16)
-            )
-        } else {
-            String::new()
-        };
-        let pan_hint = if model.viewer_h_scroll > 0 {
-            format!(
-                "{pos_prefix}col +{} · Alt+←/→ pan · Alt+↑/↓ file",
-                model.viewer_h_scroll
-            )
-        } else {
-            format!("{pos_prefix}Alt+↑/↓ file · Alt+←/→ pan · Ctrl+←/→ size")
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                format!(" {}", clip_to_width(&pan_hint, inner)),
-                Style::default().fg(FAINT).bg(TERMINAL_DEEP),
-            ))),
-            Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1),
-        );
+    match visual_state {
+        VisualState::Idle | VisualState::Complete => StatusSignal::Idle,
+        VisualState::Permission => StatusSignal::Waiting("Approval"),
+        VisualState::Reconciliation => StatusSignal::Unknown("Reconcile"),
+        VisualState::Active => {
+            let Some(session) = model.selected_session() else {
+                return StatusSignal::Running("Starting");
+            };
+            match session.lifecycle {
+                SessionLifecycle::WaitingInput => StatusSignal::Waiting("Input"),
+                SessionLifecycle::Interrupted => StatusSignal::Waiting("Interrupted"),
+                SessionLifecycle::Failed => StatusSignal::Failed("Failed"),
+                SessionLifecycle::Ready => StatusSignal::Idle,
+                SessionLifecycle::Running
+                | SessionLifecycle::WaitingPermission
+                | SessionLifecycle::ReconciliationRequired => StatusSignal::Running(running_label),
+            }
+        }
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn render_header(
     frame: &mut Frame<'_>,
     model: &SessionUiModel,
@@ -5949,491 +8159,270 @@ fn render_header(
     if layout.header.height == 0 {
         return;
     }
-    if visual_state == VisualState::Idle {
-        render_welcome_header(frame, model, layout);
-        return;
-    }
+    let theme = &model.theme;
     let inset = layout.transcript_inset;
     let width = layout.center.width.saturating_sub(inset * 2);
+    if width == 0 {
+        return;
+    }
     let x = layout.center.x + inset;
-    let Some(session) = model.selected_session() else {
+    let title = "Latte Code";
+
+    let trailing_owned: Option<(String, Color)> =
+        if !model.right_pane_open && layout.app.width >= 104 && width >= 28 {
+            Some(("^B Pane".into(), theme.ink.muted))
+        } else if let Some(ws) = active_workspace_display(model) {
+            let budget = usize::from(width / 2).max(10);
+            Some((clip_path_left(&ws, budget), theme.ink.muted))
+        } else {
+            None
+        };
+    let trailing_ref = trailing_owned
+        .as_ref()
+        .map(|(label, color)| (label.as_str(), *color));
+
+    let running_label = active_elapsed_badge(model)
+        .map_or_else(|| "Running".to_owned(), |el| format!("Running · {el}"));
+    let _ = HeaderBar {
+        title,
+        signal: header_status_signal(model, visual_state, &running_label),
+        anim_frame: model.anim_frame,
+        trailing: trailing_ref,
+        bg: theme.plane.canvas,
+    }
+    .render(frame, Rect::new(x, layout.header.y, width, 1), theme);
+
+    // Fixed top-right `«` show-sidebar quick-button sharing the exact same 3 cells
+    // (`app.right() - 3 .. app.right()`, row 0) as the open sidebar's `»` hide button.
+    if !model.right_pane_open && layout.app.width >= 104 {
         frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("●", Style::default().fg(CYAN)),
-                Span::styled(
-                    "  Latte Code  ·  Starting",
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-                ),
-            ])),
-            Rect::new(x, layout.header.y, width, 1),
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {} ", glyph::PANE_SHOW),
+                theme.muted_on(theme.plane.canvas),
+            ))),
+            Rect::new(layout.app.right().saturating_sub(3), layout.header.y, 3, 1),
         );
-        if layout.header.height >= 2 {
-            render_rule(
-                frame,
-                Rect::new(x, layout.header.bottom().saturating_sub(1), width, 1),
-                LINE_SOFT,
+    }
+
+    if layout.header.height >= 2 {
+        let rule_y = layout.header.y + 1;
+        let rule_style = Style::default().fg(theme.ink.border).bg(theme.plane.canvas);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "─".repeat(usize::from(layout.center.width)),
+                rule_style,
+            ))),
+            Rect::new(layout.center.x, rule_y, layout.center.width, 1),
+        );
+        if let Some(div_x) = layout.divider_x {
+            let cross_style = if model.focus == SessionFocus::RightPane || model.dragging_split {
+                Style::default()
+                    .fg(theme.focus_border())
+                    .bg(theme.plane.canvas)
+            } else {
+                rule_style
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled("┼", cross_style))),
+                Rect::new(div_x, rule_y, 1, 1),
             );
         }
-        return;
-    };
-    let (status, color) = status_badge(model, visual_state);
-    let mut header_title = format!("  Latte Code  ·  {status}");
-    let mut title_width = 1 + display_width(&header_title);
-    let mut right_label: Option<(String, Color)> = None;
-    if !model.right_pane_open && layout.app.width >= 104 && usize::from(width) >= title_width + 16 {
-        right_label = Some(("F3 Panel".into(), MUTED));
-    } else if let (Some(repo), repo_w) = repository_header(model, width) {
-        if usize::from(width) < title_width + usize::from(repo_w) + 1 {
-            header_title = format!(" Latte Code · {status}");
-            title_width = 1 + display_width(&header_title);
+        if layout.right_pane.width > 0 {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "─".repeat(usize::from(layout.right_pane.width)),
+                    Style::default()
+                        .fg(theme.ink.border)
+                        .bg(theme.plane.recessed),
+                ))),
+                Rect::new(layout.right_pane.x, rule_y, layout.right_pane.width, 1),
+            );
         }
-        let max_repo = usize::from(width).saturating_sub(title_width + 1);
-        if max_repo >= 8 {
-            right_label = Some((
-                clip_path_left(&repo, usize::from(repo_w).min(max_repo)),
-                CYAN,
-            ));
-        } else {
-            right_label = Some((clip_path_left(&repo, usize::from(repo_w)), CYAN));
+        if layout.center.width >= 32
+            && layout.center.height >= 10
+            && let Some(session) = model.selected_session()
+        {
+            render_context_meter(
+                frame,
+                model,
+                session.session_id,
+                Rect::new(layout.center.x, rule_y, layout.center.width, 1),
+            );
         }
-    }
-    let right_width = right_label.as_ref().map_or(0, |(label, _)| {
-        u16::try_from(display_width(label)).unwrap_or(0)
-    });
-    let header_width = if right_width == 0 {
-        width
-    } else {
-        width.saturating_sub(right_width.saturating_add(1))
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("●", Style::default().fg(color)),
-            Span::styled(
-                header_title,
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            ),
-        ])),
-        Rect::new(x, layout.header.y, header_width, 1),
-    );
-    if let Some((label, label_color)) = right_label {
-        frame.render_widget(
-            Paragraph::new(label).style(Style::default().fg(label_color)),
-            Rect::new(
-                x + width.saturating_sub(right_width),
-                layout.header.y,
-                right_width,
-                1,
-            ),
-        );
-    }
-    if layout.header.height >= 3 {
-        render_context_meter(
-            frame,
-            model,
-            session.session_id,
-            x,
-            layout.header.y + 1,
-            width,
-        );
-    }
-    if layout.header.height >= 2 {
-        render_rule(
-            frame,
-            Rect::new(x, layout.header.bottom().saturating_sub(1), width, 1),
-            LINE_SOFT,
-        );
     }
 }
 
-/// Resolves the right-aligned workspace label shown on an active-session
-/// header: the display string and its measured width (zero when the header
-/// is too narrow to reserve space). The label is presentation-only.
-fn repository_header(model: &SessionUiModel, width: u16) -> (Option<String>, u16) {
-    let Some(startup) = model.startup.as_ref() else {
-        return (None, 0);
-    };
-    if width < 56 {
-        return (None, 0);
-    }
-    let repository = presentation_text(
-        &startup.workspace_display,
-        usize::from(width).saturating_mul(4),
-    );
-    if repository.is_empty() {
-        return (None, 0);
-    }
-    let repository_width = u16::try_from(display_width(&repository))
-        .unwrap_or(width / 2)
-        .min(width / 2);
-    (Some(repository), repository_width)
-}
-
-/// Renders the read-only context-usage meter on the header's second line for
-/// an open session: exact-bytes fill percentage, estimated token usage, and
-/// the near-compaction / discarded-history hints. The projection is
-/// display-only (never an authority), and renders nothing when no fetch has
-/// landed for THIS session yet.
 fn render_context_meter(
     frame: &mut Frame<'_>,
     model: &SessionUiModel,
     session_id: SessionId,
-    x: u16,
-    y: u16,
-    width: u16,
+    area: Rect,
 ) {
-    let Some((meter_session, usage)) = model
+    let Some((_, usage)) = model
         .context_usage
         .as_ref()
         .filter(|(meter_session, _)| *meter_session == session_id)
     else {
         return;
     };
-    let _ = meter_session;
-    let budget = usage.request_budget_bytes.max(1);
-    let percent = usage.used_bytes.saturating_mul(100).min(100 * budget) / budget;
-    let mut line = vec![Span::styled(
-        format!("Context {percent}%"),
-        Style::default().fg(MUTED),
-    )];
-    line.push(Span::styled(
-        format!(
-            "  ~{}/{} tokens",
-            usage.estimated_used_tokens, usage.estimated_budget_tokens
+    let theme = &model.theme;
+    let bg = theme.plane.canvas;
+    let rule_style = Style::default().fg(theme.ink.border).bg(bg);
+    let byte_budget = usage.request_budget_bytes.max(1);
+    let byte_percent = usage.used_bytes.saturating_mul(100).min(100 * byte_budget) / byte_budget;
+    let percent = if usage.estimated_budget_tokens > 0 {
+        let tok_budget = usage.estimated_budget_tokens;
+        let tok_percent = usage
+            .estimated_used_tokens
+            .saturating_mul(100)
+            .min(100 * tok_budget)
+            / tok_budget;
+        byte_percent.max(tok_percent)
+    } else {
+        byte_percent
+    };
+    let mut meter_spans = vec![
+        Span::styled(" ", Style::default().bg(bg)),
+        Span::styled(format!("Context {percent}%"), theme.faint_on(bg)),
+        Span::styled(
+            format!(
+                "  ~{}/{} tokens",
+                usage.estimated_used_tokens, usage.estimated_budget_tokens
+            ),
+            theme.faint_on(bg),
         ),
-        Style::default().fg(FAINT),
-    ));
+    ];
     if usage.discarded_segments > 0 {
-        line.push(Span::styled(
+        meter_spans.push(Span::styled(
             format!("  · {} older segment(s) omitted", usage.discarded_segments),
-            Style::default().fg(AMBER),
+            Style::default().fg(theme.accent.caution).bg(bg),
         ));
     }
     if usage.proactive_compaction_due {
-        line.push(Span::styled(
+        meter_spans.push(Span::styled(
             "  · compaction due",
-            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme.accent.caution)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
         ));
     }
-    let paragraph = Paragraph::new(Line::from(line));
-    frame.render_widget(paragraph, Rect::new(x, y, width, 1));
-}
-
-#[allow(clippy::too_many_lines)]
-fn render_welcome_header(frame: &mut Frame<'_>, model: &SessionUiModel, layout: ViewportLayout) {
-    if layout.header.height < layout.idle_composition.header_height() || layout.center.width < 40 {
-        render_constrained_welcome_header(frame, model, layout);
-        return;
-    }
-    let center_tier = ViewportTier::for_width(layout.center.width);
-    let inset = bounded_inset(layout.center.width, center_tier.idle_inset());
-    let x = layout.center.x + inset;
-    let cup_top = match layout.idle_composition {
-        IdleComposition::Expanded => layout.header.y + 5,
-        IdleComposition::Wide => layout.header.y + 3,
-        IdleComposition::Stacked | IdleComposition::Compact => layout.header.y + 1,
-    };
-    // Match the prototype's very-narrow treatment below the established
-    // 72-column layout: the mark becomes slightly smaller and drops its third
-    // steam line while the product and environment remain visible.
-    let cup: &[&str] = if layout.center.width < 60 {
-        &[" ╱ ╱", "╭───╮", "│   ├╮", "╰───╯╯"]
-    } else {
-        &[" ╱ ╱ ╱", "╭────╮", "│    ├╮", "╰────╯╯"]
-    };
-    let cup_width = cup
+    meter_spans.push(Span::styled(" ", Style::default().bg(bg)));
+    let meter_w: usize = meter_spans
         .iter()
-        .map(|row| display_width(row))
-        .max()
-        .and_then(|width| u16::try_from(width).ok())
-        .unwrap_or(12);
-    for (offset, row) in cup.iter().enumerate() {
-        frame.render_widget(
-            Paragraph::new(Span::styled(*row, Style::default().fg(LATTE))),
-            Rect::new(
-                x,
-                cup_top + u16::try_from(offset).unwrap_or_default(),
-                cup_width,
-                1,
-            ),
-        );
-    }
-    let (text_x, title_y) = match layout.idle_composition {
-        IdleComposition::Expanded | IdleComposition::Wide | IdleComposition::Stacked => {
-            (x + cup_width + 3, cup_top + 1)
-        }
-        IdleComposition::Compact => (x + cup_width + 2, cup_top + 1),
-    };
-    let brand_right = if matches!(
-        layout.idle_composition,
-        IdleComposition::Expanded | IdleComposition::Wide
-    ) {
-        layout.center.x + layout.center.width.saturating_mul(52) / 100
+        .map(|s| display_width(s.content.as_ref()))
+        .sum();
+    let total_w = usize::from(area.width);
+    if meter_w + 4 <= total_w {
+        let right_rules = 2usize;
+        let left_rules = total_w.saturating_sub(meter_w + right_rules);
+        let mut full = Vec::with_capacity(meter_spans.len() + 2);
+        full.push(Span::styled("─".repeat(left_rules), rule_style));
+        full.extend(meter_spans);
+        full.push(Span::styled("─".repeat(right_rules), rule_style));
+        frame.render_widget(Paragraph::new(Line::from(full)), area);
     } else {
-        layout.center.right().saturating_sub(inset)
-    };
-    let available = brand_right.saturating_sub(text_x);
-    if available >= 16 {
         frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    "Latte Code",
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("  v{}", env!("CARGO_PKG_VERSION")),
-                    Style::default().fg(MUTED),
-                ),
-            ])),
-            Rect::new(text_x, title_y, available, 1),
+            Paragraph::new(Line::from(meter_spans)).style(Style::default().bg(bg)),
+            area,
         );
     }
-    if let Some(startup) = model.startup.as_ref() {
-        let card = match layout.idle_composition {
-            IdleComposition::Expanded | IdleComposition::Wide => {
-                let width = layout.center.width.saturating_mul(42) / 100;
-                Rect::new(
-                    layout.center.right().saturating_sub(inset + width),
-                    layout.header.y
-                        + if layout.idle_composition == IdleComposition::Expanded {
-                            4
-                        } else {
-                            2
-                        },
-                    width,
-                    7,
-                )
-            }
-            IdleComposition::Stacked => Rect::new(
-                x,
-                layout.header.y + 7,
-                layout.center.width.saturating_sub(inset * 2),
-                7,
-            ),
-            IdleComposition::Compact => Rect::new(
-                x,
-                layout.header.y + 5,
-                layout.center.width.saturating_sub(inset * 2),
-                5,
-            ),
-        };
-        render_environment_card(frame, model, startup, card);
-    }
-    render_rule(
-        frame,
-        Rect::new(
-            x,
-            layout.header.bottom().saturating_sub(1),
-            layout.center.width.saturating_sub(inset * 2),
-            1,
-        ),
-        LINE_SOFT,
-    );
-}
-
-fn render_constrained_welcome_header(
-    frame: &mut Frame<'_>,
-    model: &SessionUiModel,
-    layout: ViewportLayout,
-) {
-    if layout.header.height == 0 {
-        return;
-    }
-    let center_tier = ViewportTier::for_width(layout.center.width);
-    let inset = bounded_inset(layout.center.width, center_tier.idle_inset());
-    let x = layout.center.x + inset;
-    let width = layout.center.width.saturating_sub(inset * 2);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("● ", Style::default().fg(LATTE)),
-            Span::styled(
-                format!("Latte Code  v{}", env!("CARGO_PKG_VERSION")),
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            ),
-        ])),
-        Rect::new(x, layout.header.y, width, 1),
-    );
-    let data_rows = layout.header.height.saturating_sub(2);
-    if let Some(startup) = model.startup.as_ref() {
-        let model_name = selected_provider_model(model).map_or_else(
-            || {
-                if startup.default_model.is_empty() {
-                    MODEL_NOT_CONFIGURED.into()
-                } else {
-                    presentation_text(&startup.default_model, 96)
-                }
-            },
-            |(_, selected_model)| presentation_text(&selected_model, 96),
-        );
-        let dir_budget = usize::from(width.saturating_sub(11));
-        let workspace = clip_path_left(
-            &presentation_text(&startup.workspace_display, 240),
-            dir_budget,
-        );
-        let permission = startup.permission_mode.card_label();
-        let rows = match data_rows {
-            0 => Vec::new(),
-            1 => vec![("directory:", workspace, CYAN)],
-            2 => vec![
-                ("model:", model_name, TEXT),
-                ("directory:", workspace, CYAN),
-            ],
-            _ => vec![
-                ("model:", model_name, TEXT),
-                ("directory:", workspace, CYAN),
-                ("permissions:", permission.into(), AMBER),
-            ],
-        };
-        for (offset, (label, value, color)) in rows.into_iter().enumerate() {
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(format!("{label} "), Style::default().fg(MUTED)),
-                    Span::styled(value, Style::default().fg(color)),
-                ])),
-                Rect::new(
-                    x,
-                    layout.header.y + 1 + u16::try_from(offset).unwrap_or_default(),
-                    width,
-                    1,
-                ),
-            );
-        }
-    }
-    if layout.header.height >= 2 {
-        render_rule(
-            frame,
-            Rect::new(x, layout.header.bottom().saturating_sub(1), width, 1),
-            LINE_SOFT,
-        );
-    }
-}
-
-fn render_environment_card(
-    frame: &mut Frame<'_>,
-    ui: &SessionUiModel,
-    startup: &SessionStartupPresentation,
-    area: Rect,
-) {
-    let model = selected_provider_model(ui).map_or_else(
-        || {
-            if startup.default_model.is_empty() {
-                MODEL_NOT_CONFIGURED.into()
-            } else {
-                presentation_text(&startup.default_model, 96)
-            }
-        },
-        |(_, selected_model)| presentation_text(&selected_model, 96),
-    );
-    let value_budget = usize::from(area.width.saturating_sub(17));
-    let workspace = clip_path_left(
-        &presentation_text(&startup.workspace_display, 240),
-        value_budget,
-    );
-    let pad = area.height >= 7;
-    let mut lines = Vec::with_capacity(4);
-    if pad {
-        lines.push(Line::from(""));
-    }
-    for (label, value, color) in [
-        ("model:", model.as_str(), TEXT),
-        ("directory:", workspace.as_str(), TEXT),
-        ("permissions:", startup.permission_mode.card_label(), AMBER),
-    ] {
-        lines.push(Line::from(vec![
-            Span::styled(format!(" {label:<13}"), Style::default().fg(MUTED)),
-            Span::styled(value.to_owned(), Style::default().fg(color)),
-        ]));
-    }
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(Style::default().bg(TERMINAL_DEEP))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(LINE))
-                    .style(Style::default().bg(TERMINAL_DEEP)),
-            ),
-        area,
-    );
 }
 
 fn render_welcome(frame: &mut Frame<'_>, model: &SessionUiModel, layout: ViewportLayout) {
     if layout.transcript.height == 0 {
         return;
     }
-    let center_tier = ViewportTier::for_width(layout.center.width);
-    let inset = bounded_inset(layout.center.width, center_tier.idle_inset());
+    let theme = &model.theme;
+    let bg = theme.plane.canvas;
+    let inset = layout.transcript_inset;
     let width = layout.center.width.saturating_sub(inset * 2);
+    if width == 0 {
+        return;
+    }
     let x = layout.center.x + inset;
-    let top_padding = match layout.idle_composition {
-        IdleComposition::Expanded => 4,
-        IdleComposition::Wide => 3,
-        IdleComposition::Stacked => 2,
-        IdleComposition::Compact => 1,
-    };
-    let mut y = layout.transcript.y + top_padding;
-    if let Some(error) = model.submission_error.as_deref() {
+    let mut top_y = layout.transcript.y;
+    let mut avail_h = layout.transcript.height;
+
+    if let Some(error) = model.submission_error.as_deref()
+        && avail_h >= 2
+    {
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from(vec![
-                    Span::styled("! ", Style::default().fg(RED).add_modifier(Modifier::BOLD)),
-                    Span::styled(error.to_owned(), Style::default().fg(RED)),
+                    Span::styled(
+                        format!("{} ", glyph::FAIL),
+                        Style::default()
+                            .fg(theme.accent.danger)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        clip_to_width(error, usize::from(width.saturating_sub(3))),
+                        Style::default().fg(theme.accent.danger).bg(bg),
+                    ),
                 ]),
                 Line::from(Span::styled(
                     "Your prompt has been restored in the composer.",
-                    Style::default().fg(TEXT_SOFT),
+                    theme.secondary_on(bg),
                 )),
-            ]),
-            Rect::new(x, y, width, 2),
+            ])
+            .style(Style::default().bg(bg)),
+            Rect::new(x, top_y, width, 2),
         );
-        y += 3;
+        top_y = top_y.saturating_add(3);
+        avail_h = avail_h.saturating_sub(3);
     }
-    let tip = Line::from(vec![
-        Span::styled(
-            "Tip: ",
-            Style::default()
-                .fg(LATTE_BRIGHT)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "Describe an outcome. Latte Code will inspect, edit, and verify the repository.",
-            Style::default().fg(TEXT_SOFT),
-        ),
-    ]);
-    let tip_text =
-        "Tip: Describe an outcome. Latte Code will inspect, edit, and verify the repository.";
-    let tip_height = u16::try_from(wrapped_line_count(tip_text, width))
-        .unwrap_or(2)
-        .max(1);
-    frame.render_widget(
-        Paragraph::new(tip)
-            .style(Style::default().bg(TERMINAL))
-            .wrap(Wrap { trim: false }),
-        Rect::new(x, y, width, tip_height),
-    );
+
+    let reserve_conn = u16::from(model.connection != ConnectionState::Connected && avail_h >= 2);
+    let empty_h = avail_h.saturating_sub(reserve_conn);
+    if empty_h > 0 {
+        let cup: &[&str] = if width < 52 {
+            &[" ╱ ╱", "╭───╮", "│   ├╮", "╰───╯╯"]
+        } else {
+            &[" ╱ ╱ ╱", "╭────╮", "│    ├╮", "╰────╯╯"]
+        };
+        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let model_lbl = active_model_label(model);
+        let meta = match active_workspace_display(model) {
+            Some(ws) => format!(
+                "{} · {} · {}",
+                clip_path_left(&ws, usize::from(width / 2).max(12)),
+                model_lbl,
+                model.permission_mode.label()
+            ),
+            None => format!("{model_lbl} · {}", model.permission_mode.label()),
+        };
+        EmptyState {
+            mark: cup,
+            title: "Latte Code",
+            subtitle: Some(&version),
+            hint: "Tip: Describe an outcome. Latte Code will inspect, edit, and verify the repository.",
+            meta_line: Some(&meta),
+            shortcuts: &[
+                ("/", "commands"),
+                ("@", "mention file"),
+                ("^S", "sessions"),
+                ("^K", "model"),
+                ("^B", "pane"),
+            ],
+            bg,
+        }
+        .render(frame, Rect::new(x, top_y, width, empty_h), theme);
+    }
+
     if model.connection != ConnectionState::Connected {
-        let single_line = format!(
-            "{} · actions disabled until the transcript can be refreshed",
+        let msg = format!(
+            "{} {} · actions disabled until the transcript can be refreshed",
+            glyph::UNKNOWN,
             connection_label(model.connection)
         );
-        if display_width(&single_line) <= usize::from(width) {
-            let status_y = layout.transcript.bottom().saturating_sub(1);
-            frame.render_widget(
-                Paragraph::new(single_line).style(Style::default().fg(AMBER)),
-                Rect::new(x, status_y, width, 1),
-            );
-        } else {
-            let status_height = 2_u16.min(layout.transcript.height);
-            let status_y = layout.transcript.bottom().saturating_sub(status_height);
-            frame.render_widget(
-                Paragraph::new(vec![
-                    Line::from(connection_label(model.connection)),
-                    Line::from("actions disabled until the transcript can be refreshed"),
-                ])
-                .style(Style::default().fg(AMBER))
-                .wrap(Wrap { trim: false }),
-                Rect::new(x, status_y, width, status_height),
-            );
-        }
+        let conn_y = layout.transcript.bottom().saturating_sub(1);
+        frame.render_widget(
+            Paragraph::new(clip_to_width(&msg, usize::from(width)))
+                .style(Style::default().fg(theme.accent.caution).bg(bg)),
+            Rect::new(x, conn_y, width, 1),
+        );
     }
 }
 
@@ -6441,93 +8430,120 @@ fn render_welcome(frame: &mut Frame<'_>, model: &SessionUiModel, layout: Viewpor
 fn render_transcript(
     frame: &mut Frame<'_>,
     model: &SessionUiModel,
-    visual_state: VisualState,
+    _visual_state: VisualState,
     layout: ViewportLayout,
 ) {
-    let inset = layout.transcript_inset;
-    let area = Rect::new(
-        layout.center.x + inset,
-        layout.transcript.y,
-        layout.center.width.saturating_sub(inset * 2),
-        layout.transcript.height,
-    );
-    let mut lines = Vec::new();
-    let mut action_index = 0_usize;
-    if area.height >= 6 {
-        lines.push(Line::from(""));
-        lines.push(Line::from(""));
+    if layout.transcript.height == 0 {
+        return;
     }
-    if let Some(pending) = model.pending_submission.as_ref() {
+    let theme = &model.theme;
+    let area = transcript_content_rect(layout);
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let (lines, _) = build_transcript_lines(model, area.width);
+    let rendered_line_count = lines.len();
+    let paragraph = Paragraph::new(lines).style(theme.canvas_style());
+    let maximum_top_offset = rendered_line_count.saturating_sub(usize::from(area.height));
+    let rows_above_tail = usize::from(model.scroll).min(maximum_top_offset);
+    let top_offset = maximum_top_offset.saturating_sub(rows_above_tail);
+    frame.render_widget(
+        paragraph.scroll((u16::try_from(top_offset).unwrap_or(u16::MAX), 0)),
+        area,
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_transcript_lines(
+    model: &SessionUiModel,
+    width: u16,
+) -> (
+    Vec<Line<'static>>,
+    std::collections::BTreeMap<usize, TranscriptClickTarget>,
+) {
+    let theme = &model.theme;
+    let bg = theme.plane.canvas;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut click_targets = std::collections::BTreeMap::new();
+    if width == 0 {
+        return (lines, click_targets);
+    }
+    let mut action_index = 0usize;
+    if let Some(pending) = model.pending_submission.as_ref()
+        && model.queued_submission.is_none()
+    {
         render_message_lines(
             &mut lines,
             TranscriptKind::User,
             &pending.prompt,
             None,
-            area.width,
+            width,
+            theme,
         );
     }
     if let Some(session) = model.selected_session() {
-        if session.transcript.has_more {
-            lines.push(Line::from(Span::styled(
-                "[… earlier transcript cards are omitted from this bounded current view]",
-                Style::default().fg(FAINT),
-            )));
+        if session_has_loadable_older_history(model, session) {
+            let loading_this = model
+                .loading_older_transcript
+                .is_some_and(|(sid, _)| sid == session.session_id);
+            let banner = if loading_this {
+                "[⟳ earlier transcript cards are omitted — loading older history…]"
+            } else {
+                "[↑ earlier transcript cards are omitted — scroll up or click to load older history]"
+            };
+            for row in word_wrap(banner, width.max(1)) {
+                let row_idx = lines.len();
+                lines.push(Line::from(Span::styled(row, theme.faint_on(bg))));
+                click_targets.insert(row_idx, TranscriptClickTarget::LoadOlderHistory);
+            }
             lines.push(Line::from(""));
         }
         let groups = project_transcript(session);
-        let multi_turn = groups
-            .iter()
-            .filter(|group| group.turn_id.is_some())
-            .count()
-            > 1;
+        let multi_turn = groups.iter().filter(|g| g.turn_id.is_some()).count() > 1;
+
         for group in groups {
-            let phase_color = group
-                .turn_id
-                .and_then(|turn_id| session.turns.iter().find(|turn| turn.turn_id == turn_id))
-                .map_or(TEXT_SOFT, turn_outcome_color);
             let last_action_index = group
                 .items
                 .iter()
                 .rposition(|item| matches!(item, PresentationItem::Action { .. }));
-            let mut heading_rendered = group.turn_id.is_none();
-            let fold_clusters = !model.tools_expanded && model.focus != SessionFocus::Navigation;
-            let items = group.items;
-            let mut item_index = 0usize;
-            let mut prev_was_tool = false;
-            let mut prev_was_prose = false;
-            while item_index < items.len() {
-                if !heading_rendered
-                    && !matches!(
-                        items[item_index],
-                        PresentationItem::Message {
-                            kind: TranscriptKind::User,
+            let has_later_success = |from: usize, items: &[PresentationItem]| -> bool {
+                items[from + 1..].iter().any(|it| {
+                    matches!(
+                        it,
+                        PresentationItem::Action {
+                            state: ActivityState::Succeeded,
                             ..
                         }
                     )
-                {
-                    lines.push(Line::from(""));
-                    lines.push(Line::from(vec![
-                        Span::styled(" ● ", Style::default().fg(phase_color)),
-                        Span::styled(
-                            if visual_state == VisualState::Complete && !multi_turn {
-                                "Completed".to_owned()
-                            } else {
-                                group.heading.clone()
-                            },
-                            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-                        ),
-                    ]));
-                    lines.push(Line::from(""));
-                    heading_rendered = true;
-                    prev_was_tool = false;
-                    prev_was_prose = false;
-                }
+                })
+            };
+            let fold_clusters = !model.tools_expanded && model.focus != SessionFocus::Navigation;
+            let items = group.items;
+            if multi_turn && group.turn_id.is_some() && !items.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("── {}", group.heading),
+                    theme.faint_on(bg),
+                )));
+            }
+            let mut item_index = 0usize;
+            let mut prev_was_tool = false;
+            let mut prev_was_prose = false;
+
+            while item_index < items.len() {
                 if fold_clusters && is_quiet_permission_noise(&items[item_index]) {
                     item_index += 1;
                     continue;
                 }
+                // Graded failure folding (`DESIGN.md`): completed steps and recovered
+                // intermediate failures fold into one 1-line `DisclosureRow`; unrecovered
+                // tail failures remain visible as `✕` `StepRow`s!
                 if fold_clusters
-                    && is_foldable_completed_action(&items[item_index], &model.expanded_actions)
+                    && is_foldable_cluster_action(
+                        &items[item_index],
+                        &model.expanded_actions,
+                        has_later_success(item_index, &items),
+                    )
                 {
                     let mut end = item_index;
                     let mut cluster_names = Vec::new();
@@ -6536,8 +8552,11 @@ fn render_transcript(
                             end += 1;
                             continue;
                         }
-                        if is_foldable_completed_action(&items[end], &model.expanded_actions)
-                            && let PresentationItem::Action { name, .. } = &items[end]
+                        if is_foldable_cluster_action(
+                            &items[end],
+                            &model.expanded_actions,
+                            has_later_success(end, &items),
+                        ) && let PresentationItem::Action { name, .. } = &items[end]
                         {
                             cluster_names.push(name.as_str());
                             end += 1;
@@ -6549,19 +8568,23 @@ fn render_transcript(
                         if prev_was_prose {
                             lines.push(Line::from(""));
                         }
-                        let summary_text = summarize_tool_cluster(&cluster_names);
-                        let hint = "  · Ctrl+O details";
-                        let budget = usize::from(area.width)
-                            .saturating_sub(4 + display_width(hint))
-                            .max(8);
-                        lines.push(Line::from(vec![
-                            Span::styled("  ▸ ", Style::default().fg(LATTE)),
-                            Span::styled(
-                                clip_to_width(&summary_text, budget),
-                                Style::default().fg(MUTED),
-                            ),
-                            Span::styled(hint, Style::default().fg(FAINT)),
-                        ]));
+                        let base_summary = summarize_tool_cluster(&cluster_names);
+                        let summary_text =
+                            format!("{base_summary} · {} steps", cluster_names.len());
+                        let header_line_index = lines.len();
+                        lines.push(
+                            DisclosureRow {
+                                expanded: false,
+                                lead_override: None,
+                                summary: &summary_text,
+                                summary_color: None,
+                                diff_stat: None,
+                                hint: Some("^O details"),
+                                bg,
+                            }
+                            .to_line(width, theme),
+                        );
+                        click_targets.insert(header_line_index, TranscriptClickTarget::ToolsGlobal);
                         action_index = action_index.saturating_add(cluster_names.len());
                         item_index = end;
                         prev_was_tool = true;
@@ -6569,7 +8592,70 @@ fn render_transcript(
                         continue;
                     }
                 }
+
                 match &items[item_index] {
+                    PresentationItem::Thinking { key, text } => {
+                        if prev_was_prose {
+                            lines.push(Line::from(""));
+                        }
+                        let expanded = model.tools_expanded ^ model.toggled_thinking.contains(key);
+                        let summary_text = if expanded {
+                            "Thought".to_owned()
+                        } else {
+                            thinking_preview_summary("Thought", text, false)
+                        };
+                        let header_line_index = lines.len();
+                        lines.push(
+                            DisclosureRow {
+                                expanded,
+                                lead_override: None,
+                                summary: &summary_text,
+                                summary_color: Some(if expanded {
+                                    theme.ink.secondary
+                                } else {
+                                    theme.ink.muted
+                                }),
+                                diff_stat: None,
+                                hint: expanded.then_some("hide"),
+                                bg,
+                            }
+                            .to_line(width, theme),
+                        );
+                        click_targets.insert(
+                            header_line_index,
+                            TranscriptClickTarget::Thinking(key.clone()),
+                        );
+                        if expanded {
+                            let well_width = width.saturating_sub(4).max(8);
+                            let clean_thinking = crate::ui::sanitize_terminal_text(text);
+                            let trimmed_thinking = clean_thinking.trim_end_matches(['\r', '\n']);
+                            let wrapped = word_wrap(trimmed_thinking, well_width);
+                            for detail in wrapped.iter().take(16) {
+                                let body_line_index = lines.len();
+                                lines.push(well_line(detail, width, theme.ink.muted, theme));
+                                click_targets.insert(
+                                    body_line_index,
+                                    TranscriptClickTarget::Thinking(key.clone()),
+                                );
+                            }
+                            if wrapped.len() > 16 {
+                                let more_line_index = lines.len();
+                                lines.push(well_line(
+                                    &format!("… ({} more lines)", wrapped.len() - 16),
+                                    width,
+                                    theme.ink.faint,
+                                    theme,
+                                ));
+                                click_targets.insert(
+                                    more_line_index,
+                                    TranscriptClickTarget::Thinking(key.clone()),
+                                );
+                            }
+                            lines.push(Line::from(""));
+                        }
+                        prev_was_tool = !expanded;
+                        prev_was_prose = false;
+                    }
                     PresentationItem::Message {
                         kind,
                         text,
@@ -6578,7 +8664,7 @@ fn render_transcript(
                         if prev_was_tool && *kind != TranscriptKind::User {
                             lines.push(Line::from(""));
                         }
-                        render_message_lines(&mut lines, *kind, text, *failure_code, area.width);
+                        render_message_lines(&mut lines, *kind, text, *failure_code, width, theme);
                         prev_was_tool = false;
                         prev_was_prose =
                             matches!(kind, TranscriptKind::Assistant | TranscriptKind::Completion);
@@ -6587,7 +8673,7 @@ fn render_transcript(
                         if prev_was_tool {
                             lines.push(Line::from(""));
                         }
-                        render_completion_lines(&mut lines, text, handoff.as_ref(), area.width);
+                        render_completion_lines(&mut lines, text, handoff.as_ref(), width, theme);
                         prev_was_tool = false;
                         prev_was_prose = true;
                     }
@@ -6606,61 +8692,59 @@ fn render_transcript(
                         let selected = model.focus == SessionFocus::Navigation
                             && model.navigation_index == action_index;
                         let expanded = model.tools_expanded || model.expanded_actions.contains(key);
-                        let (symbol, color) = activity_style(*state);
-                        if !expanded && model.focus != SessionFocus::Navigation {
-                            let (clean_label, clean_summary) =
-                                clean_tool_label_and_summary(name, summary);
-                            let show_hint = last_action_index == Some(item_index)
-                                && (!metadata.is_empty() || result.is_some());
-                            let hint = if show_hint { "  · Ctrl+O details" } else { "" };
-                            let prefix_w = 4 + display_width(&clean_label);
-                            let hint_w = display_width(hint);
-                            let summary_budget =
-                                usize::from(area.width).saturating_sub(prefix_w + hint_w + 2);
-                            let mut row_spans = vec![
-                                Span::styled("  ", Style::default()),
-                                Span::styled(format!("{symbol} "), Style::default().fg(color)),
-                                Span::styled(
-                                    clean_label,
-                                    Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
-                                ),
-                            ];
-                            if !clean_summary.is_empty() && summary_budget > 0 {
-                                row_spans.push(Span::styled(
-                                    format!("  {}", clip_to_width(&clean_summary, summary_budget)),
-                                    Style::default().fg(TEXT_SOFT),
-                                ));
-                            }
-                            if show_hint {
-                                row_spans.push(Span::styled(hint, Style::default().fg(FAINT)));
-                            }
-                            lines.push(Line::from(row_spans));
+                        let (clean_verb, clean_target) =
+                            if model.focus == SessionFocus::Navigation || expanded {
+                                (name.clone(), summary.clone())
+                            } else {
+                                clean_tool_label_and_summary(name, summary)
+                            };
+                        let has_details = !metadata.is_empty() || result.is_some();
+                        let trailing_hint = if !has_details {
+                            None
+                        } else if !expanded && last_action_index == Some(item_index) {
+                            Some("^O details")
+                        } else if expanded && last_action_index == Some(item_index) {
+                            Some("^O hide")
                         } else {
-                            let mut row_spans = vec![
-                                Span::styled(
-                                    if selected { "› " } else { "  " },
-                                    Style::default().fg(CYAN),
-                                ),
-                                Span::styled(format!("{symbol} "), Style::default().fg(color)),
-                                Span::styled(
-                                    name.clone(),
-                                    Style::default().fg(TEXT_SOFT).add_modifier(Modifier::BOLD),
-                                ),
-                                Span::styled(format!("  {summary}"), Style::default().fg(TEXT)),
-                            ];
-                            if !expanded
-                                && last_action_index == Some(item_index)
-                                && (!metadata.is_empty() || result.is_some())
-                            {
-                                row_spans.push(Span::styled(
-                                    "  · Ctrl+O details",
-                                    Style::default().fg(FAINT),
-                                ));
+                            None
+                        };
+                        let step_state = match state {
+                            ActivityState::Succeeded | ActivityState::Recorded => {
+                                StepState::Completed
                             }
-                            lines.push(Line::from(row_spans));
+                            ActivityState::Running => StepState::Running,
+                            ActivityState::Waiting => StepState::Waiting,
+                            ActivityState::Failed => StepState::Failed,
+                        };
+                        let header_line_index = lines.len();
+                        lines.push(
+                            StepRow {
+                                verb: &clean_verb,
+                                target: &clean_target,
+                                state: step_state,
+                                selected,
+                                anim_frame: model.anim_frame,
+                                trailing_hint,
+                            }
+                            .to_line(width, theme),
+                        );
+                        if has_details {
+                            click_targets.insert(
+                                header_line_index,
+                                if model.tools_expanded {
+                                    TranscriptClickTarget::ToolsGlobal
+                                } else {
+                                    TranscriptClickTarget::Action(key.clone())
+                                },
+                            );
                         }
-                        if expanded && (!metadata.is_empty() || result.is_some()) {
-                            let well_width = area.width.saturating_sub(4).max(8);
+                        if expanded && has_details {
+                            let action_toggle_target = if model.tools_expanded {
+                                TranscriptClickTarget::ToolsGlobal
+                            } else {
+                                TranscriptClickTarget::Action(key.clone())
+                            };
+                            let well_width = width.saturating_sub(4).max(8);
                             for (label, value) in metadata {
                                 for (index, detail) in
                                     word_wrap(&format!("{label}: {value}"), well_width)
@@ -6668,22 +8752,38 @@ fn render_transcript(
                                         .take(4)
                                         .enumerate()
                                 {
+                                    let detail_line_index = lines.len();
                                     lines.push(well_line(
                                         &detail,
-                                        area.width,
-                                        if index == 0 { TEXT_SOFT } else { MUTED },
+                                        width,
+                                        if index == 0 {
+                                            theme.ink.secondary
+                                        } else {
+                                            theme.ink.muted
+                                        },
+                                        theme,
                                     ));
+                                    click_targets
+                                        .insert(detail_line_index, action_toggle_target.clone());
                                 }
                             }
-                            if let Some(result) = result.as_ref() {
-                                for detail in
-                                    word_wrap(&result.text, well_width).into_iter().take(6)
+                            if let Some(res) = result.as_ref() {
+                                let clean_res = crate::ui::sanitize_terminal_text(&res.text);
+                                for detail in word_wrap(&clean_res, well_width).into_iter().take(6)
                                 {
+                                    let res_line_index = lines.len();
                                     lines.push(well_line(
                                         &detail,
-                                        area.width,
-                                        if result.failed { RED } else { MUTED },
+                                        width,
+                                        if res.failed {
+                                            theme.accent.danger
+                                        } else {
+                                            theme.ink.muted
+                                        },
+                                        theme,
                                     ));
+                                    click_targets
+                                        .insert(res_line_index, action_toggle_target.clone());
                                 }
                             }
                             lines.push(Line::from(""));
@@ -6697,14 +8797,8 @@ fn render_transcript(
             }
             lines.push(Line::from(""));
         }
-        if let Some(SessionPendingRequest::Input { prompt, .. }) = session.pending.as_ref() {
-            lines.push(Line::from(Span::styled(
-                format!("? Input required · {}", presentation_text(prompt, 360)),
-                Style::default().fg(AMBER),
-            )));
-            lines.push(Line::from(""));
-        }
     }
+
     for progress in &model.progress {
         if model
             .selected_session()
@@ -6712,214 +8806,133 @@ fn render_transcript(
         {
             continue;
         }
-        render_progress(&mut lines, progress, area.width);
-    }
-    let rendered_line_count = wrapped_presentation_line_count(&lines, area.width);
-    let paragraph = Paragraph::new(lines)
-        .style(Style::default().fg(TEXT).bg(TERMINAL))
-        .wrap(Wrap { trim: false });
-    let maximum_top_offset = rendered_line_count.saturating_sub(usize::from(area.height));
-    let rows_above_tail = usize::from(model.scroll).min(maximum_top_offset);
-    let top_offset = maximum_top_offset.saturating_sub(rows_above_tail);
-    frame.render_widget(
-        paragraph.scroll((u16::try_from(top_offset).unwrap_or(u16::MAX), 0)),
-        area,
-    );
-    render_blocking_card(frame, model, visual_state, area);
-}
-
-/// Counts the rows produced by ratatui's `Wrap { trim: false }` contract
-/// without enabling its unstable rendered-line inspection feature. Styling is
-/// irrelevant to wrapping, so this mirrors the word/whitespace width state
-/// machine using the same styled grapheme stream and terminal cell widths.
-fn wrapped_presentation_line_count(lines: &[Line<'_>], width: u16) -> usize {
-    if width == 0 {
-        return 0;
-    }
-    lines
-        .iter()
-        .map(|line| wrapped_presentation_line_height(line, width))
-        .sum()
-}
-
-fn wrapped_presentation_line_height(line: &Line<'_>, width: u16) -> usize {
-    let mut wrapped_lines = 0_usize;
-    let mut line_width = 0_u16;
-    let mut line_has_content = false;
-    let mut word_width = 0_u16;
-    let mut word_has_content = false;
-    let mut whitespace_width = 0_u16;
-    let mut whitespace = VecDeque::<u16>::new();
-    let mut non_whitespace_previous = false;
-
-    for grapheme in line
-        .spans
-        .iter()
-        .flat_map(|span| span.styled_graphemes(Style::default()))
-    {
-        let is_whitespace = grapheme.is_whitespace();
-        let symbol_width = grapheme.symbol.cell_width();
-        if symbol_width > width {
-            continue;
-        }
-        let word_found = non_whitespace_previous && is_whitespace;
-        let untrimmed_overflow = !line_has_content
-            && word_width
-                .saturating_add(whitespace_width)
-                .saturating_add(symbol_width)
-                > width;
-        if word_found || untrimmed_overflow {
-            line_width = line_width
-                .saturating_add(whitespace_width)
-                .saturating_add(word_width);
-            line_has_content |= !whitespace.is_empty() || word_has_content;
-            whitespace.clear();
-            whitespace_width = 0;
-            word_width = 0;
-            word_has_content = false;
-        }
-
-        let line_full = line_width >= width;
-        let pending_word_overflow = symbol_width > 0
-            && line_width
-                .saturating_add(whitespace_width)
-                .saturating_add(word_width)
-                >= width;
-        if line_full || pending_word_overflow {
-            let mut remaining_width = width.saturating_sub(line_width);
-            wrapped_lines = wrapped_lines.saturating_add(1);
-            line_width = 0;
-            line_has_content = false;
-            while let Some(next_width) = whitespace.front().copied() {
-                if next_width > remaining_width {
-                    break;
+        match progress {
+            SessionTransientProgress::ThinkingDelta { text, .. } if !text.trim().is_empty() => {
+                let safe = presentation_text(text, latte_core::SESSION_TEXT_CAP_BYTES);
+                if !safe.trim().is_empty() {
+                    let live_key = "thinking:live";
+                    let expanded = !model.toggled_thinking.contains(live_key);
+                    let summary_text = if expanded {
+                        "Thinking…".to_owned()
+                    } else {
+                        thinking_preview_summary("Thinking…", &safe, true)
+                    };
+                    let header_line_index = lines.len();
+                    lines.push(
+                        DisclosureRow {
+                            expanded,
+                            lead_override: None,
+                            summary: &summary_text,
+                            summary_color: Some(if expanded {
+                                theme.ink.secondary
+                            } else {
+                                theme.ink.muted
+                            }),
+                            diff_stat: None,
+                            hint: Some(if expanded { "hide" } else { "show" }),
+                            bg,
+                        }
+                        .to_line(width, theme),
+                    );
+                    click_targets.insert(
+                        header_line_index,
+                        TranscriptClickTarget::Thinking(live_key.to_owned()),
+                    );
+                    if expanded {
+                        let well_width = width.saturating_sub(4).max(8);
+                        let clean_thinking = crate::ui::sanitize_terminal_text(&safe);
+                        let trimmed_thinking = clean_thinking.trim_end_matches(['\r', '\n']);
+                        let wrapped = word_wrap(trimmed_thinking, well_width);
+                        let start = wrapped.len().saturating_sub(8);
+                        if start > 0 {
+                            lines.push(well_line(
+                                &format!("… ({start} earlier lines)"),
+                                width,
+                                theme.ink.faint,
+                                theme,
+                            ));
+                        }
+                        for detail in &wrapped[start..] {
+                            lines.push(well_line(detail, width, theme.ink.muted, theme));
+                        }
+                        lines.push(Line::from(""));
+                    }
                 }
-                whitespace.pop_front();
-                whitespace_width = whitespace_width.saturating_sub(next_width);
-                remaining_width = remaining_width.saturating_sub(next_width);
             }
-            if is_whitespace && whitespace.is_empty() {
-                continue;
+            SessionTransientProgress::AssistantDelta { text, .. } => {
+                let safe = presentation_text(text, latte_core::SESSION_TEXT_CAP_BYTES);
+                lines.extend((MarkdownProse { text: &safe }).to_lines(width, theme));
             }
+            SessionTransientProgress::ToolProgress { name, detail, .. }
+                if !detail.trim().is_empty() =>
+            {
+                let (clean_verb, _) = clean_tool_label_and_summary(name, "");
+                let body = format!("{clean_verb}: {}", presentation_text(detail, 240));
+                let clipped = clip_to_width(&body, usize::from(width.saturating_sub(6)).max(1));
+                lines.push(Line::from(vec![
+                    Span::styled("   ↳ ", theme.faint_on(bg)),
+                    Span::styled(clipped, theme.muted_on(bg)),
+                ]));
+            }
+            SessionTransientProgress::ThinkingDelta { .. }
+            | SessionTransientProgress::ToolProgress { .. }
+            | SessionTransientProgress::ProviderAttempt { .. } => {}
         }
-
-        if is_whitespace {
-            whitespace_width = whitespace_width.saturating_add(symbol_width);
-            whitespace.push_back(symbol_width);
-        } else {
-            word_width = word_width.saturating_add(symbol_width);
-            word_has_content = true;
-        }
-        non_whitespace_previous = !is_whitespace;
     }
 
-    line_has_content |= !whitespace.is_empty() || word_has_content;
-    if line_has_content {
-        wrapped_lines = wrapped_lines.saturating_add(1);
+    if let Some(working) = derive_working_status(model) {
+        if !lines.is_empty()
+            && lines
+                .last()
+                .is_some_and(|last| last.spans.iter().any(|s| !s.content.trim().is_empty()))
+        {
+            lines.push(Line::from(""));
+        }
+        match working.kind {
+            WorkingStatusKind::WavePulse => {
+                let mut spans = pulse_wave_spans(model.anim_frame, theme.accent.focus, bg, theme);
+                let elapsed_str = active_elapsed_badge(model)
+                    .map_or_else(String::new, |el| format!("{}{el}", glyph::SEP));
+                let budget = usize::from(width)
+                    .saturating_sub(4 + display_width(&elapsed_str))
+                    .max(1);
+                let clipped_label = clip_to_width(&working.label, budget);
+                spans.push(Span::styled(
+                    format!(" {clipped_label}"),
+                    theme.secondary_on(bg),
+                ));
+                if !elapsed_str.is_empty() {
+                    spans.push(Span::styled(elapsed_str, theme.faint_on(bg)));
+                }
+                lines.push(Line::from(spans));
+            }
+            WorkingStatusKind::Unknown => {
+                let clipped =
+                    clip_to_width(&working.label, usize::from(width.saturating_sub(3)).max(1));
+                lines.push(Line::from(StatusSignal::Unknown(&clipped).spans_animated(
+                    model.anim_frame,
+                    theme,
+                    bg,
+                )));
+            }
+        }
     }
-    wrapped_lines.max(1)
+
+    (lines, click_targets)
 }
 
-/// Permission and reconciliation are blocking UI, not transcript history.
-/// Render their cards after the scrollable transcript so a pre-existing scroll
-/// offset can never move the required decision out of view.
-fn render_blocking_card(
-    frame: &mut Frame<'_>,
-    model: &SessionUiModel,
-    visual_state: VisualState,
-    area: Rect,
-) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let Some(session) = model.selected_session() else {
-        return;
-    };
-    let mut lines = Vec::new();
-    let mut compact_lines = Vec::new();
-    match visual_state {
-        VisualState::Permission => {
-            let Some(SessionPendingRequest::Permission {
-                request_id,
-                description,
-                ..
-            }) = session.pending.as_ref()
-            else {
-                return;
-            };
-            let permission = permission_presentation(session, request_id, description);
-            render_permission_card(&mut lines, &permission, area.width, area.height);
-            compact_lines.extend([
-                Line::from(Span::styled(
-                    format!("! Permission · {}", permission.operation),
-                    Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(permission.target, Style::default().fg(TEXT))),
-                Line::from(Span::styled(
-                    "y/Ctrl+A allow · a auto · n/d deny",
-                    Style::default().fg(AMBER),
-                )),
-            ]);
-        }
-        VisualState::Reconciliation => {
-            let Some(effect_id) = reconciliation_effect_id(model, session) else {
-                return;
-            };
-            render_reconciliation_card(&mut lines, model, session, effect_id.as_str(), area.width);
-            compact_lines.extend([
-                Line::from(Span::styled(
-                    "! Reconciliation required",
-                    Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    format!("Effect · {}", presentation_text(effect_id.as_str(), 160)),
-                    Style::default().fg(TEXT),
-                )),
-                Line::from(Span::styled(
-                    "Ctrl+R review · Enter does nothing",
-                    Style::default().fg(AMBER),
-                )),
-            ]);
-        }
-        VisualState::Idle | VisualState::Active | VisualState::Complete => return,
-    }
-    let card_height = u16::try_from(lines.len()).unwrap_or(area.height);
-    let compact = card_height.saturating_add(2) > area.height;
-    if compact {
-        lines = compact_lines;
-    }
-    let card_height = u16::try_from(lines.len()).unwrap_or(area.height);
-    // Blocking decisions belong to the active tail of the waterfall. Pin the
-    // card immediately above the composer instead of at the transcript top,
-    // where a user watching the latest tool row can easily miss it.
-    let bottom_inset = u16::from(area.height > card_height);
-    let visible_height = card_height.min(area.height.saturating_sub(bottom_inset));
-    let pinned = Rect::new(
-        area.x,
-        area.bottom()
-            .saturating_sub(visible_height)
-            .saturating_sub(bottom_inset),
-        area.width,
-        visible_height,
-    );
-    frame.render_widget(Clear, pinned);
-    frame.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(TERMINAL)),
-        pinned,
-    );
-}
-
-fn well_line(content: &str, width: u16, fg: Color) -> Line<'static> {
+fn well_line(content: &str, width: u16, fg: Color, theme: &Theme) -> Line<'static> {
+    let well_bg = theme.plane.recessed;
     let total = usize::from(width);
     let inner = total.saturating_sub(4);
     let clipped = clip_to_width(content, inner);
     let pad = inner.saturating_sub(display_width(&clipped));
     Line::from(vec![
-        Span::styled("  ", Style::default().bg(palette::WELL)),
-        Span::styled(clipped, Style::default().fg(fg).bg(palette::WELL)),
+        Span::styled("  ", Style::default().bg(well_bg)),
+        Span::styled(clipped, Style::default().fg(fg).bg(well_bg)),
         Span::styled(
             format!("{}  ", " ".repeat(pad)),
-            Style::default().bg(palette::WELL),
+            Style::default().bg(well_bg),
         ),
     ])
 }
@@ -6930,78 +8943,82 @@ fn render_message_lines(
     text: &str,
     failure_code: Option<FailureCode>,
     width: u16,
+    theme: &Theme,
 ) {
+    let bg = theme.plane.canvas;
     if kind == TranscriptKind::User {
-        // Full-perimeter soft #242424 user card: no orange vertical stripe, no redundant `›`.
-        let wrapped = word_wrap(text, width.saturating_sub(4));
-        lines.push(surface_line("", width, SURFACE_STRONG, None));
-        for row in &wrapped {
-            lines.push(surface_line(
-                &format!(" {row}"),
-                width,
-                SURFACE_STRONG,
-                None,
-            ));
-        }
-        lines.push(surface_line("", width, SURFACE_STRONG, None));
-        lines.push(Line::from(""));
+        lines.extend(SurfaceBlock { text }.to_lines(width, theme));
         return;
     }
     if kind == TranscriptKind::Completion || kind == TranscriptKind::Assistant {
-        lines.extend(render_markdown_lines(text, width));
+        lines.extend(MarkdownProse { text }.to_lines(width, theme));
         return;
     }
     if kind == TranscriptKind::Failure {
-        let (prefix, color) = match failure_code {
-            Some(FailureCode::PermissionDenied) => ("! Permission denied · ", AMBER),
-            Some(FailureCode::Cancelled) => ("! Cancelled · ", AMBER),
-            _ => ("! Failed · ", RED),
+        let (sigil, label, color) = match failure_code {
+            Some(FailureCode::PermissionDenied) => {
+                (glyph::GATE, "Permission denied", theme.accent.caution)
+            }
+            Some(FailureCode::Cancelled) => (glyph::GATE, "Cancelled", theme.accent.caution),
+            _ => (glyph::FAIL, "Failed", theme.accent.danger),
         };
-        let bg = palette::DIFF_DEL_BG;
-        let inner = usize::from(width.saturating_sub(4));
-        let wrapped = word_wrap(&format!("{prefix}{text}"), width.saturating_sub(4));
+        let trimmed_text = text.trim();
+        let full = if trimmed_text.is_empty() || trimmed_text.eq_ignore_ascii_case(label) {
+            label.to_owned()
+        } else {
+            format!("{label} · {text}")
+        };
+        let wrapped = word_wrap(&full, width.saturating_sub(3).max(1));
         for (idx, row) in wrapped.into_iter().enumerate() {
-            let clipped = clip_to_width(&row, inner);
-            let pad = " ".repeat(inner.saturating_sub(display_width(&clipped)));
-            let style = if idx == 0 {
-                Style::default()
-                    .fg(color)
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD)
+            if idx == 0 {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{sigil} "),
+                        Style::default()
+                            .fg(color)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        row,
+                        Style::default()
+                            .fg(color)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
             } else {
-                Style::default().fg(TEXT_SOFT).bg(bg)
-            };
-            lines.push(Line::from(vec![
-                Span::styled("  ", Style::default().bg(bg)),
-                Span::styled(clipped, style),
-                Span::styled(format!("{pad}  "), Style::default().bg(bg)),
-            ]));
+                lines.push(Line::from(Span::styled(
+                    format!("  {row}"),
+                    theme.secondary_on(bg),
+                )));
+            }
         }
         return;
     }
-    let (prefix, color, bold) = match kind {
+    let (prefix, color) = match kind {
         TranscriptKind::User
         | TranscriptKind::Completion
         | TranscriptKind::Assistant
         | TranscriptKind::Failure => unreachable!(),
-        TranscriptKind::Permission => ("! Permission · ", AMBER, false),
-        TranscriptKind::Input => ("? Input · ", AMBER, false),
-        TranscriptKind::System => ("· ", MUTED, false),
-        TranscriptKind::CompactSummary => ("◇ Compacted · ", MUTED, false),
-        TranscriptKind::ToolResultElision => ("◇ Elided tool results · ", MUTED, false),
-        TranscriptKind::ToolCall | TranscriptKind::ToolResult => ("· ", TEXT_SOFT, false),
+        TranscriptKind::Permission => (
+            format!("{} Permission · ", glyph::GATE),
+            theme.accent.caution,
+        ),
+        TranscriptKind::Input => ("? Input · ".into(), theme.accent.focus),
+        TranscriptKind::System => ("· ".into(), theme.ink.muted),
+        TranscriptKind::CompactSummary => ("▸ Compacted · ".into(), theme.ink.muted),
+        TranscriptKind::ToolResultElision => ("▸ Elided tool results · ".into(), theme.ink.muted),
+        TranscriptKind::ToolCall | TranscriptKind::ToolResult => ("· ".into(), theme.ink.secondary),
     };
-    let mut style = Style::default().fg(color);
-    if bold {
-        style = style.add_modifier(Modifier::BOLD);
-    }
-    let prefix_width = u16::try_from(display_width(prefix)).unwrap_or(width);
-    for (index, row) in word_wrap(text, width.saturating_sub(prefix_width))
+    let style = Style::default().fg(color).bg(bg);
+    let prefix_width = u16::try_from(display_width(&prefix)).unwrap_or(width);
+    for (index, row) in word_wrap(text, width.saturating_sub(prefix_width).max(1))
         .into_iter()
         .enumerate()
     {
         lines.push(Line::from(Span::styled(
-            format!("{}{row}", if index == 0 { prefix } else { "  " }),
+            format!("{}{row}", if index == 0 { prefix.as_str() } else { "  " }),
             style,
         )));
     }
@@ -7012,8 +9029,10 @@ fn render_completion_lines(
     text: &str,
     handoff: Option<&latte_core::Handoff>,
     width: u16,
+    theme: &Theme,
 ) {
-    lines.extend(render_markdown_lines(text, width));
+    let bg = theme.plane.canvas;
+    lines.extend(MarkdownProse { text }.to_lines(width, theme));
     let Some(handoff) = handoff else {
         return;
     };
@@ -7021,227 +9040,43 @@ fn render_completion_lines(
         return;
     }
     lines.push(Line::from(""));
-    let total = usize::from(width);
-    let inner = total.saturating_sub(4);
     if !handoff.files_changed.is_empty() {
-        let heading = "CHANGED";
-        let pad = " ".repeat(inner.saturating_sub(heading.len()));
-        lines.push(Line::from(vec![
-            Span::styled("  ", Style::default().bg(palette::WELL)),
-            Span::styled(
-                heading,
-                Style::default()
-                    .fg(MUTED)
-                    .bg(palette::WELL)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("{pad}  "), Style::default().bg(palette::WELL)),
-        ]));
-        for path in &handoff.files_changed {
-            for (index, row) in word_wrap(path, width.saturating_sub(6))
-                .into_iter()
-                .enumerate()
-            {
-                let prefix = if index == 0 { "M " } else { "  " };
-                let clipped = clip_to_width(&row, inner.saturating_sub(2));
-                let pad = " ".repeat(inner.saturating_sub(2 + display_width(&clipped)));
+        let joined = handoff.files_changed.join(", ");
+        for (idx, row) in word_wrap(&joined, width.saturating_sub(10).max(4))
+            .into_iter()
+            .enumerate()
+        {
+            let lead = if idx == 0 { "Changed   " } else { "          " };
+            lines.push(Line::from(vec![
+                Span::styled(lead, theme.muted_on(bg)),
+                Span::styled(row, theme.secondary_on(bg)),
+            ]));
+        }
+    }
+    for evidence in &handoff.evidence {
+        let (symbol, color) = match evidence.status {
+            latte_core::VerificationStatus::Passed => (glyph::CHECK, theme.accent.positive),
+            latte_core::VerificationStatus::Failed => (glyph::FAIL, theme.accent.danger),
+            latte_core::VerificationStatus::NotRun => ("·", theme.accent.caution),
+        };
+        let detail = format_verification_evidence(evidence);
+        for (index, row) in word_wrap(&detail, width.saturating_sub(4).max(4))
+            .into_iter()
+            .enumerate()
+        {
+            if index == 0 {
                 lines.push(Line::from(vec![
-                    Span::styled("  ", Style::default().bg(palette::WELL)),
-                    Span::styled(prefix, Style::default().fg(GREEN).bg(palette::WELL)),
-                    Span::styled(clipped, Style::default().fg(TEXT_SOFT).bg(palette::WELL)),
-                    Span::styled(format!("{pad}  "), Style::default().bg(palette::WELL)),
+                    Span::styled(format!("{symbol} "), Style::default().fg(color).bg(bg)),
+                    Span::styled(row, theme.secondary_on(bg)),
                 ]));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!("  {row}"),
+                    theme.muted_on(bg),
+                )));
             }
         }
     }
-    if !handoff.evidence.is_empty() {
-        let heading = "VERIFIED";
-        let pad = " ".repeat(inner.saturating_sub(heading.len()));
-        lines.push(Line::from(vec![
-            Span::styled("  ", Style::default().bg(palette::WELL)),
-            Span::styled(
-                heading,
-                Style::default()
-                    .fg(MUTED)
-                    .bg(palette::WELL)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("{pad}  "), Style::default().bg(palette::WELL)),
-        ]));
-        for evidence in &handoff.evidence {
-            let (symbol, color) = match evidence.status {
-                latte_core::VerificationStatus::Passed => ("✓", GREEN),
-                latte_core::VerificationStatus::Failed => ("×", RED),
-                latte_core::VerificationStatus::NotRun => ("·", AMBER),
-            };
-            let detail = format_verification_evidence(evidence);
-            for (index, row) in word_wrap(&detail, width.saturating_sub(6))
-                .into_iter()
-                .enumerate()
-            {
-                let sym = if index == 0 {
-                    format!("{symbol} ")
-                } else {
-                    "  ".into()
-                };
-                let clipped = clip_to_width(&row, inner.saturating_sub(2));
-                let pad = " ".repeat(inner.saturating_sub(2 + display_width(&clipped)));
-                lines.push(Line::from(vec![
-                    Span::styled("  ", Style::default().bg(palette::WELL)),
-                    Span::styled(sym, Style::default().fg(color).bg(palette::WELL)),
-                    Span::styled(clipped, Style::default().fg(TEXT_SOFT).bg(palette::WELL)),
-                    Span::styled(format!("{pad}  "), Style::default().bg(palette::WELL)),
-                ]));
-            }
-        }
-    }
-}
-
-fn render_permission_card(
-    lines: &mut Vec<Line<'static>>,
-    permission: &PermissionPresentation,
-    width: u16,
-    max_height: u16,
-) {
-    let card_width = width.saturating_sub(2).clamp(20, 76);
-    card_top(lines, "Permission required", card_width);
-    card_row(
-        lines,
-        "Latte Code needs approval before this operation.",
-        card_width,
-        MUTED,
-    );
-    card_divider(lines, card_width);
-    card_row(
-        lines,
-        &format!("Operation  {}", permission.operation),
-        card_width,
-        TEXT,
-    );
-    card_row(
-        lines,
-        &format!("Target     {}", permission.target),
-        card_width,
-        TEXT,
-    );
-    card_row(
-        lines,
-        &format!("Scope      {}", permission.scope),
-        card_width,
-        TEXT_SOFT,
-    );
-    let diff_budget = usize::from(max_height.saturating_sub(11));
-    if diff_budget > 0 && !permission.diff_lines.is_empty() {
-        card_divider(lines, card_width);
-        let shown = permission.diff_lines.len().min(diff_budget);
-        for diff_line in permission.diff_lines.iter().take(shown) {
-            card_row(lines, &diff_line.text, card_width, diff_line.color);
-        }
-        if permission.diff_lines.len() > shown {
-            card_row(
-                lines,
-                &format!("… +{} more lines", permission.diff_lines.len() - shown),
-                card_width,
-                MUTED,
-            );
-        }
-    }
-    card_row(
-        lines,
-        "[n]/[d] Deny  ·  [y]/[Ctrl+A] Allow once  ·  [a] Auto  ·  Enter does nothing",
-        card_width,
-        AMBER,
-    );
-    card_bottom(lines, card_width);
-}
-
-fn render_reconciliation_card(
-    lines: &mut Vec<Line<'static>>,
-    model: &SessionUiModel,
-    session: &SessionSnapshot,
-    effect_id: &str,
-    width: u16,
-) {
-    let card_width = width.saturating_sub(2).clamp(20, 76);
-    card_top(lines, "Reconciliation required", card_width);
-    card_row(
-        lines,
-        "The effect started, but its outcome is unknown.",
-        card_width,
-        MUTED,
-    );
-    card_divider(lines, card_width);
-    card_row(
-        lines,
-        &format!("Effect  {}", presentation_text(effect_id, 160)),
-        card_width,
-        TEXT,
-    );
-    card_row(lines, "Outcome unknown", card_width, AMBER);
-    let open = model
-        .reconciliation_confirmation
-        .as_ref()
-        .is_some_and(|(session_id, _)| *session_id == session.session_id);
-    card_row(
-        lines,
-        if open {
-            "Ctrl+A confirm failed · d/Esc cancel · Enter does nothing"
-        } else {
-            "Ctrl+R review acknowledgement · Enter does nothing"
-        },
-        card_width,
-        AMBER,
-    );
-    card_bottom(lines, card_width);
-}
-
-fn card_top(lines: &mut Vec<Line<'static>>, title: &str, width: u16) {
-    let inner = usize::from(width.saturating_sub(2));
-    let label = format!(" {title} ");
-    let rule = "─".repeat(inner.saturating_sub(display_width(&label)));
-    lines.push(Line::from(vec![
-        Span::raw(" "),
-        Span::styled(
-            format!("┌{label}{rule}┐"),
-            Style::default()
-                .fg(AMBER)
-                .bg(SURFACE)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]));
-}
-
-fn card_row(lines: &mut Vec<Line<'static>>, text: &str, width: u16, color: Color) {
-    let inner = usize::from(width.saturating_sub(4));
-    let clipped = clip_to_width(text, inner);
-    let padding = " ".repeat(inner.saturating_sub(display_width(&clipped)));
-    lines.push(Line::from(vec![
-        Span::raw(" "),
-        Span::styled("│ ", Style::default().fg(AMBER).bg(SURFACE)),
-        Span::styled(clipped, Style::default().fg(color).bg(SURFACE)),
-        Span::styled(padding, Style::default().bg(SURFACE)),
-        Span::styled(" │", Style::default().fg(AMBER).bg(SURFACE)),
-    ]));
-}
-
-fn card_divider(lines: &mut Vec<Line<'static>>, width: u16) {
-    lines.push(Line::from(vec![
-        Span::raw(" "),
-        Span::styled(
-            format!("├{}┤", "─".repeat(usize::from(width.saturating_sub(2)))),
-            Style::default().fg(LINE).bg(SURFACE),
-        ),
-    ]));
-}
-
-fn card_bottom(lines: &mut Vec<Line<'static>>, width: u16) {
-    lines.push(Line::from(vec![
-        Span::raw(" "),
-        Span::styled(
-            format!("└{}┘", "─".repeat(usize::from(width.saturating_sub(2)))),
-            Style::default().fg(AMBER).bg(SURFACE),
-        ),
-    ]));
 }
 
 fn is_quiet_permission_noise(item: &PresentationItem) -> bool {
@@ -7255,42 +9090,87 @@ fn is_quiet_permission_noise(item: &PresentationItem) -> bool {
     )
 }
 
-fn is_foldable_completed_action(
+fn is_foldable_cluster_action(
     item: &PresentationItem,
     expanded_actions: &BTreeSet<String>,
+    recovered_later: bool,
 ) -> bool {
-    matches!(
-        item,
+    match item {
         PresentationItem::Action {
             key,
             state: ActivityState::Succeeded | ActivityState::Recorded,
             ..
-        } if !expanded_actions.contains(key)
-    )
+        } => !expanded_actions.contains(key),
+        PresentationItem::Action {
+            key,
+            state: ActivityState::Failed,
+            ..
+        } => recovered_later && !expanded_actions.contains(key),
+        _ => false,
+    }
 }
 
+#[cfg(test)]
 fn render_progress(
     lines: &mut Vec<Line<'static>>,
     progress: &SessionTransientProgress,
     width: u16,
+    theme: &Theme,
 ) {
-    match progress {
-        SessionTransientProgress::AssistantDelta { text, .. } => {
-            let safe = presentation_text(text, latte_core::SESSION_TEXT_CAP_BYTES);
-            for mut line in render_markdown_lines(&safe, width) {
-                for span in &mut line.spans {
-                    if span.style.fg == Some(TEXT) {
-                        span.style.fg = Some(TEXT_SOFT);
-                    }
+    let bg = theme.plane.canvas;
+    if let SessionTransientProgress::AssistantDelta { text, .. } = progress {
+        let safe = presentation_text(text, latte_core::SESSION_TEXT_CAP_BYTES);
+        for mut line in (MarkdownProse { text: &safe }).to_lines(width, theme) {
+            for span in &mut line.spans {
+                if span.style.fg == Some(theme.ink.primary) {
+                    span.style.fg = Some(theme.ink.secondary);
                 }
-                lines.push(line);
+            }
+            lines.push(line);
+        }
+    } else {
+        let msg = progress_text(progress);
+        for (idx, row) in word_wrap(&msg, width.saturating_sub(4).max(1))
+            .into_iter()
+            .enumerate()
+        {
+            if idx == 0 {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{} ", glyph::PULSE),
+                        Style::default().fg(theme.accent.positive).bg(bg),
+                    ),
+                    Span::styled(row, theme.muted_on(bg)),
+                ]));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!("    {row}"),
+                    theme.muted_on(bg),
+                )));
             }
         }
-        _ => lines.push(Line::from(Span::styled(
-            format!("  ◌ {}", progress_text(progress)),
-            Style::default().fg(MUTED),
-        ))),
     }
+}
+
+fn render_queue_bar(frame: &mut Frame<'_>, model: &SessionUiModel, layout: ViewportLayout) {
+    if layout.queue_bar.height == 0 {
+        return;
+    }
+    let Some(preview) = queued_follow_up_preview(model) else {
+        return;
+    };
+    let inset = bounded_inset(layout.queue_bar.width, layout.composer_inset);
+    let inner = Rect::new(
+        layout.queue_bar.x + inset,
+        layout.queue_bar.y,
+        layout.queue_bar.width.saturating_sub(inset * 2),
+        1,
+    );
+    QueueBar {
+        prompt_preview: preview,
+        hint: "/cancel to abort & restore",
+    }
+    .render(frame, inner, &model.theme);
 }
 
 #[allow(clippy::too_many_lines)]
@@ -7300,367 +9180,586 @@ fn render_composer(
     visual_state: VisualState,
     layout: ViewportLayout,
 ) {
-    let (text, placeholder, color) =
-        if model.pending_submission.is_some() && model.composer.is_empty() {
-            ("Submitting…".into(), true, CYAN)
-        } else {
-            match model.selected_session() {
-                Some(session) if session.lifecycle == SessionLifecycle::ReconciliationRequired => (
-                    "Resolve the unknown effect outcome before continuing".into(),
-                    true,
-                    AMBER,
-                ),
-                Some(session) => match session.pending.as_ref() {
-                    Some(SessionPendingRequest::Permission { .. }) => (
-                        "Resolve the permission request to continue".into(),
-                        true,
-                        AMBER,
-                    ),
-                    Some(SessionPendingRequest::Input { prompt, .. }) => (
-                        if model.input.is_empty() {
-                            presentation_text(prompt, 160)
-                        } else {
-                            model.input.clone()
-                        },
-                        model.input.is_empty(),
-                        AMBER,
-                    ),
-                    None => (
-                        if model.composer.is_empty() {
-                            if visual_state == VisualState::Complete {
-                                "Ask a follow-up…".into()
-                            } else {
-                                "Ask Latte Code to change this repository…".into()
-                            }
-                        } else {
-                            model.composer.clone()
-                        },
-                        model.composer.is_empty(),
-                        if model.focus == SessionFocus::Composer {
-                            LATTE
-                        } else {
-                            FAINT
-                        },
-                    ),
-                },
-                None => (
-                    if model.composer.is_empty() {
-                        "Ask Latte Code to change this repository…".into()
-                    } else {
-                        model.composer.clone()
-                    },
-                    model.composer.is_empty(),
-                    LATTE,
-                ),
-            }
-        };
     let area = layout.composer;
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let inset = bounded_inset(area.width, layout.composer_inset);
-    let inner = Rect::new(
-        area.x + inset,
-        area.y,
-        area.width.saturating_sub(inset * 2),
-        area.height,
-    );
-    let text_style = if placeholder {
-        Style::default().fg(FAINT)
-    } else {
-        Style::default().fg(TEXT)
-    };
-    let composer_tier = ViewportTier::for_width(area.width);
-    let (left, right) = composer_meta(model, visual_state);
-    let notice_active = composer_notice_active(model, visual_state);
-    let wrap_left_notice =
-        notice_active && area.height >= 6 && display_width(&left) > usize::from(inner.width);
-    let bar_cols = usize::from(inner.width.saturating_sub(4));
-    let toolbar_fits = display_width(&left)
-        .saturating_add(2)
-        .saturating_add(display_width(&right))
-        <= bar_cols
-        || display_width(&right).saturating_add(24) <= bar_cols;
-    let integrated_toolbar = area.height >= 6
-        && inner.width >= 28
-        && composer_tier != ViewportTier::Narrow
-        && !wrap_left_notice
-        && toolbar_fits;
-    let footer_rows = if integrated_toolbar || area.height <= 1 {
-        0
-    } else if wrap_left_notice && composer_tier == ViewportTier::Narrow && area.height >= 7 {
-        3
-    } else if wrap_left_notice
-        || ((!toolbar_fits || composer_tier == ViewportTier::Narrow) && area.height >= 5)
-    {
-        2
-    } else {
-        1
-    };
-    let box_height = area.height.saturating_sub(footer_rows);
-    let framed = box_height >= 3 && inner.width >= 16;
-    let prompt_height = if integrated_toolbar {
-        box_height.saturating_sub(4).max(1)
-    } else if framed {
-        box_height.saturating_sub(2).max(1)
-    } else {
-        let top_rule = u16::from(box_height >= 2);
-        box_height.saturating_sub(top_rule).max(1)
-    };
-    let prompt_y = if framed {
-        area.y.saturating_add(1)
-    } else {
-        area.y.saturating_add(u16::from(box_height >= 2))
-    };
-    let content_width = if framed {
-        inner.width.saturating_sub(6).max(1)
-    } else {
-        inner.width.saturating_sub(2).max(1)
-    };
-    let (raw_editor, tail_offset) = editor_text_and_tail(model);
-    let editor_layout = composer_text_layout_with_cursor(raw_editor, tail_offset, content_width);
-    let prompt_rows = if placeholder {
-        vec![clip_to_width(&text, usize::from(content_width))]
-    } else {
-        editor_layout.rows.clone()
-    };
-    let visible_start = prompt_rows
-        .len()
-        .saturating_sub(usize::from(prompt_height.max(1)));
+    let theme = &model.theme;
+    let waiting_input_prompt = model.selected_session().and_then(|session| {
+        let Some(SessionPendingRequest::Input { prompt, .. }) = session.pending.as_ref() else {
+            return None;
+        };
+        Some(presentation_text(prompt, 160))
+    });
 
-    if framed {
-        let border_color = if matches!(
-            visual_state,
-            VisualState::Permission | VisualState::Reconciliation
-        ) {
-            AMBER
-        } else if model.focus == SessionFocus::Composer {
-            palette::OAT_FOCUS
-        } else {
-            LINE
-        };
-        let box_area = Rect::new(inner.x, area.y, inner.width, box_height);
-        let top_rule = "─".repeat(usize::from(inner.width.saturating_sub(2)));
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                format!("╭{top_rule}╮"),
-                Style::default().fg(border_color).bg(TERMINAL),
-            ))),
-            Rect::new(box_area.x, box_area.y, box_area.width, 1),
-        );
-        let mut inner_lines = Vec::with_capacity(usize::from(prompt_height) + 2);
-        let inner_cols = usize::from(inner.width.saturating_sub(2));
-        for row_idx in 0..usize::from(prompt_height) {
-            let source_idx = visible_start + row_idx;
-            let row_text = prompt_rows.get(source_idx).map_or("", String::as_str);
-            let prompt_prefix = if source_idx == 0 { " › " } else { "   " };
-            let clipped = clip_to_width(row_text, usize::from(content_width));
-            let pad = " ".repeat(inner_cols.saturating_sub(3 + display_width(&clipped)));
-            inner_lines.push(Line::from(vec![
-                Span::styled("│", Style::default().fg(border_color).bg(SURFACE)),
-                Span::styled(prompt_prefix, Style::default().fg(color).bg(SURFACE)),
-                Span::styled(clipped, text_style.bg(SURFACE)),
-                Span::styled(pad, Style::default().bg(SURFACE)),
-                Span::styled("│", Style::default().fg(border_color).bg(SURFACE)),
-            ]));
-        }
-        if integrated_toolbar {
-            let rule_inner = inner_cols.saturating_sub(2);
-            inner_lines.push(Line::from(vec![
-                Span::styled("│", Style::default().fg(border_color).bg(SURFACE)),
-                Span::styled(
-                    format!(" {} ", "─".repeat(rule_inner)),
-                    Style::default().fg(LINE_SOFT).bg(SURFACE),
-                ),
-                Span::styled("│", Style::default().fg(border_color).bg(SURFACE)),
-            ]));
-            let bar_inner = inner_cols.saturating_sub(2);
-            let right_w = display_width(&right);
-            let left_w = display_width(&left);
-            let mut bar_spans = vec![
-                Span::styled("│", Style::default().fg(border_color).bg(SURFACE)),
-                Span::styled(" ", Style::default().bg(SURFACE)),
-            ];
-            if notice_active && left_w.saturating_add(2).saturating_add(right_w) > bar_inner {
-                let clipped_left = clip_to_width(&left, bar_inner);
-                let pad = " ".repeat(bar_inner.saturating_sub(display_width(&clipped_left)));
-                bar_spans.push(Span::styled(
-                    clipped_left,
-                    Style::default().fg(TEXT_SOFT).bg(SURFACE),
-                ));
-                bar_spans.push(Span::styled(pad, Style::default().bg(SURFACE)));
+    let placeholder: Option<String> =
+        if model.pending_submission.is_some() && model.composer.is_empty() {
+            Some(if model.queued_submission.is_some() {
+                "Follow-up queued…".into()
             } else {
-                let show_right = right_w.saturating_add(24) <= bar_inner
-                    || left_w.saturating_add(2).saturating_add(right_w) <= bar_inner;
-                let clipped_right = if show_right {
-                    right.clone()
-                } else {
-                    String::new()
-                };
-                let right_cols = display_width(&clipped_right);
-                let left_budget = bar_inner
-                    .saturating_sub(right_cols.saturating_add(usize::from(show_right) * 2));
-                let clipped_left = clip_to_width(&left, left_budget);
-                let left_cols = display_width(&clipped_left);
-                let gap = " ".repeat(bar_inner.saturating_sub(left_cols + right_cols));
-                bar_spans.push(Span::styled(
-                    clipped_left,
-                    Style::default().fg(TEXT_SOFT).bg(SURFACE),
-                ));
-                bar_spans.push(Span::styled(gap, Style::default().bg(SURFACE)));
-                if show_right {
-                    bar_spans.push(Span::styled(
-                        clipped_right,
-                        Style::default().fg(MUTED).bg(SURFACE),
-                    ));
-                }
-            }
-            bar_spans.push(Span::styled(" ", Style::default().bg(SURFACE)));
-            bar_spans.push(Span::styled(
-                "│",
-                Style::default().fg(border_color).bg(SURFACE),
-            ));
-            inner_lines.push(Line::from(bar_spans));
-        }
-        let body_height = if integrated_toolbar {
-            prompt_height.saturating_add(2)
-        } else {
-            prompt_height
-        };
-        frame.render_widget(
-            Paragraph::new(inner_lines).style(Style::default().bg(SURFACE)),
-            Rect::new(box_area.x, prompt_y, box_area.width, body_height),
-        );
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                format!("╰{top_rule}╯"),
-                Style::default().fg(border_color).bg(TERMINAL),
-            ))),
-            Rect::new(
-                box_area.x,
-                box_area.bottom().saturating_sub(1),
-                box_area.width,
-                1,
-            ),
-        );
-    } else {
-        if box_height >= 2 {
-            render_rule(frame, Rect::new(inner.x, area.y, inner.width, 1), LINE);
-        }
-        let visible_rows = prompt_rows
-            .iter()
-            .enumerate()
-            .skip(visible_start)
-            .map(|(index, row)| {
-                Line::from(vec![
-                    Span::styled(
-                        if index == 0 { "› " } else { "  " },
-                        Style::default().fg(color),
-                    ),
-                    Span::styled(row.clone(), text_style),
-                ])
+                "Submitting…".into()
             })
-            .collect::<Vec<_>>();
-        frame.render_widget(
-            Paragraph::new(visible_rows).style(Style::default().bg(TERMINAL)),
-            Rect::new(inner.x, prompt_y, inner.width, prompt_height),
-        );
-    }
-    let footer_y = area.bottom().saturating_sub(footer_rows);
-    if footer_rows == 3 {
-        frame.render_widget(
-            Paragraph::new(left)
-                .style(Style::default().fg(TEXT_SOFT))
-                .wrap(Wrap { trim: false }),
-            Rect::new(inner.x, footer_y, inner.width, 2),
-        );
-        frame.render_widget(
-            Paragraph::new(right).style(Style::default().fg(MUTED)),
-            Rect::new(inner.x, footer_y + 2, inner.width, 1),
-        );
-    } else if footer_rows == 2 && wrap_left_notice {
-        frame.render_widget(
-            Paragraph::new(left)
-                .style(Style::default().fg(TEXT_SOFT))
-                .wrap(Wrap { trim: false }),
-            Rect::new(inner.x, footer_y, inner.width, 2),
-        );
-    } else if footer_rows == 2 {
-        frame.render_widget(
-            Paragraph::new(left).style(Style::default().fg(TEXT_SOFT)),
-            Rect::new(inner.x, footer_y, inner.width, 1),
-        );
-        frame.render_widget(
-            Paragraph::new(right).style(Style::default().fg(MUTED)),
-            Rect::new(inner.x, footer_y + 1, inner.width, 1),
-        );
-    } else if footer_rows == 1 && composer_tier == ViewportTier::Narrow {
-        let narrow = if notice_active { left } else { right };
-        frame.render_widget(
-            Paragraph::new(narrow).style(Style::default().fg(MUTED)),
-            Rect::new(inner.x, footer_y, inner.width, 1),
-        );
-    } else if footer_rows == 1 {
-        if notice_active
-            && display_width(&left)
-                .saturating_add(2)
-                .saturating_add(display_width(&right))
-                > usize::from(inner.width)
-        {
-            frame.render_widget(
-                Paragraph::new(clip_to_width(&left, usize::from(inner.width)))
-                    .style(Style::default().fg(TEXT_SOFT)),
-                Rect::new(inner.x, footer_y, inner.width, 1),
-            );
+        } else if visual_state == VisualState::Reconciliation {
+            Some("Resolve the unknown effect outcome before continuing".into())
+        } else if visual_state == VisualState::Permission {
+            Some("Resolve the permission request above to continue".into())
+        } else if let Some(prompt) = waiting_input_prompt.as_deref() {
+            model.input.is_empty().then(|| prompt.to_owned())
+        } else if model.composer.is_empty() {
+            let has_history = visual_state == VisualState::Complete
+                || model
+                    .selected_session()
+                    .is_some_and(|s| !s.turns.is_empty() || !s.transcript.entries.is_empty());
+            Some(if has_history {
+                "Ask a follow-up, /command, or @file".into()
+            } else {
+                "Ask Latte Code to change this repository".into()
+            })
         } else {
-            let right_width = u16::try_from(display_width(&right).min(usize::from(inner.width)))
-                .unwrap_or(inner.width);
-            frame.render_widget(
-                Paragraph::new(left).style(Style::default().fg(TEXT_SOFT)),
-                Rect::new(
-                    inner.x,
-                    footer_y,
-                    inner.width.saturating_sub(right_width),
-                    1,
-                ),
-            );
-            frame.render_widget(
-                Paragraph::new(right).style(Style::default().fg(MUTED)),
-                Rect::new(
-                    inner.right().saturating_sub(right_width),
-                    footer_y,
-                    right_width,
-                    1,
-                ),
-            );
-        }
-    }
-    let disabled = matches!(
-        visual_state,
-        VisualState::Permission | VisualState::Reconciliation
-    ) || model.help
+            None
+        };
+
+    let float_tray_open = model.help
         || model.command_palette
         || model.session_picker
-        || model.model_picker.is_some();
-    if !disabled && model.focus == SessionFocus::Composer && inner.width > 0 {
-        let visible_start = editor_layout
-            .rows
-            .len()
-            .saturating_sub(usize::from(prompt_height.max(1)));
-        let cursor_row = u16::try_from(editor_layout.caret_row.saturating_sub(visible_start))
-            .unwrap_or_default();
-        let cursor_column = u16::try_from(editor_layout.caret_column).unwrap_or_default();
-        let left_pad: u16 = if framed { 4 } else { 2 };
-        let right_guard: u16 = if framed { 2 } else { 1 };
-        let cursor_x = inner
-            .x
-            .saturating_add(left_pad)
-            .saturating_add(cursor_column)
-            .min(inner.right().saturating_sub(right_guard));
-        let cursor_y = prompt_y
-            .saturating_add(cursor_row)
-            .min(prompt_y.saturating_add(prompt_height).saturating_sub(1));
-        frame.set_cursor_position((cursor_x, cursor_y));
+        || model.model_picker.is_some()
+        || !slash_popup_suggestions(model).is_empty()
+        || !file_mention_candidates(model).is_empty();
+
+    let state = if matches!(
+        visual_state,
+        VisualState::Permission | VisualState::Reconciliation
+    ) {
+        ComposerState::Caution
+    } else if waiting_input_prompt.is_some() {
+        ComposerState::AnsweringQuestion
+    } else if model.pending_submission.is_some() && model.composer.is_empty() {
+        ComposerState::Locked
+    } else if model.focus != SessionFocus::Composer || float_tray_open {
+        ComposerState::Unfocused
+    } else if model.permission_mode == latte_core::PermissionMode::FullAuto {
+        ComposerState::Caution
+    } else {
+        ComposerState::Focused
+    };
+
+    let box_rect = composer_box_rect(layout);
+    let inplace_safety = has_inplace_safety_tray(model, visual_state)
+        && layout.app.height >= 12
+        && box_rect.height >= 3;
+    if !inplace_safety {
+        let framed = box_rect.height >= 3 && box_rect.width >= 12;
+        let lead_cols: u16 = if framed { 3 } else { 2 };
+        let content_width = if framed {
+            box_rect.width.saturating_sub(2 + lead_cols + 1).max(1)
+        } else {
+            box_rect.width.saturating_sub(lead_cols).max(1)
+        };
+        let (raw_editor, tail_offset) = editor_text_and_tail(model);
+        let editor_layout =
+            composer_text_layout_with_cursor(raw_editor, tail_offset, content_width);
+
+        let show_cursor = !matches!(
+            visual_state,
+            VisualState::Permission | VisualState::Reconciliation
+        ) && !model.help
+            && !model.command_palette
+            && !model.session_picker
+            && model.model_picker.is_none()
+            && (waiting_input_prompt.is_some() || model.focus == SessionFocus::Composer);
+        let caret = show_cursor.then_some((editor_layout.caret_row, editor_layout.caret_column));
+
+        let cursor_xy = Composer {
+            rows: &editor_layout.rows,
+            placeholder: placeholder.as_deref(),
+            state,
+            caret,
+        }
+        .render(frame, box_rect, theme);
+
+        if let Some(pos) = cursor_xy {
+            frame.set_cursor_position(pos);
+        }
+    }
+
+    // 1-row borderless WhisperBar directly below Composer (`DESIGN.md` §2.1).
+    if layout.composer.height > box_rect.height {
+        let whisper_rect = Rect::new(
+            box_rect.x,
+            box_rect.bottom(),
+            box_rect.width,
+            layout.composer.height - box_rect.height,
+        );
+        let (left_text, right_text) =
+            composer_meta_for_width(model, visual_state, layout.center.width);
+        let left_style = if model.permission_mode == latte_core::PermissionMode::FullAuto
+            || matches!(
+                visual_state,
+                VisualState::Permission | VisualState::Reconciliation
+            ) {
+            Style::default()
+                .fg(theme.accent.caution)
+                .bg(theme.plane.canvas)
+        } else if composer_notice_active(model, visual_state) {
+            theme.secondary_on(theme.plane.canvas)
+        } else {
+            theme.muted_on(theme.plane.canvas)
+        };
+        WhisperBar {
+            left: vec![Span::styled(left_text, left_style)],
+            right: &right_text,
+            bg: theme.plane.canvas,
+        }
+        .render(frame, whisper_rect, theme);
+    }
+}
+
+/// Renders either the blocking [`SafetyTray`] (`Approval`, `Question`, `Reconcile`)
+/// or the active [`FloatTray`] (`Models`, `Sessions`, `Commands`, `Shortcuts`,
+/// `/` Slash, `@` Files) anchored `0` rows directly above `Composer` — **zero
+/// full-screen or centered modals** (`DESIGN.md` §2.8).
+#[allow(clippy::too_many_lines)]
+fn render_overlay_tray(
+    frame: &mut Frame<'_>,
+    model: &SessionUiModel,
+    visual_state: VisualState,
+    layout: ViewportLayout,
+) {
+    let theme = &model.theme;
+    let (box_rect, safety_anchor) = safety_tray_anchor(layout);
+    let stage_top = layout.transcript.y;
+
+    // 1. High-trust SafetyTray preempts all non-blocking trays and replaces Composer in-place.
+    if let Some(session) = model.selected_session() {
+        match visual_state {
+            VisualState::Permission => {
+                if let Some(SessionPendingRequest::Permission {
+                    request_id,
+                    description,
+                    ..
+                }) = session.pending.as_ref()
+                {
+                    let (body, actions) = build_permission_tray_parts(
+                        model,
+                        session,
+                        request_id,
+                        description,
+                        box_rect.width,
+                    );
+                    let _ = SafetyTray {
+                        kind: SafetyKind::Approval,
+                        body_lines: body,
+                        actions: &actions,
+                        trailing_note: None,
+                    }
+                    .render_above(frame, safety_anchor, stage_top, theme);
+                    return;
+                }
+            }
+            VisualState::Reconciliation => {
+                if let Some(effect_id) = reconciliation_effect_id(model, session) {
+                    let (body, actions) =
+                        build_reconciliation_tray_parts(model, session, &effect_id, box_rect.width);
+                    let _ = SafetyTray {
+                        kind: SafetyKind::Reconcile,
+                        body_lines: body,
+                        actions: &actions,
+                        trailing_note: None,
+                    }
+                    .render_above(frame, safety_anchor, stage_top, theme);
+                    return;
+                }
+            }
+            VisualState::Active | VisualState::Complete | VisualState::Idle => {}
+        }
+        if let Some(SessionPendingRequest::Input { prompt, .. }) = session.pending.as_ref() {
+            let bg = theme.plane.elevated;
+            let inner_w = box_rect.width.saturating_sub(4).max(8);
+            let body: Vec<Line<'static>> = word_wrap(&presentation_text(prompt, 360), inner_w)
+                .into_iter()
+                .take(4)
+                .map(|row| {
+                    Line::from(vec![
+                        Span::styled(" ", Style::default().bg(bg)),
+                        Span::styled(row, theme.primary_on(bg, false)),
+                    ])
+                })
+                .collect();
+            let _ = SafetyTray {
+                kind: SafetyKind::Question,
+                body_lines: body,
+                actions: &[],
+                trailing_note: Some("Type answer below · Enter submit · Shift+Enter newline"),
+            }
+            .render_above(frame, box_rect, stage_top, theme);
+            return;
+        }
+        if session_blocks_overlays(session) {
+            return;
+        }
+    }
+
+    let tray_bg = theme.plane.elevated;
+    let inner_w = box_rect.width.saturating_sub(2);
+
+    // 2. FloatTray::Models (`Ctrl+K` / `/model`).
+    if let Some(picker) = model.model_picker.as_ref() {
+        let options = filtered_model_options(model);
+        let selected_idx = picker.index.min(options.len().saturating_sub(1));
+        let current = selected_provider_model(model);
+        let visible_cap = 6usize;
+        let start = rail_scroll_start(selected_idx, 0, visible_cap, options.len());
+        let mut rows = Vec::new();
+        if options.is_empty() {
+            rows.push(Line::from(Span::styled(
+                "  No matching provider models",
+                theme.muted_on(tray_bg).add_modifier(Modifier::ITALIC),
+            )));
+        } else {
+            for (idx, opt) in options.iter().enumerate().skip(start).take(visible_cap) {
+                let is_sel = idx == selected_idx;
+                let is_cur = current
+                    .as_ref()
+                    .is_some_and(|(prov, m)| prov == &opt.provider_name && m == &opt.model);
+                let title = opt.name.as_deref().unwrap_or(opt.model.as_str());
+                let detail = format!(
+                    "{}{}",
+                    opt.provider_name,
+                    if opt.name.is_some() {
+                        format!("/{}", opt.model)
+                    } else {
+                        String::new()
+                    }
+                );
+                rows.push(
+                    ListRow {
+                        lead: if is_cur { glyph::ACTIVE_DOT } else { "" },
+                        lead_color: is_cur.then_some(theme.accent.focus),
+                        title,
+                        title_color: None,
+                        clip_title_left: false,
+                        detail: Some(&detail),
+                        right_text: opt.is_default.then_some(("default", theme.ink.muted)),
+                        diff_stat: None,
+                        selected: is_sel,
+                        disabled: false,
+                        rest_bg: tray_bg,
+                    }
+                    .to_line(inner_w, theme),
+                );
+            }
+        }
+        let count_lbl = format!(
+            "{}/{}",
+            options.len(),
+            model.startup.as_ref().map_or(0, |s| s.model_catalog.len())
+        );
+        let _ = FloatTray {
+            title: "Models",
+            filter: Some(FilterInput {
+                query: &picker.query,
+                placeholder: "Filter provider or model…",
+                count_label: Some(&count_lbl),
+                bg: tray_bg,
+            }),
+            rows,
+            footer: Some("↑/↓ select · Enter switch · Esc close"),
+        }
+        .render_above(frame, box_rect, stage_top, 12, theme);
+        return;
+    }
+
+    // 3. FloatTray::Sessions (`Ctrl+S` / `/sessions`).
+    if model.session_picker {
+        let sessions = filtered_sessions(model);
+        let selected_idx = model.session_index.min(sessions.len().saturating_sub(1));
+        let active_id = model.selected_session().map(|s| s.session_id);
+        let visible_cap = 6usize;
+        let start = rail_scroll_start(selected_idx, 0, visible_cap, sessions.len());
+        let mut rows = Vec::new();
+        if sessions.is_empty() {
+            let empty_msg = if model.session_catalog.is_empty() {
+                "  No saved sessions"
+            } else {
+                "  No matching sessions"
+            };
+            rows.push(Line::from(Span::styled(
+                empty_msg,
+                theme.muted_on(tray_bg).add_modifier(Modifier::ITALIC),
+            )));
+        } else {
+            for (idx, sess) in sessions.iter().enumerate().skip(start).take(visible_cap) {
+                let is_sel = idx == selected_idx;
+                let is_cur = active_id == Some(sess.session_id);
+                let title = presentation_text(&sess.title, 120);
+                let ws_det = presentation_text(&sess.workspace_root, 36);
+                let model_det = if ws_det.is_empty() {
+                    presentation_text(&sess.model, 48)
+                } else {
+                    format!("{} · {ws_det}", presentation_text(&sess.model, 32))
+                };
+                let (life_lbl, life_fg) = session_summary_badge(sess.lifecycle, theme);
+                rows.push(
+                    ListRow {
+                        lead: if is_cur { glyph::ACTIVE_DOT } else { "" },
+                        lead_color: is_cur.then_some(theme.accent.focus),
+                        title: &title,
+                        title_color: None,
+                        clip_title_left: false,
+                        detail: Some(&model_det),
+                        right_text: Some((life_lbl, life_fg)),
+                        diff_stat: None,
+                        selected: is_sel,
+                        disabled: false,
+                        rest_bg: tray_bg,
+                    }
+                    .to_line(inner_w, theme),
+                );
+            }
+        }
+        let count_lbl = format!("{}", sessions.len());
+        let session_placeholder = if model.session_filter_active {
+            "Filter sessions…"
+        } else {
+            "Press / to filter sessions…"
+        };
+        let _ = FloatTray {
+            title: "Sessions",
+            filter: Some(FilterInput {
+                query: &model.session_query,
+                placeholder: session_placeholder,
+                count_label: Some(&count_lbl),
+                bg: tray_bg,
+            }),
+            rows,
+            footer: Some("↑/↓ select · Enter resume · Esc close"),
+        }
+        .render_above(frame, box_rect, stage_top, 12, theme);
+        return;
+    }
+
+    // 4. FloatTray::Commands (`Ctrl+P`).
+    if model.command_palette {
+        let commands = filtered_commands(model);
+        let ctx = command_context(model);
+        let selected_idx = model.command_index.min(commands.len().saturating_sub(1));
+        let visible_cap = 8usize;
+        let start = rail_scroll_start(selected_idx, 0, visible_cap, commands.len());
+        let mut rows = Vec::new();
+        if commands.is_empty() {
+            rows.push(Line::from(Span::styled(
+                "  No matching commands",
+                theme.muted_on(tray_bg).add_modifier(Modifier::ITALIC),
+            )));
+        } else {
+            for (idx, cmd) in commands.iter().enumerate().skip(start).take(visible_cap) {
+                let avail = command_availability(cmd.id, &ctx);
+                let cmd_title = format!("/{}", cmd.name);
+                let detail = match avail {
+                    CommandAvailability::Enabled => cmd.description.to_owned(),
+                    CommandAvailability::Disabled { reason } => {
+                        format!("{} ({reason})", cmd.description)
+                    }
+                };
+                rows.push(
+                    ListRow {
+                        lead: "",
+                        lead_color: None,
+                        title: &cmd_title,
+                        title_color: None,
+                        clip_title_left: false,
+                        detail: Some(&detail),
+                        right_text: cmd.argument_hint.map(|h| (h, theme.ink.faint)),
+                        diff_stat: None,
+                        selected: idx == selected_idx,
+                        disabled: !avail.is_enabled(),
+                        rest_bg: tray_bg,
+                    }
+                    .to_line(inner_w, theme),
+                );
+            }
+        }
+        let _ = FloatTray {
+            title: "Commands",
+            filter: Some(FilterInput {
+                query: &model.command_query,
+                placeholder: "Type or / to filter commands…",
+                count_label: None,
+                bg: tray_bg,
+            }),
+            rows,
+            footer: Some("↑/↓ select · Enter run · Esc close"),
+        }
+        .render_above(frame, box_rect, stage_top, 12, theme);
+        return;
+    }
+
+    // 5. FloatTray::Shortcuts (`/help` or `?`).
+    if model.help {
+        let shortcut_items = [
+            (
+                "^B · ^] · ^\\",
+                "Toggle workspace pane · Switch focus · Pin 50% split",
+            ),
+            (
+                "^S · ^K · ^P",
+                "Sessions picker · Model picker · Commands palette",
+            ),
+            (
+                "/ · @ · ^O",
+                "Slash commands · Mention workspace file · Expand tools",
+            ),
+            (
+                "Shift+Tab · ^Y",
+                "Cycle Ask/Auto-edit/Full-auto · Toggle UI/native mouse",
+            ),
+            (
+                "1/2 · j/k · @",
+                "Right pane tabs · Navigate lines · Cite @path:line",
+            ),
+            (
+                "^C · ^Q / F10",
+                "Cancel active turn (2x exit) · Quit Latte Code",
+            ),
+        ];
+        let rows: Vec<Line<'static>> = shortcut_items
+            .iter()
+            .map(|(keys, desc)| {
+                ListRow {
+                    lead: "·",
+                    lead_color: Some(theme.accent.focus),
+                    title: keys,
+                    title_color: Some(theme.ink.primary),
+                    clip_title_left: false,
+                    detail: Some(desc),
+                    right_text: None,
+                    diff_stat: None,
+                    selected: false,
+                    disabled: false,
+                    rest_bg: tray_bg,
+                }
+                .to_line(inner_w, theme)
+            })
+            .collect();
+        let _ = FloatTray {
+            title: "Shortcuts",
+            filter: None,
+            rows,
+            footer: Some("Esc or Enter to close"),
+        }
+        .render_above(frame, box_rect, stage_top, 9, theme);
+        return;
+    }
+
+    // 6. FloatTray::SlashSuggestions (`/` prefix in Composer).
+    let slash = slash_popup_suggestions(model);
+    if !slash.is_empty() {
+        let ctx = command_context(model);
+        let selected_idx = model.slash_index.min(slash.len().saturating_sub(1));
+        let visible_cap = 6usize;
+        let start = rail_scroll_start(selected_idx, 0, visible_cap, slash.len());
+        let rows: Vec<Line<'static>> = slash
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible_cap)
+            .map(|(idx, cmd)| {
+                let avail = command_availability(cmd.id, &ctx);
+                let title = match cmd.argument_hint {
+                    Some(hint) => format!("/{} {hint}", cmd.name),
+                    None => format!("/{}", cmd.name),
+                };
+                let detail = match avail {
+                    CommandAvailability::Enabled => cmd.description.to_owned(),
+                    CommandAvailability::Disabled { reason } => {
+                        format!("{} ({reason})", cmd.description)
+                    }
+                };
+                ListRow {
+                    lead: "",
+                    lead_color: None,
+                    title: &title,
+                    title_color: None,
+                    clip_title_left: false,
+                    detail: Some(&detail),
+                    right_text: None,
+                    diff_stat: None,
+                    selected: idx == selected_idx,
+                    disabled: !avail.is_enabled(),
+                    rest_bg: tray_bg,
+                }
+                .to_line(inner_w, theme)
+            })
+            .collect();
+        let _ = FloatTray {
+            title: "Suggestions",
+            filter: None,
+            rows,
+            footer: Some("↑/↓ select · Tab complete · Enter run · Esc close"),
+        }
+        .render_above(frame, box_rect, stage_top, 9, theme);
+        return;
+    }
+
+    // 7. FloatTray::FileMentions (`@` token before cursor in Composer).
+    let files = file_mention_candidates(model);
+    if !files.is_empty() {
+        let selected_idx = model.file_mention_index.min(files.len().saturating_sub(1));
+        let visible_cap = 6usize;
+        let start = rail_scroll_start(selected_idx, 0, visible_cap, files.len());
+        let rows: Vec<Line<'static>> = files
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible_cap)
+            .map(|(idx, cand)| {
+                let disp = if cand.is_dir {
+                    format!("@{}/", cand.path)
+                } else {
+                    format!("@{}", cand.path)
+                };
+                let badge = cand
+                    .status
+                    .map(|st| (st.badge(), theme.git_status_color(st)));
+                ListRow {
+                    lead: if cand.is_dir {
+                        glyph::DISCLOSE_CLOSED
+                    } else {
+                        ""
+                    },
+                    lead_color: None,
+                    title: &disp,
+                    title_color: None,
+                    clip_title_left: true,
+                    detail: None,
+                    right_text: badge,
+                    diff_stat: None,
+                    selected: idx == selected_idx,
+                    disabled: false,
+                    rest_bg: tray_bg,
+                }
+                .to_line(inner_w, theme)
+            })
+            .collect();
+        let _ = FloatTray {
+            title: "Files",
+            filter: None,
+            rows,
+            footer: Some("↑/↓ select · Tab drill/complete · Enter insert · Esc close"),
+        }
+        .render_above(frame, box_rect, stage_top, 9, theme);
+    }
+}
+
+fn session_summary_badge(lifecycle: SessionLifecycle, theme: &Theme) -> (&'static str, Color) {
+    match lifecycle {
+        SessionLifecycle::Ready => ("Ready", theme.ink.muted),
+        SessionLifecycle::Running => ("Running", theme.accent.positive),
+        SessionLifecycle::WaitingPermission => ("Approval", theme.accent.caution),
+        SessionLifecycle::WaitingInput => ("Input", theme.accent.focus),
+        SessionLifecycle::Interrupted => ("Interrupted", theme.accent.caution),
+        SessionLifecycle::Failed => ("Failed", theme.accent.danger),
+        SessionLifecycle::ReconciliationRequired => ("Reconcile", theme.accent.caution),
     }
 }
 
@@ -7678,8 +9777,17 @@ fn composer_notice_active(model: &SessionUiModel, visual_state: VisualState) -> 
                 && model.status != PROVIDER_SETUP_GUIDANCE))
 }
 
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 fn composer_meta(model: &SessionUiModel, state: VisualState) -> (String, String) {
+    composer_meta_for_width(model, state, 120)
+}
+
+#[allow(clippy::too_many_lines)]
+fn composer_meta_for_width(
+    model: &SessionUiModel,
+    state: VisualState,
+    center_width: u16,
+) -> (String, String) {
     if model.pending_submission.is_some()
         && model.command_notice.as_deref() != Some("Cancelling active turn…")
     {
@@ -7696,11 +9804,16 @@ fn composer_meta(model: &SessionUiModel, state: VisualState) -> (String, String)
         );
     }
     let Some(session) = model.selected_session() else {
+        let box_w = usize::from(center_width.saturating_sub(6));
         if let Some(notice) = model.command_notice.as_deref() {
-            return (
-                presentation_text(notice, 140),
-                "Ctrl+Enter send · Ctrl+P commands".into(),
-            );
+            let left = presentation_text(notice, 140);
+            let hint = "Enter send · ^P commands";
+            let right = if display_width(&left) + 2 + display_width(hint) > box_w {
+                String::new()
+            } else {
+                hint.into()
+            };
+            return (left, right);
         }
         if selected_provider_model(model).is_none()
             && model
@@ -7709,21 +9822,25 @@ fn composer_meta(model: &SessionUiModel, state: VisualState) -> (String, String)
                 .is_some_and(|startup| startup.default_model.is_empty())
         {
             return (
-                "Provider setup required".into(),
-                "Configure ~/.latte/latte-code.jsonc · restart Latte Code".into(),
+                format!("{MODEL_NOT_CONFIGURED} · Provider setup required"),
+                "Configure ~/.latte/latte-code.jsonc".into(),
             );
         }
         if model.submission_error.is_some() {
             return (
                 "Submission failed · prompt restored".into(),
-                "Enter retry · Shift+Enter newline · Ctrl+P commands".into(),
+                "Enter retry · ^P commands".into(),
             );
         }
         if !model.status.is_empty() && model.status != "Ready" {
-            return (
-                presentation_text(&model.status, 140),
-                "Ctrl+Enter send · Ctrl+P commands".into(),
-            );
+            let left = presentation_text(&model.status, 140);
+            let hint = "Enter send · ^P commands";
+            let right = if display_width(&left) + 2 + display_width(hint) > box_w {
+                String::new()
+            } else {
+                hint.into()
+            };
+            return (left, right);
         }
         let left = model.startup.as_ref().map_or_else(String::new, |startup| {
             let selected = selected_provider_model(model).map_or_else(
@@ -7737,56 +9854,105 @@ fn composer_meta(model: &SessionUiModel, state: VisualState) -> (String, String)
                 |(_, selected_model)| selected_model,
             );
             format!(
-                "Build · {} · {}",
-                presentation_text(&selected, 80),
-                model.permission_mode.label()
+                "{} · {}",
+                model.permission_mode.label(),
+                presentation_text(&selected, 80)
             )
         });
-        return (left, "Ctrl+Enter send · Ctrl+P commands".into());
+        return (left, "Enter send · Shift+Tab mode · ^P commands".into());
     };
     let model_name = presentation_text(&session.binding.model, 80);
     let mode_label = model.permission_mode.label();
-    let left = if !matches!(state, VisualState::Permission | VisualState::Reconciliation)
-        && session.pending.is_none()
-        && let Some(notice) = model.command_notice.as_deref()
+    let left = if let Some(notice) = model.command_notice.as_deref()
+        && ((!matches!(state, VisualState::Permission | VisualState::Reconciliation)
+            && session.pending.is_none())
+            || notice.starts_with("Command rejected:"))
     {
         presentation_text(notice, 140)
     } else {
         match state {
-            VisualState::Permission => format!("Attention · {model_name}"),
+            VisualState::Permission => format!("Awaiting approval · {model_name}"),
             VisualState::Reconciliation => format!("Reconciliation · {model_name}"),
-            VisualState::Complete => format!("Ready for follow-up · {model_name} · {mode_label}"),
+            VisualState::Complete => {
+                format!("Ready for follow-up · {model_name} · {mode_label}")
+            }
             VisualState::Active => {
-                format!(
-                    "{} · {model_name} · {mode_label}",
-                    session_status_presentation(session).0
-                )
+                let status_label = session_status_presentation(session).0;
+                if let Some(elapsed) = active_elapsed_badge(model) {
+                    format!("{status_label} · {model_name} · {mode_label} · {elapsed}")
+                } else {
+                    format!("{status_label} · {model_name} · {mode_label}")
+                }
             }
             VisualState::Idle => unreachable!(),
         }
     };
-    let right = if model
+    let ctrl_c_armed = model
         .ctrl_c_exit_armed_until
-        .is_some_and(|deadline| Instant::now() <= deadline)
-    {
+        .is_some_and(|deadline| Instant::now() <= deadline);
+    let compact = center_width < 96;
+    let mut right: String = if ctrl_c_armed {
         "Ctrl+C again to exit".into()
     } else if model.connection != ConnectionState::Connected {
         "Ctrl+R refresh".into()
     } else if state == VisualState::Reconciliation {
         if model.reconciliation_confirmation.is_some() {
-            "Ctrl+A confirm failed · d/Esc cancel · Enter does nothing".into()
+            if compact {
+                "Ctrl+A confirm failed · Esc cancel".into()
+            } else {
+                "Ctrl+A confirm failed · d/Esc cancel · Enter does nothing".into()
+            }
         } else {
             "Ctrl+R review · Enter does nothing".into()
         }
     } else if state == VisualState::Permission {
-        "y/Ctrl+A allow · a auto · n/d deny · Enter does nothing".into()
+        if model.permission_focus.is_some() {
+            if compact {
+                "Enter/Space confirm · y/a/n".into()
+            } else {
+                "←/→ select · Enter/Space confirm · y/a/n · Esc deny".into()
+            }
+        } else if compact {
+            "y/a/n · ←/→ select · Enter does nothing".into()
+        } else {
+            "y/a/n · ←/→ select · click · Enter does nothing".into()
+        }
     } else if matches!(session.pending, Some(SessionPendingRequest::Input { .. })) {
-        "Enter send · Ctrl+J/Shift+Enter newline".into()
+        "Enter send · Shift+Enter newline".into()
+    } else if model.focus == SessionFocus::RightPane {
+        "1/2 tab · j/k move · @ cite · Esc composer".into()
     } else if model.focus == SessionFocus::Navigation {
-        "j/k select · Enter expand · Esc composer".into()
+        if compact {
+            "j/k select · Enter expand · Esc".into()
+        } else {
+            "j/k select · Enter expand · Esc composer".into()
+        }
+    } else if session.lifecycle == SessionLifecycle::Running {
+        if compact {
+            "Enter queue · ^C interrupt".into()
+        } else {
+            "Enter queue · ^C interrupt · ^O details".into()
+        }
+    } else if session.lifecycle == SessionLifecycle::Failed
+        && !session_accepts_prompt_submission(session)
+    {
+        if compact {
+            "/new · ^P commands".into()
+        } else {
+            "/new or /fork · ^S sessions · ^P commands".into()
+        }
+    } else if compact {
+        "Enter send · ^P commands".into()
     } else {
-        "Enter send · Shift+Tab mode · Ctrl+P commands".into()
+        "Enter send · Shift+Tab mode · ^P commands".into()
     };
+    let box_w = usize::from(center_width.saturating_sub(6));
+    if !ctrl_c_armed
+        && composer_notice_active(model, state)
+        && display_width(&left) + 2 + display_width(&right) > box_w
+    {
+        right.clear();
+    }
     (left, right)
 }
 
@@ -7795,14 +9961,7 @@ fn status_line(model: &SessionUiModel) -> String {
     composer_meta(model, visual_state(model)).1
 }
 
-fn render_rule(frame: &mut Frame<'_>, area: Rect, color: Color) {
-    frame.render_widget(
-        Paragraph::new("─".repeat(usize::from(area.width)))
-            .style(Style::default().fg(color).bg(TERMINAL)),
-        area,
-    );
-}
-
+#[cfg(test)]
 fn surface_line(
     content: &str,
     width: u16,
@@ -7826,6 +9985,7 @@ fn surface_line(
     ])
 }
 
+#[cfg(test)]
 fn wrap_text(text: &str, width: u16) -> Vec<String> {
     let width = usize::from(width.max(1));
     let mut rows = Vec::new();
@@ -7919,8 +10079,6 @@ fn composer_text_layout_with_cursor(
         }
     }
 
-    // Keep an exact-width row pending until the next grapheme: an explicit
-    // newline consumes that boundary, while end-of-input needs a new caret row.
     rows.push(row);
     if column >= width {
         rows.push(String::new());
@@ -8000,36 +10158,7 @@ fn format_verification_evidence(evidence: &latte_core::Evidence) -> String {
 }
 
 fn clip_path_left(text: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    if display_width(text) <= max_width {
-        return text.to_owned();
-    }
-    if max_width == 1 {
-        return "…".into();
-    }
-    let budget = max_width.saturating_sub(1);
-    let mut kept = Vec::new();
-    let mut used = 0_usize;
-    for grapheme in text.graphemes(true).rev() {
-        if grapheme == "\n" {
-            break;
-        }
-        let width = UnicodeWidthStr::width(grapheme);
-        if used.saturating_add(width) > budget {
-            break;
-        }
-        kept.push(grapheme);
-        used = used.saturating_add(width);
-    }
-    kept.reverse();
-    let mut output = String::with_capacity(text.len().min(max_width * 4));
-    output.push('…');
-    for grapheme in kept {
-        output.push_str(grapheme);
-    }
-    output
+    crate::ui::clip_path_left(text, max_width)
 }
 
 fn clip_to_width(text: &str, width: usize) -> String {
@@ -8057,23 +10186,11 @@ fn clip_to_width(text: &str, width: usize) -> String {
 }
 
 fn display_width(text: &str) -> usize {
-    let mut column = 0_usize;
-    for grapheme in text.graphemes(true) {
-        if grapheme == "\n" {
-            column = 0;
-        } else {
-            column = column.saturating_add(grapheme_width_at(grapheme, column));
-        }
-    }
-    column
+    crate::ui::display_width(text)
 }
 
 fn grapheme_width_at(grapheme: &str, column: usize) -> usize {
-    if grapheme == "\t" {
-        4 - column % 4
-    } else {
-        UnicodeWidthStr::width(grapheme)
-    }
+    crate::ui::grapheme_width_at(grapheme, column)
 }
 
 const fn lifecycle_label(lifecycle: SessionLifecycle) -> &'static str {
@@ -8097,29 +10214,6 @@ const fn lifecycle_color(lifecycle: SessionLifecycle) -> Color {
         | SessionLifecycle::ReconciliationRequired
         | SessionLifecycle::Interrupted => AMBER,
         SessionLifecycle::Failed => RED,
-    }
-}
-
-const fn turn_status_color(status: SessionTurnStatus) -> Color {
-    match status {
-        SessionTurnStatus::Queued | SessionTurnStatus::Running | SessionTurnStatus::Cancelling => {
-            CYAN
-        }
-        SessionTurnStatus::WaitingPermission
-        | SessionTurnStatus::WaitingInput
-        | SessionTurnStatus::Interrupted => AMBER,
-        SessionTurnStatus::Failed => RED,
-        SessionTurnStatus::Completed => GREEN,
-    }
-}
-
-const fn activity_style(state: ActivityState) -> (&'static str, Color) {
-    match state {
-        ActivityState::Recorded => ("·", MUTED),
-        ActivityState::Running => ("◌", CYAN),
-        ActivityState::Waiting => ("!", AMBER),
-        ActivityState::Succeeded => ("✓", GREEN),
-        ActivityState::Failed => ("×", RED),
     }
 }
 
@@ -8253,7 +10347,11 @@ fn permission_diff_preview(
                         color: CYAN,
                     });
                 }
-            } else if let Some(shell) = input.get("shell").and_then(serde_json::Value::as_str) {
+            } else if let Some(shell) = input
+                .get("shell")
+                .or_else(|| input.get("command"))
+                .and_then(serde_json::Value::as_str)
+            {
                 out.push(PermissionDiffLine {
                     text: format!("$ {}", presentation_text(shell, 240)),
                     color: CYAN,
@@ -8309,6 +10407,7 @@ fn permission_presentation(
                 .and_then(|value| value.get("query"))
                 .and_then(serde_json::Value::as_str)
         })
+        .or_else(|| (name.as_deref() == Some("process") && input.is_some()).then_some("."))
         .map_or_else(
             || "Not exposed by runtime".into(),
             |value| presentation_text(value, 360),
@@ -8322,10 +10421,17 @@ fn permission_presentation(
     }
 }
 
+#[cfg(test)]
 fn progress_text(progress: &SessionTransientProgress) -> String {
     match progress {
         SessionTransientProgress::ProviderAttempt { number, .. } => {
             format!("… provider attempt {number}")
+        }
+        SessionTransientProgress::ThinkingDelta { text, .. } => {
+            format!(
+                "… thinking: {}",
+                presentation_text(text, latte_core::SESSION_TEXT_CAP_BYTES)
+            )
         }
         SessionTransientProgress::AssistantDelta { text, .. } => {
             format!(
@@ -8344,24 +10450,22 @@ fn progress_text(progress: &SessionTransientProgress) -> String {
 const fn progress_turn_id(progress: &SessionTransientProgress) -> TurnId {
     match progress {
         SessionTransientProgress::ProviderAttempt { turn_id, .. }
+        | SessionTransientProgress::ThinkingDelta { turn_id, .. }
         | SessionTransientProgress::AssistantDelta { turn_id, .. }
         | SessionTransientProgress::ToolProgress { turn_id, .. } => *turn_id,
     }
 }
 
+#[cfg(test)]
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
-    let vertical = Layout::vertical([
-        Constraint::Percentage((100 - height) / 2),
-        Constraint::Percentage(height),
-        Constraint::Percentage((100 - height) / 2),
-    ])
-    .split(area);
-    Layout::horizontal([
-        Constraint::Percentage((100 - width) / 2),
-        Constraint::Percentage(width),
-        Constraint::Percentage((100 - width) / 2),
-    ])
-    .split(vertical[1])[1]
+    let w = area.width.saturating_mul(width) / 100;
+    let h = area.height.saturating_mul(height) / 100;
+    Rect::new(
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
+        w,
+        h,
+    )
 }
 
 /// Session terminal loop. Like the v1 loop it only dispatches actions through
@@ -8637,6 +10741,30 @@ fn drain_runtime_updates(
             SessionUiFeedback::ViewerUpdate(update) => {
                 reduce(model, SessionUiInput::ViewerUpdate(update))
             }
+            SessionUiFeedback::OlderTranscript {
+                session_id,
+                before_sequence,
+                result: Ok(page),
+            } => reduce(
+                model,
+                SessionUiInput::OlderTranscriptLoaded {
+                    session_id,
+                    before_sequence,
+                    page: Box::new(page),
+                },
+            ),
+            SessionUiFeedback::OlderTranscript {
+                session_id,
+                before_sequence,
+                result: Err(error),
+            } => reduce(
+                model,
+                SessionUiInput::OlderTranscriptError {
+                    session_id,
+                    before_sequence,
+                    error,
+                },
+            ),
         };
         actions.extend(next);
         changed = true;
@@ -8662,6 +10790,8 @@ pub fn run_with_feedback_and_progress(
     let guard = crate::TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut model = SessionUiModel::with_startup(startup);
+    model.theme = Theme::detect();
+    model.mouse_capture_enabled = guard.mouse_capture_enabled();
     if let Ok(rect) = terminal.size() {
         model.size = (rect.width, rect.height);
     }
@@ -8675,7 +10805,13 @@ pub fn run_with_feedback_and_progress(
         return Ok(());
     }
     let mut redraw = true;
+    let mut last_anim_tick = Instant::now();
     loop {
+        if is_model_actively_working(&model) && last_anim_tick.elapsed() >= ANIM_TICK_INTERVAL {
+            reduce(&mut model, SessionUiInput::Tick);
+            last_anim_tick = Instant::now();
+            redraw = true;
+        }
         if model
             .ctrl_c_exit_armed_until
             .is_some_and(|deadline| Instant::now() > deadline)
@@ -8685,9 +10821,14 @@ pub fn run_with_feedback_and_progress(
         }
         if redraw {
             let _ = crossterm::execute!(io::stdout(), crossterm::terminal::BeginSynchronizedUpdate);
-            let draw_result = terminal.draw(|frame| render(frame, &model));
+            let mut drawn_size = model.size;
+            let draw_result = terminal.draw(|frame| {
+                drawn_size = (frame.area().width, frame.area().height);
+                render(frame, &model);
+            });
             let _ = crossterm::execute!(io::stdout(), crossterm::terminal::EndSynchronizedUpdate);
             draw_result?;
+            model.size = drawn_size;
             reduce(&mut model, SessionUiInput::FrameRendered);
             redraw = false;
         }
@@ -8757,10 +10898,21 @@ pub fn run_with_feedback_and_progress(
         if updates_changed {
             redraw = true;
         }
-        if event::poll(Duration::from_millis(80))? {
+        let poll_timeout = if is_model_actively_working(&model) {
+            ANIM_TICK_INTERVAL
+                .saturating_sub(last_anim_tick.elapsed())
+                .min(Duration::from_millis(60))
+                .max(Duration::from_millis(10))
+        } else {
+            Duration::from_millis(80)
+        };
+        if event::poll(poll_timeout)? {
             match event::read()? {
                 Event::Key(key) => {
                     let actions = reduce(&mut model, SessionUiInput::Key(key));
+                    if guard.mouse_capture_enabled() != model.mouse_capture_enabled {
+                        let _ = guard.set_mouse_capture(model.mouse_capture_enabled);
+                    }
                     if apply_session_actions(projection, &mut model, &mut sink, actions)? {
                         return Ok(());
                     }
@@ -8768,6 +10920,9 @@ pub fn run_with_feedback_and_progress(
                 }
                 Event::Mouse(mouse) => {
                     let actions = reduce(&mut model, SessionUiInput::Mouse(mouse));
+                    if let Some(copied) = model.pending_clipboard_text.take() {
+                        let _ = crate::clipboard::copy_text(&copied);
+                    }
                     if apply_session_actions(projection, &mut model, &mut sink, actions)? {
                         return Ok(());
                     }
@@ -8778,7 +10933,10 @@ pub fn run_with_feedback_and_progress(
                     redraw = true;
                 }
                 Event::Paste(value) => {
-                    reduce(&mut model, SessionUiInput::Paste(value));
+                    let actions = reduce(&mut model, SessionUiInput::Paste(value));
+                    if apply_session_actions(projection, &mut model, &mut sink, actions)? {
+                        return Ok(());
+                    }
                     redraw = true;
                 }
                 _ => {}
@@ -9756,9 +11914,10 @@ mod tests {
 
         let screen = rendered(&model, 100, 30);
 
-        assert!(screen.contains("┌ Reconciliation required"));
+        assert!(screen.contains("? Reconciliation required"));
         assert!(screen.contains(effect_id));
-        assert!(screen.contains("Ctrl+R review acknowledgement · Enter does nothing"));
+        assert!(screen.contains("Review"));
+        assert!(screen.contains("Enter does nothing"));
         assert!(!screen.contains("Transcript · Navigation"));
         assert!(!screen.contains("Composer ·"));
     }
@@ -10378,8 +12537,8 @@ mod tests {
         assert!(rendered.contains("Permission required"));
         assert!(rendered.contains("Write src/generated.rs"));
         assert!(rendered.contains("create or replace; 43 bytes"));
-        assert!(rendered.contains("[d] Deny"));
-        assert!(rendered.contains("[Ctrl+A] Allow once"));
+        assert!(rendered.contains("Deny"));
+        assert!(rendered.contains("Allow once"));
         assert!(rendered.contains("Enter does nothing"));
         assert!(!rendered.contains("live-secret-value"));
         assert!(!rendered.contains('\u{1b}'));
@@ -10427,15 +12586,17 @@ mod tests {
             .iter()
             .map(ratatui::buffer::Cell::symbol)
             .collect::<String>();
-        let (_, card_y) = find_symbol(&buffer, "┌").expect("process permission card");
+        let (_, card_y) = find_symbol(&buffer, "╭").expect("process permission SafetyTray");
 
-        assert!(card_y > 20, "permission card must stay near the composer");
+        assert!(
+            card_y > 20,
+            "permission SafetyTray must anchor directly above Composer"
+        );
         assert!(rendered.contains("Permission required"));
-        assert!(rendered.contains("Operation  Run process"));
-        assert!(rendered.contains("Target     ."));
+        assert!(rendered.contains("Run process · ."));
         assert!(rendered.contains("Run argv: git status (cwd: .)"));
-        assert!(rendered.contains("[d] Deny"));
-        assert!(rendered.contains("[Ctrl+A] Allow once"));
+        assert!(rendered.contains("Deny"));
+        assert!(rendered.contains("Allow once"));
     }
 
     #[test]
@@ -10758,7 +12919,7 @@ mod tests {
         draft.composer = "/model".into();
         assert!(reduce(&mut draft, key(KeyCode::Enter, KeyModifiers::NONE)).is_empty());
         let screen = rendered(&draft, 100, 32);
-        assert!(screen.contains("Select provider / model"));
+        assert!(screen.contains("Models"));
         assert!(screen.contains("runtime-provider"));
         assert!(screen.contains("Runtime Stable"));
         assert!(screen.contains("Runtime Fast"));
@@ -11022,7 +13183,7 @@ mod tests {
         assert!(all.contains("Suggestions"));
         assert!(all.contains("Start a new session draft"));
         assert!(all.contains("Find and resume a saved session"));
-        assert!(all.contains("↑/↓ select · Enter run · Esc close"));
+        assert!(all.contains("↑/↓ select · Tab complete · Enter run · Esc close"));
 
         reduce(&mut model, key(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(
@@ -11722,7 +13883,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| render(frame, &model)).unwrap();
         let cursor = terminal.backend().cursor_position();
-        assert_eq!((cursor.x, cursor.y), (12, 19));
+        assert_eq!((cursor.x, cursor.y), (12, 21));
         let screen = buffer_text(terminal.backend().buffer());
         assert!(screen.contains('界'));
         assert!(screen.contains("👩‍💻"));
@@ -11755,12 +13916,12 @@ mod tests {
                 ..Default::default()
             };
             let viewport = viewport_layout(Rect::new(0, 0, 72, 24), visual_state(&model), &model);
-            assert_eq!(viewport.composer, Rect::new(0, 18, 72, 6), "{name}");
+            assert_eq!(viewport.composer, Rect::new(0, 19, 72, 5), "{name}");
             let backend = TestBackend::new(72, 24);
             let mut terminal = Terminal::new(backend).unwrap();
             terminal.draw(|frame| render(frame, &model)).unwrap();
             let cursor = terminal.backend().cursor_position();
-            assert_eq!((cursor.x, cursor.y), (6, 20), "{name}");
+            assert_eq!((cursor.x, cursor.y), (6, 21), "{name}");
         }
 
         let mut pasted = SessionUiModel {
@@ -11773,7 +13934,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| render(frame, &pasted)).unwrap();
         let cursor = terminal.backend().cursor_position();
-        assert_eq!((cursor.x, cursor.y), (6, 20));
+        assert_eq!((cursor.x, cursor.y), (6, 21));
 
         pasted.composer.push('b');
         let layout = composer_text_layout(&pasted.composer, 62);
@@ -11782,7 +13943,7 @@ mod tests {
         assert_eq!((layout.caret_row, layout.caret_column), (1, 1));
         terminal.draw(|frame| render(frame, &pasted)).unwrap();
         let cursor = terminal.backend().cursor_position();
-        assert_eq!((cursor.x, cursor.y), (7, 20));
+        assert_eq!((cursor.x, cursor.y), (7, 21));
     }
 
     #[test]
@@ -11806,12 +13967,12 @@ mod tests {
 
         assert_eq!(editor_text(&model), "界".repeat(31));
         let viewport = viewport_layout(Rect::new(0, 0, 72, 24), visual_state(&model), &model);
-        assert_eq!(viewport.composer, Rect::new(0, 18, 72, 6));
+        assert_eq!(viewport.composer, Rect::new(0, 19, 72, 5));
         let backend = TestBackend::new(72, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| render(frame, &model)).unwrap();
         let cursor = terminal.backend().cursor_position();
-        assert_eq!((cursor.x, cursor.y), (6, 20));
+        assert_eq!((cursor.x, cursor.y), (6, 21));
     }
 
     #[test]
@@ -12014,7 +14175,7 @@ mod tests {
 
         let projection = project_transcript(&session);
         assert_eq!(projection.len(), 1);
-        assert_eq!(projection[0].heading, "Turn 3 · Completed");
+        assert_eq!(projection[0].heading, "Turn 4 · Completed");
         assert!(matches!(
             &projection[0].items[1],
             PresentationItem::Action {
@@ -12107,11 +14268,10 @@ mod tests {
         };
         let screen = rendered(&model, 100, 30);
         assert!(screen.contains("Latte Code"));
-        assert!(screen.contains("·  Running"));
+        assert!(screen.contains("••• Running"));
         assert!(screen.contains("修 复 按 键 输 入"), "{screen}");
-        assert!(!screen.contains("▎"), "{screen}");
-        assert!(screen.contains("Turn 1 · Running"));
-        assert!(screen.contains("search  Search reduce_key"));
+        assert!(screen.contains("› 修 复 按 键 输 入"), "{screen}");
+        assert!(screen.contains("search Search reduce_key"));
         assert!(screen.contains("18 matches"));
         assert!(screen.contains("Input path located"));
         assert!(screen.contains("earlier transcript cards are omitted"));
@@ -12126,13 +14286,12 @@ mod tests {
 
         model.help = true;
         let help = rendered(&model, 100, 30);
-        assert!(help.contains("Single-session transcript"));
+        assert!(help.contains("Shortcuts"));
 
+        model.help = false;
         let narrow = rendered(&model, 72, 24);
         assert!(narrow.contains("Latte Code"));
         assert!(!narrow.contains("Sessions"));
-
-        model.help = false;
         let constrained = rendered(&model, 30, 8);
         assert!(constrained.contains("Latte Code"));
         assert!(!constrained.contains("Terminal too small"));
@@ -12183,7 +14342,7 @@ mod tests {
 
         let permission = rendered(&permission_model(), 30, 8);
         assert!(permission.contains("Permission"));
-        assert!(permission.contains("Ctrl+A"));
+        assert!(permission.contains("Allow"));
 
         let reconciliation = rendered(&reconciliation_model(), 30, 8);
         assert!(reconciliation.contains("Reconciliation"));
@@ -12196,14 +14355,15 @@ mod tests {
             assert!(!screen.contains("Fix a failing test"));
             assert!(!screen.contains("Explain this codebase"));
             assert!(!screen.contains("Review my changes"));
-            if width >= 40 {
-                assert!(
-                    screen.contains("Ctrl+Enter send · Ctrl+P commands"),
-                    "{width}x{height}"
-                );
+            if width >= 40 && height >= 8 {
                 assert!(screen.contains("runtime-model"), "{width}x{height}");
+                assert!(screen.contains("Ask"), "{width}x{height}");
+            }
+            if width >= 40 && height >= 14 {
+                assert!(screen.contains("latte-code"), "{width}x{height}");
+            }
+            if width >= 48 && height >= 14 {
                 assert!(screen.contains("~/projects/latte-code"), "{width}x{height}");
-                assert!(screen.contains("Ask mode"), "{width}x{height}");
             }
         }
     }
@@ -12219,13 +14379,10 @@ mod tests {
         assert!(!idle.contains("Fix a failing test"));
         assert!(!idle.contains("Explain this codebase"));
         assert!(!idle.contains("Review my changes"));
-        assert!(idle.contains("model:"));
         assert!(idle.contains("runtime-model"));
-        assert!(idle.contains("directory:"));
         assert!(idle.contains("~/projects/latte-code"));
-        assert!(idle.contains("permissions:"));
-        assert!(idle.contains("Ask mode"));
-        assert!(idle.contains("Ctrl+Enter send · Ctrl+P commands"));
+        assert!(idle.contains("Ask"));
+        assert!(idle.contains("^P"));
         assert!(!idle.contains("Transcript ·"));
         assert!(!idle.contains("Composer ·"));
 
@@ -12246,7 +14403,7 @@ mod tests {
             80,
             24,
         );
-        assert!(permission_screen.contains("Waiting for approval"));
+        assert!(permission_screen.contains("Approval"));
         assert!(permission_screen.contains("Permission required"));
         assert!(permission_screen.contains("Edit one file"));
         assert!(permission_screen.contains("Enter does nothing"));
@@ -12280,8 +14437,8 @@ mod tests {
             18,
         );
         assert!(complete_screen.contains("Latte Code"));
-        assert!(complete_screen.contains("·  Ready"));
-        assert!(complete_screen.contains("● Completed"));
+        assert!(!complete_screen.contains("● Ready"));
+        assert!(!complete_screen.contains("● Completed"));
         assert!(complete_screen.contains("Composer input handling fixed"));
         assert!(complete_screen.contains("Ready for follow-up"));
         assert!(!complete_screen.contains("Changed"));
@@ -12300,37 +14457,37 @@ mod tests {
     }
 
     #[test]
-    fn prototype_palette_uses_exact_rgb_roles() {
-        assert_eq!(TERMINAL, palette::CANVAS);
-        assert_eq!(TERMINAL_DEEP, palette::PANE);
-        assert_eq!(SURFACE, palette::COMPOSER);
-        assert_eq!(SURFACE_STRONG, palette::USER_CARD);
-        assert_eq!(LINE, palette::BORDER);
-        assert_eq!(LINE_SOFT, palette::HAIRLINE);
-        assert_eq!(TEXT, palette::TEXT);
-        assert_eq!(TEXT_SOFT, palette::TEXT_SOFT);
-        assert_eq!(MUTED, palette::MUTED);
-        assert_eq!(FAINT, palette::FAINT);
-        assert_eq!(LATTE, palette::LATTE);
-        assert_eq!(LATTE_BRIGHT, palette::LATTE_BRIGHT);
-        assert_eq!(GREEN, palette::SUCCESS);
-        assert_eq!(CYAN, palette::INFO);
-        assert_eq!(RED, palette::DANGER);
-        assert_eq!(AMBER, palette::WARNING);
-        assert_eq!(DIFF_ADD, palette::SUCCESS);
-        assert_eq!(DIFF_REMOVE, palette::DANGER);
+    fn theme_tokens_follow_host_adaptive_planes_and_decoupled_accents() {
+        let dark = Theme::dark_truecolor();
+        assert_eq!(TERMINAL, Color::Reset);
+        assert_ne!(TERMINAL_DEEP, Color::Reset);
+        assert_eq!(dark.plane.canvas, Color::Reset);
+        assert_eq!(dark.plane.recessed, Color::Reset);
+        assert_eq!(dark.plane.elevated, Color::Reset);
+        assert_eq!(dark.plane.soft, Color::Reset);
+        assert!(!dark.has_surface_fills());
+        assert_eq!(TEXT, dark.ink.primary);
+        assert_eq!(MUTED, dark.ink.muted);
+        assert_eq!(FAINT, dark.ink.faint);
+        assert_eq!(dark.accent.focus, Color::Rgb(0x7C, 0xA6, 0xF2));
+        assert_eq!(dark.syntax.inline_code, Color::Rgb(0x8A, 0xB8, 0xE6));
+        assert_ne!(dark.syntax.inline_code, dark.accent.focus);
+        assert_ne!(dark.accent.focus, dark.accent.caution);
+        assert_eq!(GREEN, dark.accent.positive);
+        assert_eq!(RED, dark.accent.danger);
+        assert_eq!(AMBER, dark.accent.caution);
     }
 
     #[test]
-    fn prototype_row_bands_and_insets_are_exact_at_all_three_tiers() {
+    fn row_bands_and_elastic_split_insets_are_exact_at_all_three_tiers() {
         let idle = idle_model();
-        // Wide viewports use the 2-pane Editorial Stage + right tabbed workspace pane;
-        // Medium and Narrow fall back to a focused single-column Editorial Stage.
-        for (width, height, center_w, right_w, header_h, composer_y, composer_h, idle_inset) in [
-            (160, 80, 125, 34, 20, 74, 6, 7),
-            (120, 40, 87, 32, 15, 34, 6, 7),
-            (100, 30, 100, 0, 15, 24, 6, 4),
-            (72, 24, 72, 0, 12, 18, 6, 2),
+        // Full terminal width (including >200 cols); >= 104 cols opens the 30% right rail (clamped 28..=42); < 104 auto-collapses.
+        for (width, height, center_w, right_w, header_h, composer_y, composer_h, inset) in [
+            (240, 80, 197, 42, 2, 76, 4, 3),
+            (160, 80, 117, 42, 2, 76, 4, 3),
+            (120, 40, 83, 36, 2, 36, 4, 3),
+            (100, 30, 100, 0, 2, 26, 4, 3),
+            (72, 24, 72, 0, 2, 20, 4, 2),
         ] {
             let layout = viewport_layout(Rect::new(0, 0, width, height), VisualState::Idle, &idle);
             assert_eq!(layout.right_pane.width, right_w, "{width}x{height}");
@@ -12351,14 +14508,14 @@ mod tests {
                 Rect::new(0, composer_y, center_w, composer_h),
                 "{width}x{height}"
             );
-            assert_eq!(layout.tier.idle_inset(), idle_inset);
+            assert_eq!(layout.transcript_inset, inset, "{width}x{height}");
         }
 
         let working = working_model();
         for (width, height, center_w, right_w, header_h, composer_y, composer_h, inset) in [
-            (120, 40, 87, 32, 2, 34, 6, 3),
-            (100, 30, 100, 0, 2, 24, 6, 3),
-            (72, 24, 72, 0, 2, 18, 6, 2),
+            (120, 40, 83, 36, 2, 36, 4, 3),
+            (100, 30, 100, 0, 2, 26, 4, 3),
+            (72, 24, 72, 0, 2, 20, 4, 2),
         ] {
             let layout = viewport_layout(
                 Rect::new(0, 0, width, height),
@@ -12383,56 +14540,56 @@ mod tests {
     }
 
     #[test]
-    fn test_backend_working_geometry_and_styles_match_the_prototype() {
+    fn test_backend_working_geometry_and_styles_follow_single_frame_law() {
         let model = working_model();
         let wide = rendered_buffer(&model, 120, 40);
-        // Wide 2-pane Editorial Stage: center [0..87), divider @ 87, right pane [88..120).
         let layout = viewport_layout(Rect::new(0, 0, 120, 40), VisualState::Active, &model);
+        let (_, prompt_y) =
+            find_text_row(&wide, "Fix the composer input path.").expect("user prompt row");
         let user_left = layout.center.x + layout.transcript_inset;
         let user_right = layout.center.right() - layout.transcript_inset - 1;
-        let user_top = layout.transcript.y + 2;
-        for y in user_top..user_top + 3 {
-            for x in user_left..=user_right {
-                assert_eq!(wide[(x, y)].bg, SURFACE_STRONG, "cell ({x},{y})");
-            }
-            assert_eq!(wide[(user_left, y)].symbol(), " ");
+        assert_eq!(wide[(user_left, prompt_y)].symbol(), "›");
+        assert_eq!(wide[(user_left, prompt_y)].fg, model.theme.accent.focus);
+        for x in user_left..=user_right {
+            assert_eq!(wide[(x, prompt_y)].bg, Color::Reset);
         }
-        let comp_left = layout.center.x + layout.composer_inset;
-        let comp_right = layout.center.right() - layout.composer_inset - 1;
-        assert_eq!(wide[(comp_left, layout.composer.y)].symbol(), "╭");
-        assert_eq!(wide[(comp_right, layout.composer.y)].symbol(), "╮");
-        assert_eq!(wide[(comp_left, layout.composer.y)].fg, palette::OAT_FOCUS);
+        let box_rect = composer_box_rect(layout);
+        assert_eq!(box_rect.height, 3);
+        assert_eq!(wide[(box_rect.x, box_rect.y)].symbol(), "╭");
+        assert_eq!(wide[(box_rect.right() - 1, box_rect.y)].symbol(), "╮");
         assert_eq!(
-            wide[(comp_left, layout.composer.bottom() - 1)].symbol(),
-            "╰"
+            wide[(box_rect.x, box_rect.y)].fg,
+            model.theme.focus_border()
         );
+        assert_eq!(wide[(box_rect.x, box_rect.y + 1)].bg, Color::Reset);
+        assert_eq!(wide[(box_rect.x, box_rect.bottom() - 1)].symbol(), "╰");
         assert_eq!(
-            wide[(comp_right, layout.composer.bottom() - 1)].symbol(),
+            wide[(box_rect.right() - 1, box_rect.bottom() - 1)].symbol(),
             "╯"
         );
+        // WhisperBar sits on the borderless row directly below Composer.
         assert_ne!(
-            wide[(comp_left + 2, layout.composer.bottom() - 2)].symbol(),
-            " "
+            wide[(box_rect.x, layout.composer.bottom() - 1)].symbol(),
+            "╰"
         );
 
         let medium = rendered_buffer(&model, 100, 30);
-        for y in 4..=6 {
-            for x in 3..=96 {
-                assert_eq!(medium[(x, y)].bg, SURFACE_STRONG, "cell ({x},{y})");
-            }
-        }
-        assert_eq!(medium[(3, 24)].symbol(), "╭");
-        assert_eq!(medium[(96, 24)].symbol(), "╮");
+        let med_box = composer_box_rect(viewport_layout(
+            Rect::new(0, 0, 100, 30),
+            VisualState::Active,
+            &model,
+        ));
+        assert_eq!(medium[(med_box.x, med_box.y)].symbol(), "╭");
+        assert_eq!(medium[(med_box.right() - 1, med_box.y)].symbol(), "╮");
 
         let narrow = rendered_buffer(&model, 72, 24);
-        assert_eq!(narrow[(2, 18)].symbol(), "╭");
-        assert_eq!(narrow[(69, 18)].symbol(), "╮");
-        assert_ne!(narrow[(2, 22)].symbol(), " ");
-        assert_ne!(narrow[(2, 23)].symbol(), " ");
-        for y in 2..18 {
-            assert_eq!(narrow[(0, y)].symbol(), " ");
-            assert_eq!(narrow[(1, y)].symbol(), " ");
-        }
+        let nar_box = composer_box_rect(viewport_layout(
+            Rect::new(0, 0, 72, 24),
+            VisualState::Active,
+            &model,
+        ));
+        assert_eq!(narrow[(nar_box.x, nar_box.y)].symbol(), "╭");
+        assert_eq!(narrow[(nar_box.right() - 1, nar_box.y)].symbol(), "╮");
     }
 
     #[test]
@@ -12469,188 +14626,68 @@ mod tests {
     }
 
     #[test]
-    fn idle_brand_environment_and_minimal_content_reflow_with_authoritative_values() {
+    fn idle_brand_empty_state_follows_single_frame_law_without_boxed_cards() {
         let model = idle_model();
         for (width, height) in [(160, 80), (120, 40), (100, 30), (72, 24)] {
             let layout = viewport_layout(Rect::new(0, 0, width, height), VisualState::Idle, &model);
             let buffer = rendered_buffer(&model, width, height);
-            let center_tier = ViewportTier::for_width(layout.center.width);
-            let inset = bounded_inset(layout.center.width, center_tier.idle_inset());
-            let divider_y = layout.header.bottom() - 1;
-            assert_eq!(
-                buffer[(layout.center.x + inset, divider_y)].symbol(),
-                "─",
-                "{width}x{height}"
+            let box_rect = composer_box_rect(layout);
+            // Single-Frame Law: no square-corner `┌─┐` environment box anywhere at rest.
+            assert!(
+                find_symbol(&buffer, "┌").is_none(),
+                "no legacy boxed card at {width}x{height}"
             );
             assert_eq!(
-                buffer[(layout.center.x + inset, divider_y)].fg,
-                LINE_SOFT,
-                "{width}x{height}"
-            );
-            let (card_x, card_y) = find_symbol(&buffer, "┌").expect("environment card");
-            assert_eq!(buffer[(card_x, card_y)].fg, LINE, "{width}x{height}");
-            assert_eq!(
-                buffer[(card_x, card_y)].bg,
-                TERMINAL_DEEP,
-                "{width}x{height}"
-            );
-            assert_eq!(
-                buffer[(layout.center.x + layout.composer_inset, layout.composer.y)].symbol(),
+                buffer[(box_rect.x, box_rect.y)].symbol(),
                 "╭",
                 "{width}x{height}"
             );
             assert_eq!(
-                buffer[(layout.center.x + layout.composer_inset, layout.composer.y)].fg,
-                palette::OAT_FOCUS,
+                buffer[(box_rect.x, box_rect.y)].fg,
+                model.theme.focus_border(),
                 "{width}x{height}"
             );
             let screen = buffer_text(&buffer);
+            assert!(screen.contains("Latte Code"), "{width}x{height}");
+            assert!(screen.contains("~/projects/latte-code"), "{width}x{height}");
+            assert!(screen.contains("^P"), "{width}x{height}");
             assert!(!screen.contains("Scoped repository changes, with evidence."));
             assert!(!screen.contains("Fix a failing test"));
-            assert!(!screen.contains("Explain this codebase"));
-            assert!(!screen.contains("Review my changes"));
-            assert!(screen.contains("Ctrl+Enter send · Ctrl+P commands"));
         }
         let expanded = rendered_buffer(&model, 160, 80);
-        let (tip_x, tip_y) = find_text_row(&expanded, "Tip:").expect("tip");
-        assert_eq!(tip_x, 7);
-        assert!(tip_y >= 19);
         let screen = buffer_text(&expanded);
-        assert!(screen.contains("Build · runtime-model · Ask"));
+        assert!(screen.contains("Ask · runtime-model"));
         assert!(!screen.contains("xhigh"));
         assert!(!screen.contains("cost"));
-        assert!(!screen.contains("branch"));
         assert!(!screen.contains("credential"));
     }
 
     #[test]
-    fn idle_expanded_brand_cup_silhouette_is_complete() {
+    fn idle_brand_cup_mark_renders_cleanly_on_roomy_and_compact_viewports() {
         let mut model = idle_model();
         model.right_pane_open = false;
-        // With right pane closed at 160x80, center is 160x80 (IdleComposition::Expanded).
-        let expanded = rendered_buffer(&model, 160, 80);
-        let base_x = 7;
-        let base_y = 5;
-        for (x, y) in [
-            (base_x + 1, base_y),
-            (base_x + 3, base_y),
-            (base_x + 5, base_y),
-        ] {
-            assert_mark_cell(&expanded, x, y, "╱");
+        for (width, height) in [(160, 80), (120, 40), (100, 30), (72, 24)] {
+            let screen = rendered(&model, width, height);
+            assert!(
+                screen.contains("╱ ╱ ╱"),
+                "cup steam missing at {width}x{height}"
+            );
+            assert!(
+                screen.contains("╭────╮"),
+                "cup rim missing at {width}x{height}"
+            );
+            assert!(
+                screen.contains("│    ├╮"),
+                "cup handle missing at {width}x{height}"
+            );
+            assert!(
+                screen.contains("╰────╯╯"),
+                "cup base missing at {width}x{height}"
+            );
         }
-        assert_mark_cell(&expanded, base_x, base_y + 1, "╭");
-        for x in base_x + 1..=base_x + 4 {
-            assert_mark_cell(&expanded, x, base_y + 1, "─");
-        }
-        assert_mark_cell(&expanded, base_x + 5, base_y + 1, "╮");
-        assert_mark_cell(&expanded, base_x, base_y + 2, "│");
-        assert_mark_cell(&expanded, base_x + 5, base_y + 2, "├");
-        assert_mark_cell(&expanded, base_x + 6, base_y + 2, "╮");
-        assert_mark_cell(&expanded, base_x, base_y + 3, "╰");
-        for x in base_x + 1..=base_x + 4 {
-            assert_mark_cell(&expanded, x, base_y + 3, "─");
-        }
-        assert_mark_cell(&expanded, base_x + 5, base_y + 3, "╯");
-        assert_mark_cell(&expanded, base_x + 6, base_y + 3, "╯");
-    }
-
-    #[test]
-    fn idle_wide_brand_cup_silhouette_is_complete() {
-        let mut model = idle_model();
-        model.right_pane_open = false;
-        // With right pane closed at 120x40, center is 120x40 (IdleComposition::Wide).
-        let wide = rendered_buffer(&model, 120, 40);
-        let base_x = 7;
-        let base_y = 3;
-        for (x, y) in [
-            (base_x + 1, base_y),
-            (base_x + 3, base_y),
-            (base_x + 5, base_y),
-        ] {
-            assert_mark_cell(&wide, x, y, "╱");
-        }
-        assert_mark_cell(&wide, base_x, base_y + 1, "╭");
-        for x in base_x + 1..=base_x + 4 {
-            assert_mark_cell(&wide, x, base_y + 1, "─");
-        }
-        assert_mark_cell(&wide, base_x + 5, base_y + 1, "╮");
-        assert_mark_cell(&wide, base_x, base_y + 2, "│");
-        assert_mark_cell(&wide, base_x + 5, base_y + 2, "├");
-        assert_mark_cell(&wide, base_x + 6, base_y + 2, "╮");
-        assert_mark_cell(&wide, base_x, base_y + 3, "╰");
-        for x in base_x + 1..=base_x + 4 {
-            assert_mark_cell(&wide, x, base_y + 3, "─");
-        }
-        assert_mark_cell(&wide, base_x + 5, base_y + 3, "╯");
-        assert_mark_cell(&wide, base_x + 6, base_y + 3, "╯");
-    }
-
-    #[test]
-    fn idle_stacked_and_compact_brand_cups_remain_complete() {
-        let model = idle_model();
-        let stacked = rendered_buffer(&model, 100, 30);
-        for (x, y) in [(5, 1), (7, 1), (9, 1)] {
-            assert_mark_cell(&stacked, x, y, "╱");
-        }
-        assert_mark_cell(&stacked, 4, 2, "╭");
-        for x in 5..=8 {
-            assert_mark_cell(&stacked, x, 2, "─");
-        }
-        assert_mark_cell(&stacked, 9, 2, "╮");
-        assert_mark_cell(&stacked, 4, 3, "│");
-        assert_mark_cell(&stacked, 9, 3, "├");
-        assert_mark_cell(&stacked, 10, 3, "╮");
-        assert_mark_cell(&stacked, 4, 4, "╰");
-        for x in 5..=8 {
-            assert_mark_cell(&stacked, x, 4, "─");
-        }
-        assert_mark_cell(&stacked, 9, 4, "╯");
-        assert_mark_cell(&stacked, 10, 4, "╯");
-
-        let compact = rendered_buffer(&model, 72, 24);
-        assert_mark_cell(&compact, 3, 1, "╱");
-        assert_mark_cell(&compact, 5, 1, "╱");
-        assert_mark_cell(&compact, 7, 1, "╱");
-        assert_mark_cell(&compact, 2, 2, "╭");
-        for x in 3..=6 {
-            assert_mark_cell(&compact, x, 2, "─");
-        }
-        assert_mark_cell(&compact, 7, 2, "╮");
-        assert_mark_cell(&compact, 2, 3, "│");
-        assert_mark_cell(&compact, 7, 3, "├");
-        assert_mark_cell(&compact, 8, 3, "╮");
-        assert_mark_cell(&compact, 2, 4, "╰");
-        for x in 3..=6 {
-            assert_mark_cell(&compact, x, 4, "─");
-        }
-        assert_mark_cell(&compact, 7, 4, "╯");
-        assert_mark_cell(&compact, 8, 4, "╯");
-
-        let very_narrow = rendered_buffer(&model, 48, 24);
-        assert_mark_cell(&very_narrow, 3, 1, "╱");
-        assert_mark_cell(&very_narrow, 5, 1, "╱");
-        assert_eq!(very_narrow[(7, 1)].symbol(), " ");
-        assert_mark_cell(&very_narrow, 2, 2, "╭");
-        for x in 3..=5 {
-            assert_mark_cell(&very_narrow, x, 2, "─");
-        }
-        assert_mark_cell(&very_narrow, 6, 2, "╮");
-        assert_mark_cell(&very_narrow, 2, 3, "│");
-        assert_mark_cell(&very_narrow, 6, 3, "├");
-        assert_mark_cell(&very_narrow, 7, 3, "╮");
-        assert_mark_cell(&very_narrow, 2, 4, "╰");
-        for x in 3..=5 {
-            assert_mark_cell(&very_narrow, x, 4, "─");
-        }
-        assert_mark_cell(&very_narrow, 6, 4, "╯");
-        assert_mark_cell(&very_narrow, 7, 4, "╯");
-        let (very_narrow_title_x, _) =
-            find_text_row(&very_narrow, "Latte Code").expect("very narrow brand title");
-        assert_eq!(very_narrow_title_x, 10);
-
-        let constrained = rendered(&model, 40, 16);
-        assert!(constrained.contains("● Latte Code"));
-        assert!(!constrained.contains(" ╱ ╱ ╱"));
+        let constrained = rendered(&model, 40, 10);
+        assert!(constrained.contains("Latte Code"));
+        assert!(!constrained.contains("╱ ╱ ╱"));
     }
 
     #[test]
@@ -12665,37 +14702,28 @@ mod tests {
             description: "Edit src/lib.rs".into(),
             expected_turn_revision: 2,
         });
-        let permission_buffer = rendered_buffer(
-            &SessionUiModel {
-                sessions: vec![permission],
-                ..Default::default()
-            },
-            120,
-            40,
-        );
-        let (permission_x, permission_y) =
-            find_symbol(&permission_buffer, "┌").expect("permission card");
+        let perm_model = SessionUiModel {
+            sessions: vec![permission],
+            ..Default::default()
+        };
+        let permission_buffer = rendered_buffer(&perm_model, 120, 40);
         let perm_layout = viewport_layout(
             Rect::new(0, 0, 120, 40),
             VisualState::Permission,
-            &SessionUiModel::default(),
+            &perm_model,
         );
-        let perm_card_w = perm_layout
-            .center
-            .width
-            .saturating_sub(perm_layout.transcript_inset * 2)
-            .saturating_sub(2)
-            .clamp(20, 76);
+        let perm_box = composer_box_rect(perm_layout);
+        // SafetyTray replaces Composer in-place with exact Composer width and Amber border.
+        let tray_bottom_y = perm_box.bottom() - 1;
+        assert_eq!(permission_buffer[(perm_box.x, tray_bottom_y)].symbol(), "╰");
         assert_eq!(
-            permission_x,
-            perm_layout.center.x + perm_layout.transcript_inset + 1
+            permission_buffer[(perm_box.right() - 1, tray_bottom_y)].symbol(),
+            "╯"
         );
         assert_eq!(
-            permission_buffer[(permission_x + perm_card_w - 1, permission_y)].symbol(),
-            "┐"
+            permission_buffer[(perm_box.x, tray_bottom_y)].fg,
+            perm_model.theme.accent.caution
         );
-        assert_eq!(permission_buffer[(permission_x, permission_y)].fg, AMBER);
-        assert_eq!(permission_buffer[(permission_x, permission_y)].bg, SURFACE);
 
         let effect_id = "effect-authoritative-7";
         let mut reconciliation = snapshot(SessionLifecycle::ReconciliationRequired);
@@ -12707,23 +14735,18 @@ mod tests {
             "effect outcome unknown",
             Some(serde_json::json!({"effect_id": effect_id, "status": "unknown"})),
         ));
-        let reconciliation_buffer = rendered_buffer(
-            &SessionUiModel {
-                sessions: vec![reconciliation],
-                ..Default::default()
-            },
-            120,
-            40,
-        );
-        let (reconciliation_x, reconciliation_y) =
-            find_symbol(&reconciliation_buffer, "┌").expect("reconciliation card");
+        let recon_model = SessionUiModel {
+            sessions: vec![reconciliation],
+            ..Default::default()
+        };
+        let reconciliation_buffer = rendered_buffer(&recon_model, 120, 40);
         assert_eq!(
-            reconciliation_x,
-            perm_layout.center.x + perm_layout.transcript_inset + 1
+            reconciliation_buffer[(perm_box.x, tray_bottom_y)].symbol(),
+            "╰"
         );
         assert_eq!(
-            reconciliation_buffer[(reconciliation_x + perm_card_w - 1, reconciliation_y)].symbol(),
-            "┐"
+            reconciliation_buffer[(perm_box.right() - 1, tray_bottom_y)].symbol(),
+            "╯"
         );
 
         let mut complete = snapshot(SessionLifecycle::Ready);
@@ -12753,15 +14776,15 @@ mod tests {
             120,
             40,
         );
-        let (_, completed_y) = find_text_row(&complete_buffer, "Completed").expect("completed");
         let (prose_x, prose_y) =
             find_text_row(&complete_buffer, "The change is complete.").expect("completion prose");
-        assert!(prose_y > completed_y);
+        let (_, whisper_y) =
+            find_text_row(&complete_buffer, "Ready for follow-up").expect("whisper");
+        assert!(prose_y < whisper_y);
         assert_eq!(complete_buffer[(prose_x, prose_y)].fg, TEXT);
-        assert_eq!(complete_buffer[(prose_x, prose_y)].bg, TERMINAL);
+        assert_eq!(complete_buffer[(prose_x, prose_y)].bg, Color::Reset);
         let complete_screen = buffer_text(&complete_buffer);
-        assert!(!complete_screen.contains("Changed"));
-        assert!(!complete_screen.contains("Verified"));
+        assert!(!complete_screen.contains("● Completed"));
     }
 
     #[test]
@@ -12771,14 +14794,12 @@ mod tests {
         assert!(working.contains("Query: reduce_key"));
 
         let permission = rendered(&permission_model(), 120, 40);
-        assert!(permission.contains("Operation  Edit file"));
-        assert!(permission.contains("Target     src/lib.rs"));
-        assert!(permission.contains("Scope      Edit src/lib.rs"));
+        assert!(permission.contains("Edit file · src/lib.rs"));
+        assert!(permission.contains("Edit src/lib.rs"));
 
         let complete = rendered(&complete_model(), 120, 40);
-        assert!(complete.contains("CHANGED"));
+        assert!(complete.contains("Changed"));
         assert!(complete.contains("crates/latte-tui/src/session.rs"));
-        assert!(complete.contains("VERIFIED"));
         assert!(complete.contains("cargo test -p latte-tui"));
         assert!(complete.contains("all focused tests passed"));
     }
@@ -12821,139 +14842,91 @@ mod tests {
 
                 let buffer = rendered_buffer(&model, width, height);
                 let screen = buffer_text(&buffer);
-                assert!(
-                    screen.contains("~/projects/latte-code"),
-                    "{name} {width}x{height}"
-                );
-                let center_tier = ViewportTier::for_width(layout.center.width);
-                let header_inset = if state == VisualState::Idle {
-                    bounded_inset(layout.center.width, center_tier.idle_inset())
-                } else {
-                    layout.transcript_inset
-                };
-                let header_rule_y = layout.header.bottom() - 1;
-                assert_eq!(
-                    buffer[(layout.center.x + header_inset, header_rule_y)].symbol(),
-                    "─",
-                    "{name} {width}x{height}"
-                );
-                assert_eq!(
-                    buffer[(layout.center.x + header_inset, header_rule_y)].fg,
-                    LINE_SOFT,
-                    "{name} {width}x{height}"
-                );
+                assert!(screen.contains("latte-code"), "{name} {width}x{height}");
 
-                let composer_left = layout.center.x + layout.composer_inset;
-                let composer_right = layout.center.right() - layout.composer_inset - 1;
-                let expected_border =
-                    if matches!(state, VisualState::Permission | VisualState::Reconciliation) {
-                        AMBER
-                    } else {
-                        palette::OAT_FOCUS
-                    };
-                assert_eq!(
-                    buffer[(composer_left, layout.composer.y)].symbol(),
-                    "╭",
-                    "{name} {width}x{height}"
-                );
-                assert_eq!(
-                    buffer[(composer_left, layout.composer.y)].fg,
-                    expected_border,
-                    "{name} {width}x{height}"
-                );
-                assert_eq!(
-                    buffer[(composer_right, layout.composer.y)].symbol(),
-                    "╮",
-                    "{name} {width}x{height}"
-                );
-                let bottom_border_y = if center_tier == ViewportTier::Narrow
-                    && !matches!(state, VisualState::Permission | VisualState::Reconciliation)
-                {
-                    height - 3
-                } else if matches!(state, VisualState::Permission | VisualState::Reconciliation) {
-                    height - 2
+                let box_rect = composer_box_rect(layout);
+                if matches!(state, VisualState::Permission | VisualState::Reconciliation) {
+                    let tray_bottom = box_rect.bottom() - 1;
+                    let tray_top = (1..=tray_bottom)
+                        .rev()
+                        .find(|&y| buffer[(box_rect.x, y)].symbol() == "╭")
+                        .expect("in-place SafetyTray top corner");
+                    assert_eq!(
+                        buffer[(box_rect.x, tray_top)].fg,
+                        model.theme.accent.caution,
+                        "{name} {width}x{height}"
+                    );
+                    assert_eq!(
+                        buffer[(box_rect.right() - 1, tray_top)].symbol(),
+                        "╮",
+                        "{name} {width}x{height}"
+                    );
+                    assert_eq!(
+                        buffer[(box_rect.x, tray_bottom)].symbol(),
+                        "╰",
+                        "{name} {width}x{height}"
+                    );
+                    assert_eq!(
+                        buffer[(box_rect.x, tray_bottom)].fg,
+                        model.theme.accent.caution,
+                        "{name} {width}x{height}"
+                    );
+                    assert_eq!(
+                        buffer[(box_rect.right() - 1, tray_bottom)].symbol(),
+                        "╯",
+                        "{name} {width}x{height}"
+                    );
                 } else {
-                    height - 1
-                };
-                assert_eq!(
-                    buffer[(composer_left, bottom_border_y)].symbol(),
-                    "╰",
-                    "{name} {width}x{height}"
-                );
-                assert_eq!(
-                    buffer[(composer_left, bottom_border_y)].fg,
-                    expected_border,
-                    "{name} {width}x{height}"
-                );
+                    assert_eq!(
+                        buffer[(box_rect.x, box_rect.y)].symbol(),
+                        "╭",
+                        "{name} {width}x{height}"
+                    );
+                    assert_eq!(
+                        buffer[(box_rect.x, box_rect.y)].fg,
+                        model.theme.focus_border(),
+                        "{name} {width}x{height}"
+                    );
+                    assert_eq!(
+                        buffer[(box_rect.right() - 1, box_rect.y)].symbol(),
+                        "╮",
+                        "{name} {width}x{height}"
+                    );
+                    assert_eq!(
+                        buffer[(box_rect.x, box_rect.bottom() - 1)].symbol(),
+                        "╰",
+                        "{name} {width}x{height}"
+                    );
+                    assert_eq!(
+                        buffer[(box_rect.x, box_rect.bottom() - 1)].fg,
+                        model.theme.focus_border(),
+                        "{name} {width}x{height}"
+                    );
+                }
 
                 match state {
                     VisualState::Idle => {
                         assert!(screen.contains("Latte Code"), "{name} {width}x{height}");
                         assert!(!screen.contains("Connected"), "{name} {width}x{height}");
-                        assert!(screen.contains("directory:"), "{name} {width}x{height}");
-                        assert!(screen.contains("permissions:"), "{name} {width}x{height}");
-                        assert!(
-                            screen.contains("Ctrl+Enter send · Ctrl+P commands"),
-                            "{name} {width}x{height}"
-                        );
-                        assert!(!screen.contains("Scoped repository changes, with evidence."));
-                        assert!(!screen.contains("Fix a failing test"));
-                        assert!(!screen.contains("Explain this codebase"));
-                        assert!(!screen.contains("Review my changes"));
+                        assert!(screen.contains("^P"), "{name} {width}x{height}");
                     }
                     VisualState::Active => {
+                        let (_, prompt_y) = find_text_row(&buffer, "Fix the composer input path.")
+                            .expect("user prompt");
                         let transcript_left = layout.center.x + layout.transcript_inset;
-                        let transcript_right = layout.center.right() - layout.transcript_inset;
-                        let user_y = layout.transcript.y + 2;
-                        for y in user_y..user_y + 3 {
-                            for x in transcript_left..transcript_right {
-                                assert_eq!(buffer[(x, y)].bg, SURFACE_STRONG, "{name} ({x},{y})");
-                            }
-                            assert_eq!(buffer[(transcript_left, y)].symbol(), " ", "{name}");
-                        }
-                    }
-                    VisualState::Permission | VisualState::Reconciliation => {
-                        let transcript_left = layout.center.x + layout.transcript_inset;
-                        let card_x = transcript_left + 1;
-                        let card_height = if state == VisualState::Permission {
-                            8
-                        } else {
-                            7
-                        };
-                        let card_y = layout
-                            .transcript
-                            .bottom()
-                            .saturating_sub(card_height)
-                            .saturating_sub(1);
-                        let card_width = layout
-                            .center
-                            .width
-                            .saturating_sub(layout.transcript_inset * 2)
-                            .saturating_sub(2)
-                            .clamp(20, 76);
-                        assert_eq!(buffer[(card_x, card_y)].symbol(), "┌", "{name}");
-                        assert_eq!(buffer[(card_x, card_y)].fg, AMBER, "{name}");
-                        assert_eq!(buffer[(card_x, card_y)].bg, SURFACE, "{name}");
                         assert_eq!(
-                            buffer[(card_x + card_width - 1, card_y)].symbol(),
-                            "┐",
-                            "{name}"
-                        );
-                        assert!(
-                            card_x + card_width <= layout.center.right() - layout.transcript_inset,
+                            buffer[(transcript_left, prompt_y)].bg,
+                            model.theme.plane.soft,
                             "{name}"
                         );
                     }
+                    VisualState::Permission | VisualState::Reconciliation => {}
                     VisualState::Complete => {
-                        let (heading_x, heading_y) =
-                            find_text_row(&buffer, "Completed").expect("completed heading");
-                        assert_eq!(buffer[(heading_x, heading_y)].fg, TEXT, "{name}");
                         let (prose_x, prose_y) =
                             find_text_row(&buffer, "The requested repository change")
                                 .expect("completion prose");
-                        assert!(prose_y > heading_y, "{name}");
                         assert_eq!(buffer[(prose_x, prose_y)].fg, TEXT, "{name}");
-                        assert_eq!(buffer[(prose_x, prose_y)].bg, TERMINAL, "{name}");
+                        assert_eq!(buffer[(prose_x, prose_y)].bg, Color::Reset, "{name}");
                     }
                 }
             }
@@ -12973,32 +14946,17 @@ mod tests {
                     width,
                     height,
                 );
-                let (card_x, card_y) =
-                    find_symbol(&before, "┌").expect("blocking card before scroll");
-                let (after_x, after_y) =
-                    find_symbol(&after, "┌").expect("blocking card after scroll");
                 let state = visual_state(&model);
                 let layout = viewport_layout(Rect::new(0, 0, width, height), state, &model);
-                let card_right = card_x
-                    + layout
-                        .center
-                        .width
-                        .saturating_sub(layout.transcript_inset * 2)
-                        .saturating_sub(2)
-                        .clamp(20, 76)
-                    - 1;
-                assert_eq!((after_x, after_y), (card_x, card_y));
-                assert_eq!(before[(card_x, card_y)].symbol(), "┌");
-                assert_eq!(after[(card_x, card_y)].symbol(), "┌");
-                assert_eq!(after[(card_right, card_y)].symbol(), "┐");
-                let card_height = if state == VisualState::Permission {
-                    8
-                } else {
-                    7
-                };
-                for y in card_y..card_y + card_height {
-                    for x in card_x..=card_right {
-                        assert_eq!(before[(x, y)], after[(x, y)], "card ({x},{y})");
+                let box_rect = composer_box_rect(layout);
+                let tray_bottom = box_rect.bottom() - 1;
+                let tray_top = (1..=tray_bottom)
+                    .rev()
+                    .find(|&y| before[(box_rect.x, y)].symbol() == "╭")
+                    .expect("SafetyTray top corner");
+                for y in tray_top..=tray_bottom {
+                    for x in box_rect.x..box_rect.right() {
+                        assert_eq!(before[(x, y)], after[(x, y)], "tray ({x},{y})");
                     }
                 }
                 for y in layout.header.y..layout.header.bottom() {
@@ -13016,65 +14974,48 @@ mod tests {
     }
 
     #[test]
-    fn rendered_status_roles_use_only_the_prototype_rgb_palette() {
-        for (lifecycle, expected) in [
-            (SessionLifecycle::Ready, GREEN),
-            (SessionLifecycle::Running, CYAN),
-            (SessionLifecycle::WaitingPermission, AMBER),
-            (SessionLifecycle::WaitingInput, AMBER),
-            (SessionLifecycle::Interrupted, AMBER),
-            (SessionLifecycle::Failed, RED),
-            (SessionLifecycle::ReconciliationRequired, AMBER),
+    fn rendered_status_signals_and_step_rows_enforce_visual_silence() {
+        let dark = Theme::dark_truecolor();
+        // Ready lifecycle enforces visual silence in HeaderBar (no `● Ready` noise).
+        let ready_screen = rendered(&lifecycle_model(SessionLifecycle::Ready), 120, 40);
+        assert!(!ready_screen.contains("● Ready"));
+
+        for (lifecycle, token) in [
+            (SessionLifecycle::Running, "••• Running"),
+            (SessionLifecycle::WaitingPermission, "Approval"),
+            (SessionLifecycle::WaitingInput, "⏸ Input"),
+            (SessionLifecycle::Interrupted, "Interrupted"),
+            (SessionLifecycle::Failed, "✕ Failed"),
+            (SessionLifecycle::ReconciliationRequired, "Reconcile"),
         ] {
-            let model = lifecycle_model(lifecycle);
-            let buffer = rendered_buffer(&model, 120, 40);
-            assert_eq!(buffer[(3, 0)].symbol(), "●");
-            assert_eq!(buffer[(3, 0)].fg, expected, "{lifecycle:?}");
+            let screen = rendered(&lifecycle_model(lifecycle), 120, 40);
+            assert!(
+                screen.contains(token),
+                "missing {token} for {lifecycle:?}:\n{screen}"
+            );
         }
 
-        for (status, expected) in [
-            (SessionTurnStatus::Queued, CYAN),
-            (SessionTurnStatus::Running, CYAN),
-            (SessionTurnStatus::Cancelling, CYAN),
-            (SessionTurnStatus::WaitingPermission, AMBER),
-            (SessionTurnStatus::WaitingInput, AMBER),
-            (SessionTurnStatus::Interrupted, AMBER),
-            (SessionTurnStatus::Failed, RED),
-            (SessionTurnStatus::Completed, GREEN),
+        // Normal completed/recorded tool steps omit `✓` checkmarks; running/waiting/failed carry semantic glyphs.
+        for (state, expected_lead, expected_fg) in [
+            (ActivityState::Recorded, "·", dark.ink.faint),
+            (ActivityState::Running, ">", dark.accent.positive),
+            (ActivityState::Waiting, "⏸", dark.accent.caution),
+            (ActivityState::Succeeded, "·", dark.ink.faint),
+            (ActivityState::Failed, "✕", dark.accent.danger),
         ] {
-            let model = run_status_model(status);
-            let buffer = rendered_buffer(&model, 120, 40);
-            let (x, y) = (2..buffer.area.height)
-                .find_map(|row| {
-                    (0..86)
-                        .find_map(|col| (buffer[(col, row)].symbol() == "●").then_some((col, row)))
-                })
-                .expect("phase status dot in editorial stage");
-            assert_eq!(buffer[(x, y)].fg, expected, "{status:?}");
-        }
-
-        for (state, symbol, expected) in [
-            (ActivityState::Recorded, "·", MUTED),
-            (ActivityState::Running, "◌", CYAN),
-            (ActivityState::Waiting, "!", AMBER),
-            (ActivityState::Succeeded, "✓", GREEN),
-            (ActivityState::Failed, "×", RED),
-        ] {
-            assert_eq!(activity_style(state), (symbol, expected));
-        }
-        for (model, symbol, expected) in [
-            (activity_model(ActivityState::Recorded), "·", MUTED),
-            (activity_model(ActivityState::Running), "◌", CYAN),
-            (activity_model(ActivityState::Waiting), "!", AMBER),
-            (activity_model(ActivityState::Succeeded), "✓", GREEN),
-            (activity_model(ActivityState::Failed), "×", RED),
-        ] {
+            let mut model = activity_model(state);
+            model.tools_expanded = true;
             let buffer = rendered_buffer(&model, 120, 40);
             let (name_x, y) =
-                find_text_row(&buffer, "Inspect  Inspect the repository").expect("activity row");
-            let x = name_x.saturating_sub(2);
-            assert_eq!(buffer[(x, y)].symbol(), symbol);
-            assert_eq!(buffer[(x, y)].fg, expected, "{symbol}");
+                find_text_row(&buffer, "Inspect Inspect the repository").expect("activity row");
+            if matches!(state, ActivityState::Succeeded | ActivityState::Recorded) {
+                let row_str: String = (0..name_x).map(|col| buffer[(col, y)].symbol()).collect();
+                assert!(!row_str.contains('✓'), "completed tool step must omit ✓");
+            }
+            let lead_x = (0..name_x)
+                .find(|&col| buffer[(col, y)].symbol() == expected_lead)
+                .unwrap_or_else(|| panic!("expected lead {expected_lead} for {state:?}"));
+            assert_eq!(buffer[(lead_x, y)].fg, expected_fg, "{state:?}");
         }
     }
 
@@ -13379,7 +15320,7 @@ mod tests {
         assert!(model.selected_session().is_none());
         assert!(model.authority_enabled());
 
-        assert_eq!(app_rect(Rect::new(10, 2, 240, 5)), Rect::new(30, 2, 200, 5));
+        assert_eq!(app_rect(Rect::new(10, 2, 240, 5)), Rect::new(10, 2, 240, 5));
         assert_eq!(bounded_inset(0, 9), 0);
         assert_eq!(bounded_inset(5, 9), 2);
         for (width, tier) in [
@@ -13388,34 +15329,8 @@ mod tests {
             (20, ViewportTier::Narrow),
         ] {
             assert_eq!(ViewportTier::for_width(width), tier);
-            assert!(tier.compact_inset() > 0);
-            assert!(tier.idle_inset() > 0);
+            assert!(tier.stage_inset() > 0);
             assert!(tier.idle_composer_inset() > 0);
-        }
-        for (area, tier, expected) in [
-            (
-                Rect::new(0, 0, 120, 52),
-                ViewportTier::Wide,
-                IdleComposition::Expanded,
-            ),
-            (
-                Rect::new(0, 0, 120, 20),
-                ViewportTier::Wide,
-                IdleComposition::Wide,
-            ),
-            (
-                Rect::new(0, 0, 80, 20),
-                ViewportTier::Medium,
-                IdleComposition::Stacked,
-            ),
-            (
-                Rect::new(0, 0, 20, 20),
-                ViewportTier::Narrow,
-                IdleComposition::Compact,
-            ),
-        ] {
-            assert_eq!(IdleComposition::for_area(area, tier), expected);
-            assert!(expected.header_height() > 0);
         }
         for state in [
             VisualState::Idle,
@@ -13466,7 +15381,6 @@ mod tests {
             (SessionTurnStatus::Completed, "Completed"),
         ] {
             assert_eq!(turn_status_label(status), label);
-            let _ = turn_status_color(status);
         }
         for lifecycle in [
             SessionLifecycle::Ready,
@@ -13479,15 +15393,6 @@ mod tests {
         ] {
             assert!(!lifecycle_label(lifecycle).is_empty());
             let _ = lifecycle_color(lifecycle);
-        }
-        for state in [
-            ActivityState::Recorded,
-            ActivityState::Running,
-            ActivityState::Waiting,
-            ActivityState::Succeeded,
-            ActivityState::Failed,
-        ] {
-            assert!(!activity_style(state).0.is_empty());
         }
         for connection in [
             ConnectionState::Connected,
@@ -13638,6 +15543,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn standalone_transcript_rendering_distinguishes_roles_evidence_and_connection_state() {
         let lines_text = |lines: &[Line<'static>]| {
             lines.iter().fold(String::new(), |mut text, line| {
@@ -13649,6 +15555,7 @@ mod tests {
             })
         };
 
+        let theme = Theme::dark_truecolor();
         let mut lines = Vec::new();
         render_message_lines(
             &mut lines,
@@ -13656,6 +15563,7 @@ mod tests {
             "completed response wraps",
             None,
             12,
+            &theme,
         );
         let completion = lines_text(&lines);
         assert!(completion.contains("completed"));
@@ -13663,14 +15571,14 @@ mod tests {
 
         lines.clear();
         for (kind, expected) in [
-            (TranscriptKind::Permission, "! Permission · "),
+            (TranscriptKind::Permission, "⏸ Permission · "),
             (TranscriptKind::Input, "? Input · "),
             (TranscriptKind::System, "· "),
             (TranscriptKind::ToolCall, "· "),
             (TranscriptKind::ToolResult, "· "),
         ] {
-            render_message_lines(&mut lines, kind, "detail", None, 40);
-            assert!(lines_text(&lines).contains(expected));
+            render_message_lines(&mut lines, kind, "detail", None, 40, &theme);
+            assert!(lines_text(&lines).contains(expected), "{kind:?}");
             lines.clear();
         }
 
@@ -13679,7 +15587,7 @@ mod tests {
             files_changed: vec![],
             evidence: vec![],
         };
-        render_completion_lines(&mut lines, "done", Some(&empty_handoff), 40);
+        render_completion_lines(&mut lines, "done", Some(&empty_handoff), 40, &theme);
         assert!(!lines_text(&lines).contains("VERIFIED"));
         lines.clear();
         let nonpassing_handoff = latte_core::Handoff {
@@ -13703,9 +15611,10 @@ mod tests {
             "not yet verified",
             Some(&nonpassing_handoff),
             40,
+            &theme,
         );
         let evidence = lines_text(&lines);
-        assert!(evidence.contains("× cargo test"));
+        assert!(evidence.contains("✕ cargo test"));
         assert!(evidence.contains("· cargo clippy · blocked"));
 
         lines.clear();
@@ -13714,6 +15623,7 @@ mod tests {
             &mut lines,
             &SessionTransientProgress::ProviderAttempt { turn_id, number: 2 },
             80,
+            &theme,
         );
         assert!(lines_text(&lines).contains("provider attempt 2"));
         assert_eq!(surface_line("x", 4, TERMINAL, None).spans[0].content, " ");
@@ -13929,35 +15839,6 @@ mod tests {
     fn lifecycle_model(lifecycle: SessionLifecycle) -> SessionUiModel {
         SessionUiModel {
             sessions: vec![snapshot(lifecycle)],
-            ..Default::default()
-        }
-    }
-
-    fn run_status_model(status: SessionTurnStatus) -> SessionUiModel {
-        let ids = SystemIdSource::default();
-        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
-        let mut session = snapshot(SessionLifecycle::Running);
-        session.turns.push(latte_core::SessionTurnSummary {
-            turn_id,
-            parent_turn_id: None,
-            turn_ordinal: 1,
-            status,
-            turn_revision: 2,
-            completed_at_ms: (status == SessionTurnStatus::Completed).then_some(2),
-            failure_code: None,
-        });
-        session.transcript.entries.push(transcript_entry(
-            &ids,
-            1,
-            Some(turn_id),
-            TranscriptKind::ToolCall,
-            "Inspect the repository",
-            Some(serde_json::json!({
-                "descriptor": {"tool_call_id": "run-status-call", "name": "Inspect"}
-            })),
-        ));
-        SessionUiModel {
-            sessions: vec![session],
             ..Default::default()
         }
     }
@@ -14282,11 +16163,6 @@ mod tests {
         // Narrow tier uses a two-row header (status + rule); the meter needs
         // a free middle row.
         assert!(!rendered(&model, 30, 24).contains("Context"));
-    }
-
-    fn assert_mark_cell(buffer: &Buffer, x: u16, y: u16, symbol: &str) {
-        assert_eq!(buffer[(x, y)].symbol(), symbol, "symbol at ({x},{y})");
-        assert_eq!(buffer[(x, y)].fg, LATTE, "foreground at ({x},{y})");
     }
 
     fn find_symbol(buffer: &Buffer, symbol: &str) -> Option<(u16, u16)> {
@@ -15064,7 +16940,7 @@ mod tests {
             ..Default::default()
         };
         let screen = rendered(&model, 100, 30);
-        assert!(screen.contains("CHANGED"));
+        assert!(screen.contains("Changed"));
         assert!(screen.contains("src/lib.rs"));
     }
 
@@ -15327,8 +17203,8 @@ mod tests {
         };
         let denied_screen = rendered(&denied_model, 110, 28);
         assert!(denied_screen.contains("Permission denied · ready"));
-        assert!(denied_screen.contains("Turn 1 · Permission denied"));
-        assert!(denied_screen.contains("! Permission denied · permission denied"));
+        assert!(denied_screen.contains("⏸ Permission denied"));
+        assert!(!denied_screen.contains("Permission denied · permission denied"));
 
         // Cancelled turn on a Failed session renders Cancelled across header, footer, heading, and card.
         let mut cancelled = snapshot(SessionLifecycle::Failed);
@@ -15356,8 +17232,7 @@ mod tests {
         };
         let cancelled_screen = rendered(&cancelled_model, 110, 28);
         assert!(cancelled_screen.contains("Cancelled · m"));
-        assert!(cancelled_screen.contains("Turn 1 · Cancelled"));
-        assert!(cancelled_screen.contains("! Cancelled · run cancelled while waiting"));
+        assert!(cancelled_screen.contains("⏸ Cancelled · run cancelled while waiting"));
 
         // Retryably failed turn on a Ready session renders `Last turn failed · ready` while keeping `! Failed ·`.
         let mut retryable = snapshot(SessionLifecycle::Ready);
@@ -15385,7 +17260,7 @@ mod tests {
         };
         let retryable_screen = rendered(&retryable_model, 110, 28);
         assert!(retryable_screen.contains("Last turn failed · ready"));
-        assert!(retryable_screen.contains("! Failed · provider timeout"));
+        assert!(retryable_screen.contains("✕ Failed · provider timeout"));
     }
 
     #[test]
@@ -16873,11 +18748,9 @@ mod tests {
         assert!(!model.dragging_split);
         assert!(model.right_pane_width.unwrap() > layout.right_pane.width);
 
-        // Clicking a changed file row in Overview jumps straight to Diff.
+        // Clicking a changed file row in Changes (`rail_body_rect.y`) drills directly into DiffReader.
         let layout = viewport_layout(area, visual_state(&model), &model);
-        let click_row = layout.right_pane.y
-            + 2
-            + u16::try_from(overview_changed_files_row_offset(&model)).unwrap();
+        let click_row = rail_body_rect(layout.right_pane).y;
         let diff_actions = reduce(
             &mut model,
             mouse_event(
@@ -16887,14 +18760,22 @@ mod tests {
                 KeyModifiers::NONE,
             ),
         );
-        assert_eq!(model.right_pane_tab, RightPaneTab::Diff);
+        assert!(matches!(
+            model.viewer_reader,
+            Some(RightReaderTarget::File {
+                ref path,
+                mode: FileReaderMode::Diff,
+                origin: RightPaneTab::Changes,
+            }) if path == "crates/latte-tui/src/session.rs"
+        ));
         assert!(diff_actions.iter().any(|action| matches!(
             action,
             SessionUiAction::ViewerLoadDiff { path, .. }
                 if path == "crates/latte-tui/src/session.rs"
         )));
 
-        // Clicking the Files tab switches to Files; clicking a dir emits ViewerExpandDir; clicking a file opens preview.
+        // Exit reader back to rail, then click the Files tab (`tabs[1]`).
+        model.viewer_reader = None;
         let layout = viewport_layout(area, visual_state(&model), &model);
         let hitboxes = right_pane_tab_hitboxes(&model, layout.right_pane);
         let files_tab_rect = hitboxes.tabs[1];
@@ -16910,12 +18791,13 @@ mod tests {
         assert_eq!(model.right_pane_tab, RightPaneTab::Files);
 
         let layout = viewport_layout(area, visual_state(&model), &model);
+        let rail_body = rail_body_rect(layout.right_pane);
         let dir_actions = reduce(
             &mut model,
             mouse_event(
                 MouseEventKind::Down(MouseButton::Left),
                 layout.right_pane.x + 2,
-                layout.right_pane.y + 2,
+                rail_body.y,
                 KeyModifiers::NONE,
             ),
         );
@@ -16931,7 +18813,7 @@ mod tests {
             mouse_event(
                 MouseEventKind::Down(MouseButton::Left),
                 layout.right_pane.x + 2,
-                layout.right_pane.y + 3,
+                rail_body.y + 1,
                 KeyModifiers::NONE,
             ),
         );
@@ -16945,6 +18827,7 @@ mod tests {
         assert!(model.viewer_files_in_preview);
 
         // Wheel scroll and Shift+wheel / ScrollLeft / ScrollRight over right pane scroll viewer independently.
+        let layout = viewport_layout(area, visual_state(&model), &model);
         reduce(
             &mut model,
             mouse_event(
@@ -17006,23 +18889,26 @@ mod tests {
         );
         assert_eq!(model.viewer_h_scroll, 0);
 
-        // Clicking `← Files` returns to tree; clicking `×` closes the right pane.
+        // Clicking `‹ Files` in BreadcrumbBar returns to tree; clicking `^B` closes the right pane.
         let layout = viewport_layout(area, visual_state(&model), &model);
         reduce(
             &mut model,
             mouse_event(
                 MouseEventKind::Down(MouseButton::Left),
-                layout.right_pane.x + 2,
-                layout.right_pane.y + 2,
+                layout.right_pane.x + 1,
+                layout.right_pane.y,
                 KeyModifiers::NONE,
             ),
         );
         assert!(!model.viewer_files_in_preview);
+        assert!(model.viewer_reader.is_none());
 
         let layout = viewport_layout(area, visual_state(&model), &model);
         let close = right_pane_tab_hitboxes(&model, layout.right_pane)
-            .close_button
-            .expect("close button");
+            .trailing_actions
+            .last()
+            .copied()
+            .expect("hide pane action");
         reduce(
             &mut model,
             mouse_event(
@@ -17155,7 +19041,12 @@ mod tests {
         let mut model = SessionUiModel {
             size: (130, 36),
             right_pane_open: true,
-            right_pane_tab: RightPaneTab::Diff,
+            right_pane_tab: RightPaneTab::Changes,
+            viewer_reader: Some(RightReaderTarget::File {
+                path: "src/file_1.rs".into(),
+                mode: FileReaderMode::Diff,
+                origin: RightPaneTab::Changes,
+            }),
             ..Default::default()
         };
         let gen1 = model.viewer.begin_refresh();
@@ -17211,9 +19102,10 @@ mod tests {
             "failed diff load must halt instead of auto-retrying: {retry_actions:?}"
         );
         let diff_screen = rendered(&model, 130, 36);
-        assert!(diff_screen.contains("! permission denied reading diff"));
+        assert!(diff_screen.contains("✕ permission denied reading diff"));
 
-        // 2. S10: Navigating past the 4th changed file windows the selector and shows 5/6.
+        // 2. Collapse back to Changes rail and navigate down to the 5th changed file.
+        model.viewer_reader = None;
         for _ in 0..4 {
             let _ = reduce(
                 &mut model,
@@ -17223,9 +19115,8 @@ mod tests {
         assert_eq!(model.viewer_diff_index, 4);
         let windowed = rendered(&model, 130, 36);
         assert!(windowed.contains("file_5.rs"), "{windowed}");
-        assert!(windowed.contains("5/6"), "{windowed}");
 
-        // 3. S3: Preview error renders inside the Files preview well cleanly.
+        // 3. Preview error renders inside the Files Source reader cleanly.
         let _ = reduce(
             &mut model,
             SessionUiInput::Key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT)),
@@ -17251,7 +19142,7 @@ mod tests {
             .is_empty()
         );
         let preview_screen = rendered(&model, 130, 36);
-        assert!(preview_screen.contains("! cannot preview symlink"));
+        assert!(preview_screen.contains("✕ cannot preview symlink"));
 
         // 4. S2: On narrow terminals where the right pane is hidden, Alt+Enter inserts a newline
         //    in Composer and Alt+Down / Ctrl+Left do not mutate hidden viewer state.
@@ -17281,5 +19172,2435 @@ mod tests {
             SessionUiInput::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
         );
         assert_eq!(model.composer, "line1\n");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn file_mention_tray_filters_expands_directories_completes_files_and_dismisses() {
+        let mut model = SessionUiModel {
+            size: (120, 34),
+            ..Default::default()
+        };
+        // Typing `@` when viewer is not yet initialized triggers `ViewerRefresh`.
+        let refresh_actions = reduce(&mut model, key(KeyCode::Char('@'), KeyModifiers::NONE));
+        let req_id = match refresh_actions.as_slice() {
+            [SessionUiAction::ViewerRefresh { request_id }] => *request_id,
+            other => panic!("expected ViewerRefresh on initial '@', got {other:?}"),
+        };
+        assert_eq!(model.composer, "@");
+
+        reduce(
+            &mut model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::Snapshot {
+                request_id: req_id,
+                tree: vec![
+                    crate::widgets::ViewerTreeEntry {
+                        path: "src".into(),
+                        name: "src".into(),
+                        depth: 0,
+                        is_dir: true,
+                        is_expanded: false,
+                        status: Some(ViewerGitStatus::Modified),
+                    },
+                    crate::widgets::ViewerTreeEntry {
+                        path: "Cargo.toml".into(),
+                        name: "Cargo.toml".into(),
+                        depth: 0,
+                        is_dir: false,
+                        is_expanded: false,
+                        status: None,
+                    },
+                ],
+                tree_truncated: false,
+                is_git_repo: true,
+                branch: Some("main".into()),
+                git_changes: vec![crate::widgets::ViewerGitChange {
+                    path: "src/lib.rs".into(),
+                    original_path: None,
+                    status: ViewerGitStatus::Modified,
+                    diff_stat: None,
+                }],
+                git_error: None,
+            })),
+        );
+
+        let tray_screen = rendered(&model, 120, 34);
+        assert!(tray_screen.contains("@src/"), "{tray_screen}");
+        assert!(tray_screen.contains("@Cargo.toml"), "{tray_screen}");
+
+        // Tab on unexpanded directory `src` completes `@src/` and requests `ViewerExpandDir`.
+        let expand_actions = reduce(&mut model, key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(model.composer, "@src/");
+        assert!(matches!(
+            expand_actions.as_slice(),
+            [SessionUiAction::ViewerExpandDir { path, .. }] if path == "src"
+        ));
+
+        // Filter to `src/lib.rs` and press Enter -> inserts `@src/lib.rs ` into Composer.
+        reduce(&mut model, key(KeyCode::Char('l'), KeyModifiers::NONE));
+        let enter_actions = reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(enter_actions.is_empty());
+        assert_eq!(model.composer, "@src/lib.rs ");
+
+        // Start a second `@C` mention, navigate Down/Up, press Esc to dismiss without erasing.
+        for ch in ['i', 'n', ' ', '@', 'C'] {
+            reduce(&mut model, key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(rendered(&model, 120, 34).contains("@Cargo.toml"));
+        reduce(&mut model, key(KeyCode::Down, KeyModifiers::NONE));
+        reduce(&mut model, key(KeyCode::Up, KeyModifiers::NONE));
+        reduce(&mut model, key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(model.composer, "@src/lib.rs in @C");
+        assert!(file_mention_candidates(&model).is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dual_pane_reader_citations_checks_log_elastic_pin_and_mouse_gutter_work() {
+        let ids = SystemIdSource::default();
+        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+        let mut session = snapshot(SessionLifecycle::Ready);
+        session.latest_turn_id = Some(turn_id);
+        session.turns.push(SessionTurnSummary {
+            turn_id,
+            parent_turn_id: None,
+            turn_ordinal: 1,
+            turn_revision: 2,
+            status: SessionTurnStatus::Completed,
+            completed_at_ms: Some(2),
+            failure_code: None,
+        });
+        session.transcript.entries = vec![
+            transcript_entry(
+                &ids,
+                1,
+                Some(turn_id),
+                TranscriptKind::User,
+                "verify changes",
+                None,
+            ),
+            transcript_entry(
+                &ids,
+                2,
+                Some(turn_id),
+                TranscriptKind::ToolCall,
+                "Run cargo test",
+                Some(serde_json::json!({
+                    "descriptor": {
+                        "tool_call_id": "chk-1",
+                        "name": "process",
+                        "input": {"command": "cargo test -p latte-tui"}
+                    }
+                })),
+            ),
+            transcript_entry(
+                &ids,
+                3,
+                Some(turn_id),
+                TranscriptKind::ToolResult,
+                "\x1b[32mtest ok\x1b[0m\nall passed",
+                Some(serde_json::json!({
+                    "tool_call_id": "chk-1",
+                    "name": "process",
+                    "failed": false
+                })),
+            ),
+        ];
+
+        let mut model = SessionUiModel {
+            sessions: vec![session],
+            size: (132, 36),
+            ..Default::default()
+        };
+        let gen1 = model.viewer.begin_refresh();
+        reduce(
+            &mut model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::Snapshot {
+                request_id: gen1,
+                tree: vec![crate::widgets::ViewerTreeEntry {
+                    path: "src/lib.rs".into(),
+                    name: "lib.rs".into(),
+                    depth: 0,
+                    is_dir: false,
+                    is_expanded: false,
+                    status: Some(ViewerGitStatus::Modified),
+                }],
+                tree_truncated: false,
+                is_git_repo: true,
+                branch: Some("feat/ui".into()),
+                git_changes: vec![
+                    crate::widgets::ViewerGitChange {
+                        path: "src/lib.rs".into(),
+                        original_path: None,
+                        status: ViewerGitStatus::Modified,
+                        diff_stat: Some(crate::widgets::ViewerDiffStat {
+                            added: 2,
+                            deleted: 1,
+                            binary: false,
+                        }),
+                    },
+                    crate::widgets::ViewerGitChange {
+                        path: "src/other.rs".into(),
+                        original_path: None,
+                        status: ViewerGitStatus::Added,
+                        diff_stat: Some(crate::widgets::ViewerDiffStat {
+                            added: 4,
+                            deleted: 0,
+                            binary: false,
+                        }),
+                    },
+                ],
+                git_error: None,
+            })),
+        );
+
+        let rail_layout = viewport_layout(Rect::new(0, 0, 132, 36), visual_state(&model), &model);
+
+        // Ctrl+] focuses Right Pane; Enter on first changed file drills into 54% DiffReader.
+        reduce(&mut model, key(KeyCode::Char(']'), KeyModifiers::CONTROL));
+        assert_eq!(model.focus, SessionFocus::RightPane);
+        let diff_actions = reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE));
+        let diff_req = match diff_actions.as_slice() {
+            [SessionUiAction::ViewerLoadDiff { request_id, path }] if path == "src/lib.rs" => {
+                *request_id
+            }
+            other => panic!("expected ViewerLoadDiff, got {other:?}"),
+        };
+        let reader_layout = viewport_layout(Rect::new(0, 0, 132, 36), visual_state(&model), &model);
+        assert!(
+            reader_layout.right_pane.width > rail_layout.right_pane.width,
+            "drilling into reader must elastically widen right pane"
+        );
+
+        reduce(
+            &mut model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::FileDiff {
+                request_id: diff_req,
+                diff: crate::widgets::ViewerFileDiff {
+                    path: "src/lib.rs".into(),
+                    status: Some(ViewerGitStatus::Modified),
+                    lines: vec![
+                        crate::widgets::ViewerDiffLine {
+                            text: "@@ -10,2 +10,3 @@".into(),
+                            kind: crate::widgets::ViewerDiffLineKind::Hunk,
+                            old_line: None,
+                            new_line: None,
+                        },
+                        crate::widgets::ViewerDiffLine {
+                            text: "+let alpha = 1;".into(),
+                            kind: crate::widgets::ViewerDiffLineKind::Added,
+                            old_line: None,
+                            new_line: Some(10),
+                        },
+                        crate::widgets::ViewerDiffLine {
+                            text: "+let beta = 2;".into(),
+                            kind: crate::widgets::ViewerDiffLineKind::Added,
+                            old_line: None,
+                            new_line: Some(11),
+                        },
+                    ],
+                    added: 2,
+                    deleted: 0,
+                },
+            })),
+        );
+
+        // Move to row 1 (`j`), extend range to row 2 (`J`), and press `@` -> cites `@src/lib.rs:10-11`!
+        reduce(&mut model, key(KeyCode::Char('j'), KeyModifiers::NONE));
+        reduce(&mut model, key(KeyCode::Char('J'), KeyModifiers::NONE));
+        reduce(&mut model, key(KeyCode::Char('@'), KeyModifiers::NONE));
+        assert_eq!(model.focus, SessionFocus::Composer);
+        assert_eq!(model.composer, "@src/lib.rs:10-11 ");
+
+        // Refocus Right Pane (`Ctrl+]`), switch to Source mode (`p`), load preview, and cite via mouse gutter click!
+        reduce(&mut model, key(KeyCode::Char(']'), KeyModifiers::CONTROL));
+        let prev_actions = reduce(&mut model, key(KeyCode::Char('p'), KeyModifiers::NONE));
+        let prev_req = match prev_actions.as_slice() {
+            [SessionUiAction::ViewerLoadPreview { request_id, path }] if path == "src/lib.rs" => {
+                *request_id
+            }
+            other => panic!("expected ViewerLoadPreview, got {other:?}"),
+        };
+        reduce(
+            &mut model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::FilePreview {
+                request_id: prev_req,
+                preview: crate::widgets::ViewerFilePreview {
+                    path: "src/lib.rs".into(),
+                    lines: vec!["fn a() {}".into(), "fn b() {}".into(), "fn c() {}".into()],
+                    highlights: Vec::new(),
+                    truncated: false,
+                    show_line_numbers: true,
+                    unsupported_reason: None,
+                },
+            })),
+        );
+        let cur_layout = viewport_layout(Rect::new(0, 0, 132, 36), visual_state(&model), &model);
+        let r_body = right_reader_body_rect(cur_layout.right_pane);
+        // Click gutter on 3rd line (`row = r_body.y + 2`, `col = right_pane.x + 1`).
+        reduce(
+            &mut model,
+            SessionUiInput::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: cur_layout.right_pane.x + 1,
+                row: r_body.y + 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert_eq!(model.focus, SessionFocus::Composer);
+        assert_eq!(model.composer, "@src/lib.rs:10-11 @src/lib.rs:3 ");
+
+        // Step next/prev changed file (`]` / `[`) and toggle pin (`z` and `Ctrl+\`).
+        reduce(&mut model, key(KeyCode::Char(']'), KeyModifiers::CONTROL));
+        let step_next = reduce(&mut model, key(KeyCode::Char(']'), KeyModifiers::NONE));
+        assert!(matches!(
+            step_next.as_slice(),
+            [SessionUiAction::ViewerLoadPreview { path, .. }] if path == "src/other.rs"
+        ));
+        let step_prev = reduce(&mut model, key(KeyCode::Char('['), KeyModifiers::NONE));
+        assert!(matches!(
+            step_prev.as_slice(),
+            [SessionUiAction::ViewerLoadPreview { path, .. }] if path == "src/lib.rs"
+        ));
+        reduce(&mut model, key(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert!(model.right_pane_pinned);
+        reduce(&mut model, key(KeyCode::Char('\\'), KeyModifiers::CONTROL));
+        assert!(!model.right_pane_pinned);
+
+        // Collapse back to Changes rail (`h`), move down to `Checks` row, and drill into `LogReader`!
+        reduce(&mut model, key(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert!(model.viewer_reader.is_none());
+        reduce(&mut model, key(KeyCode::Char('j'), KeyModifiers::NONE));
+        reduce(&mut model, key(KeyCode::Char('j'), KeyModifiers::NONE));
+        reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            model.viewer_reader,
+            Some(RightReaderTarget::Check { index: 0 })
+        ));
+        let check_screen = rendered(&model, 132, 36);
+        assert!(check_screen.contains("$ cargo test -p latte-tui"));
+        assert!(check_screen.contains("test ok"));
+        assert!(!check_screen.contains('\x1b'));
+        reduce(&mut model, key(KeyCode::Char('j'), KeyModifiers::NONE));
+        reduce(&mut model, key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(model.viewer_reader.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn live_agent_follow_previews_pending_approval_diff_and_trays_filter_cleanly() {
+        let ids = SystemIdSource::default();
+        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+        let mut perm_session = snapshot(SessionLifecycle::WaitingPermission);
+        perm_session.pending = Some(SessionPendingRequest::Permission {
+            turn_id,
+            request_id: "eff-follow".into(),
+            description: "Edit src/app.rs".into(),
+            expected_turn_revision: 2,
+        });
+        perm_session.transcript.entries.push(transcript_entry(
+            &ids,
+            2,
+            Some(turn_id),
+            TranscriptKind::ToolCall,
+            "Edit src/app.rs",
+            Some(serde_json::json!({
+                "descriptor": {
+                    "effect_id": "eff-follow",
+                    "name": "edit_file",
+                    "input": {
+                        "path": "src/app.rs",
+                        "before": "let old_val = 1;",
+                        "after": "let new_val = 2;"
+                    }
+                }
+            })),
+        ));
+        let mut model = SessionUiModel {
+            sessions: vec![perm_session],
+            size: (130, 34),
+            ..Default::default()
+        };
+        let screen = rendered(&model, 130, 34);
+        assert!(screen.contains("‹ Approval"), "{screen}");
+        assert!(screen.contains("-let old_val = 1;"), "{screen}");
+        assert!(screen.contains("+let new_val = 2;"), "{screen}");
+
+        // Manual override suppresses automatic follow so user inspection isn't hijacked.
+        model.viewer_manual_override = true;
+        let manual_screen = rendered(&model, 130, 34);
+        assert!(!manual_screen.contains("‹ Approval"));
+
+        // Ctrl+Y toggles mouse_capture_enabled; Ctrl+S / Ctrl+K / Ctrl+P / Ctrl+Q work cleanly.
+        let mut ready = SessionUiModel::with_startup(test_startup());
+        let s1 = snapshot(SessionLifecycle::Ready);
+        let s2 = snapshot(SessionLifecycle::Failed);
+        ready.session_catalog = vec![
+            session_summary(&s1, "Alpha refactor", "~/ws1"),
+            session_summary(&s2, "Beta bugfix", "~/ws2"),
+        ];
+
+        assert!(ready.mouse_capture_enabled);
+        reduce(&mut ready, key(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert!(!ready.mouse_capture_enabled);
+        reduce(&mut ready, key(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert!(ready.mouse_capture_enabled);
+
+        // Ctrl+K toggles model picker on and off.
+        reduce(&mut ready, key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(ready.model_picker.is_some());
+        reduce(&mut ready, key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(ready.model_picker.is_none());
+
+        // Ctrl+S opens session picker; `/` enters live filter mode; Esc clears filter first, second Esc closes.
+        let _ = reduce(&mut ready, key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        ready.session_picker = true;
+        reduce(&mut ready, key(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "beta".chars() {
+            reduce(&mut ready, key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(filtered_sessions(&ready).len(), 1);
+        assert_eq!(filtered_sessions(&ready)[0].title, "Beta bugfix");
+        reduce(&mut ready, key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(ready.session_picker);
+        assert_eq!(filtered_sessions(&ready).len(), 2);
+        reduce(&mut ready, key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!ready.session_picker);
+
+        // Ctrl+P opens command palette and filters live on typing.
+        reduce(&mut ready, key(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(ready.command_palette);
+        for ch in "comp".chars() {
+            reduce(&mut ready, key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(filtered_commands(&ready).len(), 1);
+        assert_eq!(filtered_commands(&ready)[0].id, BuiltinCommand::Compact);
+        reduce(&mut ready, key(KeyCode::Backspace, KeyModifiers::NONE));
+        reduce(&mut ready, key(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(!ready.command_palette);
+
+        // Ctrl+Q quits cleanly from Composer focus.
+        assert_eq!(
+            reduce(&mut ready, key(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            vec![SessionUiAction::Quit]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mouse_quick_controls_wheel_scroll_filename_first_changes_and_drag_copy_work() {
+        let mouse_event = |kind, column, row, modifiers| {
+            SessionUiInput::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers,
+            })
+        };
+        assert_eq!(
+            split_change_filename_and_dir("DESIGN.md", 20),
+            ("DESIGN.md", None)
+        );
+        assert_eq!(
+            split_change_filename_and_dir("crates/latte-code/tests/e2e/ui.rs", 16),
+            ("ui.rs", Some("crates/.../e2e".into()))
+        );
+        assert_eq!(
+            split_change_filename_and_dir("crates/latte-code/tests/e2e/ui.rs", 9),
+            ("ui.rs", Some(".../e2e".into()))
+        );
+        assert_eq!(
+            split_change_filename_and_dir("crates/latte-code/tests/e2e/ui.rs", 2),
+            ("ui.rs", None)
+        );
+
+        let ids = SystemIdSource::default();
+        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+        let mut sess = snapshot(SessionLifecycle::Ready);
+        sess.turns.push(latte_core::SessionTurnSummary {
+            turn_id,
+            parent_turn_id: None,
+            turn_ordinal: 1,
+            status: SessionTurnStatus::Completed,
+            turn_revision: 2,
+            completed_at_ms: Some(2),
+            failure_code: None,
+        });
+        sess.latest_turn_id = Some(turn_id);
+        sess.transcript.entries.push(transcript_entry(
+            &ids,
+            1,
+            Some(turn_id),
+            TranscriptKind::User,
+            "Check 界面渲染 output",
+            None,
+        ));
+        sess.transcript.entries.push(transcript_entry(
+            &ids,
+            2,
+            Some(turn_id),
+            TranscriptKind::ToolCall,
+            "Read a",
+            Some(serde_json::json!({"descriptor":{"tool_call_id":"c1","name":"read_file","input":{"path":"a.rs"}}})),
+        ));
+        sess.transcript.entries.push(transcript_entry(
+            &ids,
+            3,
+            Some(turn_id),
+            TranscriptKind::ToolResult,
+            "ok a",
+            Some(serde_json::json!({"tool_call_id":"c1"})),
+        ));
+        sess.transcript.entries.push(transcript_entry(
+            &ids,
+            4,
+            Some(turn_id),
+            TranscriptKind::ToolCall,
+            "Read b",
+            Some(serde_json::json!({"descriptor":{"tool_call_id":"c2","name":"read_file","input":{"path":"b.rs"}}})),
+        ));
+        sess.transcript.entries.push(transcript_entry(
+            &ids,
+            5,
+            Some(turn_id),
+            TranscriptKind::ToolResult,
+            "ok b",
+            Some(serde_json::json!({"tool_call_id":"c2"})),
+        ));
+        sess.transcript.entries.push(transcript_entry(
+            &ids,
+            6,
+            Some(turn_id),
+            TranscriptKind::Completion,
+            "Result: 界面渲染 passed cleanly.",
+            None,
+        ));
+
+        let mut model = SessionUiModel::with_startup(test_startup());
+        model.active_session = Some(ActiveSession::Existing(sess.session_id));
+        model.sessions = vec![sess];
+        model.size = (140, 18);
+
+        let req = model.viewer.begin_refresh();
+        let changes: Vec<crate::widgets::ViewerGitChange> = (0..18)
+            .map(|i| crate::widgets::ViewerGitChange {
+                path: format!("crates/latte-code/src/module_{i:02}.rs"),
+                original_path: None,
+                status: ViewerGitStatus::Modified,
+                diff_stat: Some(crate::widgets::ViewerDiffStat {
+                    added: i + 1,
+                    deleted: 0,
+                    binary: false,
+                }),
+            })
+            .collect();
+        reduce(
+            &mut model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::Snapshot {
+                request_id: req,
+                tree: Vec::new(),
+                tree_truncated: false,
+                is_git_repo: true,
+                branch: Some("feat/tui".into()),
+                git_changes: changes,
+                git_error: None,
+            })),
+        );
+
+        // 1. Free mouse-wheel scrolling in `Changes` works even while `viewer_diff_index == 0`!
+        let layout = viewport_layout(Rect::new(0, 0, 140, 18), visual_state(&model), &model);
+        assert_eq!(model.viewer_diff_index, 0);
+        let top_screen = rendered(&model, 140, 18);
+        assert!(top_screen.contains("module_00.rs"));
+        assert!(!top_screen.contains("module_17.rs"));
+        for _ in 0..4 {
+            reduce(
+                &mut model,
+                SessionUiInput::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: layout.right_pane.x + 4,
+                    row: layout.right_pane.y + 4,
+                    modifiers: KeyModifiers::NONE,
+                }),
+            );
+        }
+        assert!(model.viewer_v_scroll > 0);
+        let scrolled_screen = rendered(&model, 140, 18);
+        assert!(
+            scrolled_screen.contains("module_17.rs"),
+            "{scrolled_screen}"
+        );
+
+        // 2. Top-right quick buttons (`↻` refresh, `»` hide, `«` same-spot show) + footer `Elastic` pin toggle!
+        let hits = right_pane_tab_hitboxes(&model, layout.right_pane);
+        assert_eq!(hits.trailing_actions.len(), 2);
+        let refresh_col = hits.trailing_actions[0].x + 1;
+        let hide_col = hits.trailing_actions[1].x + 1;
+        assert_eq!(hits.trailing_actions[1].right(), 140);
+
+        reduce(
+            &mut model,
+            SessionUiInput::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: layout.right_pane.x + 2,
+                row: layout.right_pane.bottom() - 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert!(model.right_pane_pinned);
+
+        let pinned_hits = right_pane_tab_hitboxes(
+            &model,
+            viewport_layout(Rect::new(0, 0, 140, 18), visual_state(&model), &model).right_pane,
+        );
+        let refresh_actions = reduce(
+            &mut model,
+            SessionUiInput::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: pinned_hits.trailing_actions[0].x + 1,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert!(matches!(
+            refresh_actions.as_slice(),
+            [SessionUiAction::ViewerRefresh { .. }]
+        ));
+        assert_eq!(refresh_col, pinned_hits.trailing_actions[0].x + 1);
+
+        // Hide via `»` at `hide_col`, then re-show via `«` at the exact same `(hide_col, 0)`!
+        reduce(
+            &mut model,
+            SessionUiInput::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: hide_col,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert!(!model.right_pane_open);
+        let hidden_screen = rendered(&model, 140, 18);
+        assert!(hidden_screen.contains("«"));
+        reduce(
+            &mut model,
+            SessionUiInput::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: hide_col,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert!(model.right_pane_open);
+
+        // 3. Click Left WhisperBar `^P commands` to open FloatTray, wheel down, and click to run `/help`;
+        //    then click outside the tray to dismiss!
+        let cur_layout = viewport_layout(Rect::new(0, 0, 140, 18), visual_state(&model), &model);
+        let cbox = composer_box_rect(cur_layout);
+        reduce(
+            &mut model,
+            SessionUiInput::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: cbox.right() - 3,
+                row: cbox.bottom(),
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert!(model.command_palette);
+        let tray = active_float_tray_geometry(&model, visual_state(&model), cur_layout)
+            .expect("commands tray geometry");
+        reduce(
+            &mut model,
+            SessionUiInput::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: tray.rect.x + 4,
+                row: tray.item_start_y,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert_eq!(model.command_index, 1);
+        // Click outside tray dismisses it.
+        reduce(
+            &mut model,
+            SessionUiInput::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: cbox.x + 2,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert!(!model.command_palette);
+
+        // 4. Stationary click on `^O details` disclosure row toggles `tools_expanded`.
+        let buf = rendered_buffer(&model, 140, 18);
+        let (_, details_y) = find_text_row(&buf, "^O details").expect("folded tool cluster row");
+        reduce(
+            &mut model,
+            SessionUiInput::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: cur_layout.center.x + 6,
+                row: details_y,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        reduce(
+            &mut model,
+            SessionUiInput::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: cur_layout.center.x + 6,
+                row: details_y,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert!(model.tools_expanded);
+        model.tools_expanded = false;
+
+        // 5. Drag text selection across CJK + ASCII prose highlights cells (`REVERSED`) while dragging
+        //    and copies clean text into `pending_clipboard_text` on release!
+        let buf2 = rendered_buffer(&model, 140, 18);
+        let (res_x, res_y) = find_text_row(&buf2, "Result: ").expect("completion prose row");
+        reduce(
+            &mut model,
+            SessionUiInput::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: res_x,
+                row: res_y,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        reduce(
+            &mut model,
+            SessionUiInput::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: res_x + 31,
+                row: res_y,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        let drag_buf = rendered_buffer(&model, 140, 18);
+        assert!(
+            drag_buf[(res_x, res_y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        reduce(
+            &mut model,
+            SessionUiInput::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: res_x + 31,
+                row: res_y,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert_eq!(
+            model.pending_clipboard_text.as_deref(),
+            Some("Result: 界面渲染 passed cleanly.")
+        );
+
+        // 6. Keyboard `j`/`k` in Changes and Files scrolls selection into view (`sync_rail_selection_into_view`),
+        //    and Right WhisperBar + BreadcrumbBar `»` + Reader reverse-drag copy work cleanly.
+        model.focus = SessionFocus::RightPane;
+        model.viewer_v_scroll = 0;
+        for _ in 0..16 {
+            reduce(&mut model, key(KeyCode::Char('j'), KeyModifiers::NONE));
+        }
+        assert!(model.viewer_v_scroll > 0);
+        for _ in 0..16 {
+            reduce(&mut model, key(KeyCode::Char('k'), KeyModifiers::NONE));
+        }
+        assert_eq!(model.viewer_v_scroll, 0);
+
+        // Right Index Rail WhisperBar: left toggles pin, middle focuses composer, right hides pane.
+        let r_layout = viewport_layout(Rect::new(0, 0, 140, 18), visual_state(&model), &model);
+        let r_foot_y = r_layout.right_pane.bottom() - 1;
+        let was_pinned = model.right_pane_pinned;
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                r_layout.right_pane.x + 2,
+                r_foot_y,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert_ne!(model.right_pane_pinned, was_pinned);
+        let r_layout = viewport_layout(Rect::new(0, 0, 140, 18), visual_state(&model), &model);
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                r_layout.right_pane.right() - 14,
+                r_foot_y,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert_eq!(model.focus, SessionFocus::Composer);
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                r_layout.right_pane.right() - 3,
+                r_foot_y,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert!(!model.right_pane_open);
+        model.right_pane_open = true;
+
+        // Open CodeReader on `module_00.rs`, reverse-drag copy code without line numbers, click `@ cite`,
+        // click `Esc rail` / `BreadcrumbBar` `»`.
+        let p_actions = open_file_in_preview(&mut model, "src/lib.rs".into());
+        let p_req = match p_actions.as_slice() {
+            [SessionUiAction::ViewerLoadPreview { request_id, .. }] => *request_id,
+            other => panic!("unexpected actions: {other:?}"),
+        };
+        reduce(
+            &mut model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::FilePreview {
+                request_id: p_req,
+                preview: crate::widgets::ViewerFilePreview {
+                    path: "src/lib.rs".into(),
+                    lines: vec!["pub fn alpha() {}".into(), "pub fn beta() {}".into()],
+                    highlights: Vec::new(),
+                    truncated: false,
+                    show_line_numbers: true,
+                    unsupported_reason: None,
+                },
+            })),
+        );
+        let reader_view = viewport_layout(Rect::new(0, 0, 140, 18), visual_state(&model), &model);
+        let rd_body = right_reader_body_rect(reader_view.right_pane);
+        let g_cols = active_reader_gutter_cols(&model, rd_body.width);
+        let code_x = rd_body.x + g_cols;
+        model.pending_clipboard_text = None;
+        // Reverse drag (right-to-left) exercises `ordered_endpoints` reverse branch!
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                code_x + 16,
+                rd_body.y,
+                KeyModifiers::NONE,
+            ),
+        );
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Drag(MouseButton::Left),
+                code_x,
+                rd_body.y,
+                KeyModifiers::NONE,
+            ),
+        );
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Up(MouseButton::Left),
+                code_x,
+                rd_body.y,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert_eq!(
+            model.pending_clipboard_text.as_deref(),
+            Some("pub fn alpha() {}")
+        );
+        // Click Reader WhisperBar left (`@ cite`) and right (`Esc rail`).
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                reader_view.right_pane.x + 3,
+                reader_view.right_pane.bottom() - 1,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert!(model.composer.contains("@src/lib.rs:1"));
+        let _ = open_file_in_preview(&mut model, "src/lib.rs".into());
+        let reader_view = viewport_layout(Rect::new(0, 0, 140, 18), visual_state(&model), &model);
+        // Click BreadcrumbBar `»` hide button.
+        let bc_hits = right_reader_breadcrumb_hitboxes(
+            &model,
+            model.viewer_reader.as_ref().unwrap(),
+            reader_view.right_pane,
+        );
+        let bc_hide = bc_hits.hide.expect("breadcrumb hide button");
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                bc_hide.x + 1,
+                bc_hide.y,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert!(!model.right_pane_open);
+        model.right_pane_open = true;
+        close_right_reader(&mut model);
+
+        // 7. Click FloatTray rows for Models (`Ctrl+K`), Sessions (`Ctrl+S`), Shortcuts (`?`), Slash (`/`), and Files (`@`),
+        //    plus Left WhisperBar `Shift+Tab mode` click!
+        model.composer.clear();
+        model.composer_tail_offset = 0;
+        let l_layout = viewport_layout(Rect::new(0, 0, 140, 18), visual_state(&model), &model);
+        let cbox = composer_box_rect(l_layout);
+        // Left WhisperBar `Shift+Tab mode` click cycles permission mode.
+        let mode_actions = reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                cbox.right() - 20,
+                cbox.bottom(),
+                KeyModifiers::NONE,
+            ),
+        );
+        assert!(matches!(
+            mode_actions.as_slice(),
+            [SessionUiAction::SetPermissionMode { .. }]
+        ));
+
+        // Models tray click
+        reduce(&mut model, key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        let tray = active_float_tray_geometry(&model, visual_state(&model), l_layout).unwrap();
+        let _ = reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                tray.rect.x + 4,
+                tray.item_start_y,
+                KeyModifiers::NONE,
+            ),
+        );
+        model.model_picker = None;
+        model.pending_model_switch = None;
+
+        // Sessions tray click
+        let s_cat = snapshot(SessionLifecycle::Ready);
+        model.session_catalog = vec![session_summary(&s_cat, "Saved S1", "~/ws")];
+        model.session_picker = true;
+        let tray = active_float_tray_geometry(&model, visual_state(&model), l_layout).unwrap();
+        let s_act = reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                tray.rect.x + 4,
+                tray.item_start_y,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert!(matches!(
+            s_act.as_slice(),
+            [SessionUiAction::OpenSession { .. }]
+        ));
+        model.session_picker = false;
+
+        // Shortcuts tray click closes help
+        model.help = true;
+        let tray = active_float_tray_geometry(&model, visual_state(&model), l_layout).unwrap();
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                tray.rect.x + 4,
+                tray.rect.y + 1,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert!(!model.help);
+
+        // Slash suggestions tray click
+        model.focus = SessionFocus::Composer;
+        model.composer = "/hel".into();
+        model.composer_tail_offset = 0;
+        let tray = active_float_tray_geometry(&model, visual_state(&model), l_layout).unwrap();
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                tray.rect.x + 4,
+                tray.item_start_y,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert!(model.help);
+        model.help = false;
+
+        // `@` File mention tray click
+        model.composer = "@mod".into();
+        model.composer_tail_offset = 0;
+        let tray = active_float_tray_geometry(&model, visual_state(&model), l_layout).unwrap();
+        reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                tray.rect.x + 4,
+                tray.item_start_y,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert!(
+            model
+                .composer
+                .starts_with("@crates/latte-code/src/module_00.rs")
+        );
+
+        // 8. SafetyTray clicks: Permission (`Allow once` & `Deny`) and Reconciliation (`Review`, `Cancel`, `Confirm`).
+        let mut perm_sess = snapshot(SessionLifecycle::WaitingPermission);
+        perm_sess.pending = Some(SessionPendingRequest::Permission {
+            turn_id,
+            request_id: "req-mouse".into(),
+            description: "Write file".into(),
+            expected_turn_revision: 2,
+        });
+        let mut perm_model = SessionUiModel {
+            sessions: vec![perm_sess],
+            size: (120, 24),
+            ..Default::default()
+        };
+        reduce(&mut perm_model, SessionUiInput::FrameRendered);
+        let p_layout = viewport_layout(
+            Rect::new(0, 0, 120, 24),
+            visual_state(&perm_model),
+            &perm_model,
+        );
+        let p_box = composer_box_rect(p_layout);
+        let chip_y = p_box.bottom() - 2;
+        let allow_act = reduce(
+            &mut perm_model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                p_box.x + 4,
+                chip_y,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert!(matches!(
+            allow_act.as_slice(),
+            [SessionUiAction::ResolvePermission { allow: true, .. }]
+        ));
+
+        let mut rec_sess = snapshot(SessionLifecycle::ReconciliationRequired);
+        let eff_id = EffectId::new("eff-mouse-1").unwrap();
+        let mut rec_model = SessionUiModel {
+            sessions: vec![rec_sess.clone()],
+            reconciliation_hint: Some((rec_sess.session_id, eff_id)),
+            size: (120, 24),
+            ..Default::default()
+        };
+        let rec_layout = viewport_layout(
+            Rect::new(0, 0, 120, 24),
+            visual_state(&rec_model),
+            &rec_model,
+        );
+        let rec_box = composer_box_rect(rec_layout);
+        let rec_chip_y = rec_box.bottom() - 2;
+        // Click `[Ctrl+R] Review`
+        reduce(
+            &mut rec_model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                rec_box.x + 4,
+                rec_chip_y,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert!(rec_model.reconciliation_confirmation.is_some());
+        // Click `[Esc] Cancel`
+        reduce(
+            &mut rec_model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                rec_box.x + 30,
+                rec_chip_y,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert!(rec_model.reconciliation_confirmation.is_none());
+        // Click `[Ctrl+R] Review` then `[Ctrl+A] Confirm failed`
+        reduce(
+            &mut rec_model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                rec_box.x + 4,
+                rec_chip_y,
+                KeyModifiers::NONE,
+            ),
+        );
+        let confirm_act = reduce(
+            &mut rec_model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                rec_box.x + 4,
+                rec_chip_y,
+                KeyModifiers::NONE,
+            ),
+        );
+        assert!(matches!(
+            confirm_act.as_slice(),
+            [SessionUiAction::ReconcileUnknown { .. }]
+        ));
+        rec_sess.lifecycle = SessionLifecycle::Ready;
+        let _ = rec_sess;
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn live_working_status_and_animation_ticks_track_all_execution_phases() {
+        let mut model = idle_model();
+        assert_eq!(derive_working_status(&model), None);
+        assert!(!is_model_actively_working(&model));
+        assert_eq!(format_elapsed_compact(Duration::from_millis(900)), None);
+        assert_eq!(
+            format_elapsed_compact(Duration::from_secs(7)),
+            Some("7s".into())
+        );
+        assert_eq!(
+            format_elapsed_compact(Duration::from_secs(75)),
+            Some("1m 15s".into())
+        );
+
+        // 1. Optimistic pending submission before Running snapshot arrives -> "Sending prompt…"
+        model.pending_submission = Some(PendingSubmission {
+            submission_id: 1,
+            prompt: "find provider config".into(),
+            session_id: None,
+            after_sequence: 0,
+        });
+        sync_active_timer(&mut model);
+        assert!(is_model_actively_working(&model));
+        assert_eq!(
+            derive_working_status(&model),
+            Some(WorkingStatusLine {
+                kind: WorkingStatusKind::WavePulse,
+                label: "Sending prompt…".into(),
+            })
+        );
+        for _ in 0..4 {
+            assert!(reduce(&mut model, SessionUiInput::Tick).is_empty());
+        }
+        assert_eq!(model.anim_frame, 4);
+
+        // 2. Running session waiting on LLM -> "Waiting for response…"
+        let mut running = working_model();
+        sync_active_timer(&mut running);
+        running.active_turn_started_at = Some((
+            running.selected_session().and_then(|s| s.active_turn_id),
+            Instant::now()
+                .checked_sub(Duration::from_secs(4))
+                .expect("checked Instant sub"),
+        ));
+        let wait_screen = rendered(&running, 120, 40);
+        assert!(wait_screen.contains("Waiting for response…"));
+        assert!(wait_screen.contains("4s"));
+        assert!(wait_screen.contains("Enter queue · ^C interrupt"));
+
+        // 3. Running tool variants + retry + streaming delta + compaction + disconnection.
+        let turn_id = running
+            .selected_session()
+            .and_then(|s| s.active_turn_id)
+            .expect("active turn");
+        for (tool, expected_phase) in [
+            ("read_file", "Reading file…"),
+            ("read_project_manifest", "Reading project manifest…"),
+            ("list_directory", "Exploring files…"),
+            ("search", "Searching workspace…"),
+            ("process", "Running command…"),
+            ("edit_file", "Editing file…"),
+            ("write_file", "Writing file…"),
+            ("git_diff", "Inspecting Git diff…"),
+            ("custom_op", "Executing tool…"),
+        ] {
+            assert_eq!(running_tool_phase_label(tool), expected_phase);
+        }
+
+        reduce(
+            &mut running,
+            SessionUiInput::Progress(SessionTransientProgress::ProviderAttempt {
+                turn_id,
+                number: 2,
+            }),
+        );
+        assert_eq!(
+            derive_working_status(&running),
+            Some(WorkingStatusLine {
+                kind: WorkingStatusKind::WavePulse,
+                label: "Retrying response · provider attempt 2…".into(),
+            })
+        );
+
+        reduce(
+            &mut running,
+            SessionUiInput::Progress(SessionTransientProgress::AssistantDelta {
+                turn_id,
+                text: "Here is the answer".into(),
+            }),
+        );
+        assert_eq!(
+            derive_working_status(&running),
+            Some(WorkingStatusLine {
+                kind: WorkingStatusKind::WavePulse,
+                label: "Generating response…".into(),
+            })
+        );
+
+        reduce(
+            &mut running,
+            SessionUiInput::Progress(SessionTransientProgress::ToolProgress {
+                turn_id,
+                name: "process".into(),
+                detail: "cargo test --locked".into(),
+            }),
+        );
+        assert!(rendered(&running, 120, 40).contains("Bash: cargo test --locked"));
+
+        running.connection = ConnectionState::Disconnected;
+        assert_eq!(
+            derive_working_status(&running),
+            Some(WorkingStatusLine {
+                kind: WorkingStatusKind::Unknown,
+                label: "Connection lost · awaiting runtime state".into(),
+            })
+        );
+        assert!(rendered(&running, 120, 40).contains("Connection lost · awaiting runtime state"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn safety_tray_approval_supports_uppercase_numeric_ime_paste_arrows_and_exact_mouse_hitboxes() {
+        let mouse_event = |kind: MouseEventKind, column: u16, row: u16, modifiers: KeyModifiers| {
+            SessionUiInput::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers,
+            })
+        };
+        let ids = SystemIdSource::default();
+        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+        let make_perm_model = |req_id: &str, tool_name: &str| -> SessionUiModel {
+            let mut sess = snapshot(SessionLifecycle::WaitingPermission);
+            sess.active_turn_id = Some(turn_id);
+            sess.pending = Some(SessionPendingRequest::Permission {
+                turn_id,
+                request_id: req_id.into(),
+                description: "Run shell command: ls -la".into(),
+                expected_turn_revision: 2,
+            });
+            sess.transcript.entries.push(transcript_entry(
+                &ids,
+                2,
+                Some(turn_id),
+                TranscriptKind::ToolCall,
+                "shell",
+                Some(serde_json::json!({
+                    "descriptor": {
+                        "effect_id": req_id,
+                        "name": tool_name,
+                        "input": {"shell": "ls -la"}
+                    }
+                })),
+            ));
+            SessionUiModel {
+                sessions: vec![sess],
+                size: (120, 30),
+                ..Default::default()
+            }
+        };
+
+        // 1. Before FrameRendered: keys, IME paste, and mouse clicks must NOT resolve unseen prompt.
+        let mut unrendered = make_perm_model("req-0", "process");
+        assert!(
+            reduce(
+                &mut unrendered,
+                key(KeyCode::Char('Y'), KeyModifiers::SHIFT)
+            )
+            .is_empty()
+        );
+        assert!(reduce(&mut unrendered, SessionUiInput::Paste("y".into())).is_empty());
+        let lay0 = viewport_layout(
+            Rect::new(0, 0, 120, 30),
+            visual_state(&unrendered),
+            &unrendered,
+        );
+        let geo0 = active_safety_tray_layout(&unrendered, visual_state(&unrendered), lay0)
+            .expect("safety tray layout");
+        assert!(
+            reduce(
+                &mut unrendered,
+                mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    geo0.action_hitboxes[0].x + 2,
+                    geo0.action_hitboxes[0].y,
+                    KeyModifiers::NONE,
+                ),
+            )
+            .is_empty()
+        );
+
+        // 2. Rendered prompt: untouched Enter & Space are inert; process omits cwd -> `Run process · .`
+        let mut model = make_perm_model("req-1", "process");
+        reduce(&mut model, SessionUiInput::FrameRendered);
+        let screen0 = rendered(&model, 120, 30);
+        assert!(screen0.contains("Run process · ."));
+        assert!(screen0.contains("Enter does nothing"));
+        assert!(reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE)).is_empty());
+        assert!(reduce(&mut model, key(KeyCode::Char(' '), KeyModifiers::NONE)).is_empty());
+        assert!(reduce(&mut model, SessionUiInput::Paste("not-a-shortcut".into())).is_empty());
+
+        // 3. Uppercase/Shift, numeric, Esc, fullwidth, and IME single-char paste shortcuts.
+        for k in [
+            KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('ｙ'), KeyModifiers::NONE),
+        ] {
+            let act = reduce(&mut model, SessionUiInput::Key(k));
+            assert!(matches!(
+                act.as_slice(),
+                [SessionUiAction::ResolvePermission { allow: true, .. }]
+            ));
+        }
+        for k in [
+            KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        ] {
+            let act = reduce(&mut model, SessionUiInput::Key(k));
+            assert!(matches!(
+                act.as_slice(),
+                [SessionUiAction::ResolvePermission { allow: false, .. }]
+            ));
+        }
+        for k in [
+            KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        ] {
+            let act = reduce(&mut model, SessionUiInput::Key(k));
+            assert_eq!(act.len(), 2);
+        }
+        assert!(matches!(
+            reduce(&mut model, SessionUiInput::Paste("ｙ\n".into())).as_slice(),
+            [SessionUiAction::ResolvePermission { allow: true, .. }]
+        ));
+        assert!(matches!(
+            reduce(
+                &mut model,
+                SessionUiInput::Paste("\x1b[31myy\x1b[0m".into())
+            )
+            .as_slice(),
+            [SessionUiAction::ResolvePermission { allow: true, .. }]
+        ));
+        assert_eq!(
+            reduce(&mut model, SessionUiInput::Paste("aa".into())).len(),
+            2
+        );
+        assert!(matches!(
+            reduce(&mut model, SessionUiInput::Paste("nn".into())).as_slice(),
+            [SessionUiAction::ResolvePermission { allow: false, .. }]
+        ));
+        assert!(matches!(
+            reduce(&mut model, SessionUiInput::Paste("n".into())).as_slice(),
+            [SessionUiAction::ResolvePermission { allow: false, .. }]
+        ));
+        assert_eq!(
+            reduce(&mut model, SessionUiInput::Paste("2".into())).len(),
+            2
+        );
+
+        // 3b. SSE Lagged / Disconnected recovery via `SessionOpened` & `SessionCatalog`
+        //     must restore `ConnectionState::Connected` so all 3 approval paths remain live!
+        let mut recovered = make_perm_model("req-lag", "process");
+        let lag_snap = recovered.selected_session().cloned().unwrap();
+        let _ = reduce(&mut recovered, SessionUiInput::Disconnected);
+        assert!(!recovered.authority_enabled());
+        let _ = reduce(&mut recovered, SessionUiInput::SessionCatalog(Vec::new()));
+        assert!(recovered.authority_enabled());
+        let _ = reduce(&mut recovered, SessionUiInput::Lagged);
+        assert!(!recovered.authority_enabled());
+        let _ = reduce(
+            &mut recovered,
+            SessionUiInput::SessionOpened(Box::new(lag_snap)),
+        );
+        assert!(recovered.authority_enabled());
+        reduce(&mut recovered, SessionUiInput::FrameRendered);
+        // Untouched IME newline/space paste while unfocused stays inert.
+        assert!(reduce(&mut recovered, SessionUiInput::Paste("\n".into())).is_empty());
+        assert!(reduce(&mut recovered, SessionUiInput::Paste(String::new())).is_empty());
+        // Direct character key works even after selecting another option with arrows/Vim keys!
+        assert!(reduce(&mut recovered, key(KeyCode::Char('l'), KeyModifiers::NONE)).is_empty());
+        assert_eq!(recovered.permission_focus, Some(0));
+        assert!(reduce(&mut recovered, key(KeyCode::Char('j'), KeyModifiers::NONE)).is_empty());
+        assert_eq!(recovered.permission_focus, Some(1));
+        assert!(matches!(
+            reduce(&mut recovered, key(KeyCode::Char('y'), KeyModifiers::NONE)).as_slice(),
+            [SessionUiAction::ResolvePermission { allow: true, .. }]
+        ));
+        // Selecting via Vim `h` / IME `"l"` / `"h"` and confirming via `Enter`, `Ctrl+Enter`,
+        // `Ctrl+J` (raw LF), `Ctrl+M`, and IME `"\r"` paste all confirm the focused option.
+        assert!(reduce(&mut recovered, key(KeyCode::Char('h'), KeyModifiers::NONE)).is_empty());
+        assert_eq!(recovered.permission_focus, Some(0));
+        assert!(reduce(&mut recovered, key(KeyCode::Char('k'), KeyModifiers::NONE)).is_empty());
+        assert_eq!(recovered.permission_focus, Some(2));
+        assert!(matches!(
+            reduce(&mut recovered, key(KeyCode::Enter, KeyModifiers::CONTROL)).as_slice(),
+            [SessionUiAction::ResolvePermission { allow: false, .. }]
+        ));
+        assert!(reduce(&mut recovered, SessionUiInput::Paste("l".into())).is_empty());
+        assert_eq!(recovered.permission_focus, Some(0));
+        assert!(reduce(&mut recovered, SessionUiInput::Paste("h".into())).is_empty());
+        assert_eq!(recovered.permission_focus, Some(2));
+        assert!(matches!(
+            reduce(&mut recovered, SessionUiInput::Paste("\r\n".into())).as_slice(),
+            [SessionUiAction::ResolvePermission { allow: false, .. }]
+        ));
+        assert!(reduce(&mut recovered, key(KeyCode::Right, KeyModifiers::NONE)).is_empty());
+        assert_eq!(recovered.permission_focus, Some(0));
+        assert!(matches!(
+            reduce(
+                &mut recovered,
+                key(KeyCode::Char('j'), KeyModifiers::CONTROL)
+            )
+            .as_slice(),
+            [SessionUiAction::ResolvePermission { allow: true, .. }]
+        ));
+
+        // 4. Arrow / Tab focus navigation + Enter / Space confirmation + CommandError visibility.
+        let mut nav_model = make_perm_model("req-2", "write_file");
+        reduce(&mut nav_model, SessionUiInput::FrameRendered);
+        assert_eq!(nav_model.permission_focus, None);
+        assert!(reduce(&mut nav_model, key(KeyCode::Right, KeyModifiers::NONE)).is_empty());
+        assert_eq!(nav_model.permission_focus, Some(0));
+        assert!(rendered(&nav_model, 120, 30).contains("Enter/Space confirm"));
+        assert!(reduce(&mut nav_model, key(KeyCode::Left, KeyModifiers::NONE)).is_empty());
+        assert_eq!(nav_model.permission_focus, Some(2));
+        assert!(matches!(
+            reduce(&mut nav_model, key(KeyCode::Enter, KeyModifiers::NONE)).as_slice(),
+            [SessionUiAction::ResolvePermission { allow: false, .. }]
+        ));
+        assert!(reduce(&mut nav_model, key(KeyCode::Right, KeyModifiers::NONE)).is_empty());
+        assert_eq!(nav_model.permission_focus, Some(0));
+        assert!(matches!(
+            reduce(&mut nav_model, key(KeyCode::Char(' '), KeyModifiers::NONE)).as_slice(),
+            [SessionUiAction::ResolvePermission { allow: true, .. }]
+        ));
+        reduce(
+            &mut nav_model,
+            SessionUiInput::CommandError("409 conflict".into()),
+        );
+        assert!(rendered(&nav_model, 120, 30).contains("Command rejected: 409 conflict"));
+
+        // 5. Exact mouse hitboxes across all 3 chips (including `[n] Deny` & bottom border row)
+        //    plus body click consumption (never starts transcript text selection) & compact fallback.
+        let mut click_model = make_perm_model("req-3", "process");
+        reduce(&mut click_model, SessionUiInput::FrameRendered);
+        let lay = viewport_layout(
+            Rect::new(0, 0, 120, 30),
+            visual_state(&click_model),
+            &click_model,
+        );
+        let geo = active_safety_tray_layout(&click_model, visual_state(&click_model), lay)
+            .expect("safety tray layout");
+        assert_eq!(geo.action_hitboxes.len(), 3);
+        // Body click inside SafetyTray consumes event without starting text selection.
+        assert!(
+            reduce(
+                &mut click_model,
+                mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    geo.rect.x + 3,
+                    geo.rect.y + 1,
+                    KeyModifiers::NONE,
+                ),
+            )
+            .is_empty()
+        );
+        assert!(click_model.text_selection.is_none());
+        // Click `[y] Allow once` (chip 0), `[a] Full-auto` (chip 1), and `[n] Deny` bottom border row (chip 2, y + 1).
+        assert!(matches!(
+            reduce(
+                &mut click_model,
+                mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    geo.action_hitboxes[0].x + 2,
+                    geo.action_hitboxes[0].y,
+                    KeyModifiers::NONE,
+                ),
+            )
+            .as_slice(),
+            [SessionUiAction::ResolvePermission { allow: true, .. }]
+        ));
+        assert_eq!(
+            reduce(
+                &mut click_model,
+                mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    geo.action_hitboxes[1].x + 2,
+                    geo.action_hitboxes[1].y,
+                    KeyModifiers::NONE,
+                ),
+            )
+            .len(),
+            2
+        );
+        assert!(matches!(
+            reduce(
+                &mut click_model,
+                mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    geo.action_hitboxes[2].x + 2,
+                    geo.action_hitboxes[2].y + 1,
+                    KeyModifiers::NONE,
+                ),
+            )
+            .as_slice(),
+            [SessionUiAction::ResolvePermission { allow: false, .. }]
+        ));
+
+        // Ultra-compact (< 4 available rows above Composer) layout computes 1-row action hitboxes.
+        let mut tiny_model = make_perm_model("req-4", "process");
+        tiny_model.size = (60, 8);
+        let tiny_lay = viewport_layout(
+            Rect::new(0, 0, 60, 8),
+            visual_state(&tiny_model),
+            &tiny_model,
+        );
+        let tiny_geo = active_safety_tray_layout(&tiny_model, visual_state(&tiny_model), tiny_lay)
+            .expect("compact safety tray layout");
+        assert!(!tiny_geo.action_hitboxes.is_empty());
+        let _ = rendered(&tiny_model, 60, 8);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn interrupted_session_submits_follow_up_and_failed_session_surfaces_whisper_notice() {
+        let startup = test_startup();
+
+        let mut interrupted = snapshot(SessionLifecycle::Interrupted);
+        interrupted.active_turn_id = None;
+        interrupted.pending = None;
+        let session_id = interrupted.session_id;
+        let expected_rev = interrupted.session_revision;
+
+        let mut model = SessionUiModel::with_startup(startup.clone());
+        reduce(
+            &mut model,
+            SessionUiInput::SessionOpened(Box::new(interrupted)),
+        );
+        assert!(
+            composer_meta_for_width(&model, visual_state(&model), 120)
+                .1
+                .contains("Enter send")
+        );
+
+        // Model picker selection works on an idle Interrupted session.
+        open_model_picker(&mut model);
+        let switch_acts = reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            switch_acts.as_slice(),
+            [SessionUiAction::SwitchModel {
+                session_id: sid,
+                model: target,
+                ..
+            }] if *sid == session_id && target == "runtime-model"
+        ));
+        model.pending_model_switch = None;
+
+        // Pressing Enter submits FollowUp directly on the idle Interrupted session.
+        model.composer = "现在你在做什么".into();
+        let follow_acts = reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            follow_acts,
+            vec![SessionUiAction::FollowUp {
+                submission_id: 1,
+                session_id,
+                expected_session_revision: expected_rev,
+                expected_permission_mode: Some(latte_core::PermissionMode::Ask),
+                uncertain_queue_id: None,
+                prompt: "现在你在做什么".into(),
+            }]
+        );
+        assert!(model.composer.is_empty());
+
+        // User-cancelled waiting turn (`SessionLifecycle::Failed` + `FailureCode::Cancelled`) also accepts FollowUp.
+        let cancel_tid = TurnId::from_uuid(SystemIdSource::default().next_uuid_v7());
+        let mut cancelled = snapshot(SessionLifecycle::Failed);
+        cancelled.active_turn_id = None;
+        cancelled.pending = None;
+        cancelled.latest_turn_id = Some(cancel_tid);
+        cancelled.turns.push(SessionTurnSummary {
+            turn_id: cancel_tid,
+            parent_turn_id: None,
+            turn_ordinal: 1,
+            status: SessionTurnStatus::Failed,
+            turn_revision: 2,
+            completed_at_ms: Some(10),
+            failure_code: Some(FailureCode::Cancelled),
+        });
+        let mut cancel_model = SessionUiModel::with_startup(startup.clone());
+        reduce(
+            &mut cancel_model,
+            SessionUiInput::SessionOpened(Box::new(cancelled)),
+        );
+        assert!(
+            composer_meta_for_width(&cancel_model, visual_state(&cancel_model), 120)
+                .1
+                .contains("Enter send")
+        );
+        cancel_model.composer = "continue after cancel".into();
+        assert!(matches!(
+            reduce(&mut cancel_model, key(KeyCode::Enter, KeyModifiers::NONE)).as_slice(),
+            [SessionUiAction::FollowUp { prompt, .. }] if prompt == "continue after cancel"
+        ));
+
+        // Unrecoverable terminal Failed session preserves draft, sets status + visible notice, and omits `Enter send`.
+        let mut failed = snapshot(SessionLifecycle::Failed);
+        failed.active_turn_id = None;
+        failed.pending = None;
+        let mut failed_model = SessionUiModel::with_startup(startup);
+        reduce(
+            &mut failed_model,
+            SessionUiInput::SessionOpened(Box::new(failed)),
+        );
+        assert!(
+            !composer_meta_for_width(&failed_model, visual_state(&failed_model), 120)
+                .1
+                .contains("Enter send")
+        );
+        assert!(
+            composer_meta_for_width(&failed_model, visual_state(&failed_model), 80)
+                .1
+                .contains("/new")
+        );
+        failed_model.composer = "cannot submit".into();
+        assert!(reduce(&mut failed_model, key(KeyCode::Enter, KeyModifiers::NONE)).is_empty());
+        assert_eq!(failed_model.composer, "cannot submit");
+        assert!(failed_model.status.contains("no runnable child"));
+        assert!(
+            failed_model
+                .command_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("terminal failure"))
+        );
+
+        open_model_picker(&mut failed_model);
+        assert!(reduce(&mut failed_model, key(KeyCode::Enter, KeyModifiers::NONE)).is_empty());
+        assert!(
+            failed_model
+                .command_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("failed session"))
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn whisper_bar_token_clicks_and_overlay_ime_paste_stay_strictly_scoped() {
+        let mouse_event = |kind, column, row, modifiers| {
+            SessionUiInput::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers,
+            })
+        };
+        let mut model = SessionUiModel::with_startup(test_startup());
+        model.size = (140, 32);
+
+        // 1. In Permission state, clicking WhisperBar ("Enter does nothing") must NOT fire Ctrl+P or Shift+Tab.
+        let mut perm = snapshot(SessionLifecycle::WaitingPermission);
+        perm.pending = Some(SessionPendingRequest::Permission {
+            request_id: "req-w".into(),
+            turn_id: TurnId::from_uuid(SystemIdSource::default().next_uuid_v7()),
+            description: "Run shell".into(),
+            expected_turn_revision: 1,
+        });
+        reduce(&mut model, SessionUiInput::SessionOpened(Box::new(perm)));
+        reduce(&mut model, SessionUiInput::FrameRendered);
+        let lay_perm = viewport_layout(Rect::new(0, 0, 140, 32), visual_state(&model), &model);
+        let cbox_perm = composer_box_rect(lay_perm);
+        for col in [cbox_perm.right() - 4, cbox_perm.right() - 20] {
+            assert!(
+                reduce(
+                    &mut model,
+                    mouse_event(
+                        MouseEventKind::Down(MouseButton::Left),
+                        col,
+                        cbox_perm.bottom(),
+                        KeyModifiers::NONE,
+                    ),
+                )
+                .is_empty()
+            );
+        }
+        assert!(!model.command_palette);
+        assert_eq!(model.permission_mode, latte_core::PermissionMode::Ask);
+
+        // 2. Ready session: clicking `^P commands` opens palette; IME paste filters palette without touching composer.
+        let ready = snapshot(SessionLifecycle::Ready);
+        reduce(&mut model, SessionUiInput::SessionOpened(Box::new(ready)));
+        let lay_ready = viewport_layout(Rect::new(0, 0, 140, 32), visual_state(&model), &model);
+        let cbox_ready = composer_box_rect(lay_ready);
+        let _ = reduce(
+            &mut model,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                cbox_ready.right() - 3,
+                cbox_ready.bottom(),
+                KeyModifiers::NONE,
+            ),
+        );
+        assert!(model.command_palette);
+        let _ = reduce(&mut model, SessionUiInput::Paste("quit\n".into()));
+        assert_eq!(model.command_query, "quit");
+        assert!(model.composer.is_empty());
+        model.command_palette = false;
+        model.command_query.clear();
+
+        // 3. ModelPicker, SessionPicker, and Help route/ignore paste without leaking into composer.
+        open_model_picker(&mut model);
+        let _ = reduce(&mut model, SessionUiInput::Paste("fast".into()));
+        assert_eq!(model.model_picker.as_ref().unwrap().query, "fast");
+        assert!(model.composer.is_empty());
+        model.model_picker = None;
+
+        model.session_picker = true;
+        let _ = reduce(&mut model, SessionUiInput::Paste("配置".into()));
+        assert!(model.session_filter_active);
+        assert_eq!(model.session_query, "配置");
+        assert!(model.composer.is_empty());
+        model.session_picker = false;
+
+        model.help = true;
+        let _ = reduce(&mut model, SessionUiInput::Paste("ignored".into()));
+        assert!(model.composer.is_empty());
+        model.help = false;
+
+        // 4. Terminal Failed session: clicking `^S sessions` on WhisperBar dispatches ShowSessions.
+        let mut failed = snapshot(SessionLifecycle::Failed);
+        failed.active_turn_id = None;
+        reduce(&mut model, SessionUiInput::SessionOpened(Box::new(failed)));
+        let (_, right_failed) =
+            composer_meta_for_width(&model, visual_state(&model), lay_ready.center.width);
+        let s_offset = right_failed.find("^S sessions").unwrap();
+        let right_w = u16::try_from(display_width(&right_failed)).unwrap();
+        let prefix_w = u16::try_from(display_width(&right_failed[..s_offset])).unwrap();
+        let s_col = cbox_ready.right() - right_w + prefix_w + 2;
+        assert_eq!(
+            reduce(
+                &mut model,
+                mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    s_col,
+                    cbox_ready.bottom(),
+                    KeyModifiers::NONE,
+                ),
+            ),
+            vec![SessionUiAction::ShowSessions { query: None }]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn thinking_blocks_and_bidirectional_tool_click_expand_collapse_cover_all_paths() {
+        let click_row = |model: &mut SessionUiModel, col: u16, row: u16| {
+            let _ = reduce(
+                model,
+                SessionUiInput::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: col,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                }),
+            );
+            let _ = reduce(
+                model,
+                SessionUiInput::Mouse(MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    column: col,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                }),
+            );
+        };
+
+        let ids = SystemIdSource::default();
+        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+
+        // 1. Live streaming `ThinkingDelta`: coalesces >8 lines, sets working status to `Thinking…`,
+        //    supports click collapse (`show`) and re-expand (`hide`), then yields to `Generating response…`.
+        let mut live_session = snapshot(SessionLifecycle::Running);
+        live_session.active_turn_id = Some(turn_id);
+        live_session.latest_turn_id = Some(turn_id);
+        live_session.turns.push(SessionTurnSummary {
+            turn_id,
+            parent_turn_id: None,
+            turn_ordinal: 1,
+            turn_revision: 1,
+            status: SessionTurnStatus::Running,
+            failure_code: None,
+            completed_at_ms: None,
+        });
+        live_session.transcript.entries.push(transcript_entry(
+            &ids,
+            1,
+            Some(turn_id),
+            TranscriptKind::User,
+            "你看看当前的电脑磁盘使用量",
+            None,
+        ));
+        let mut live_model = SessionUiModel {
+            sessions: vec![live_session],
+            size: (120, 34),
+            ..Default::default()
+        };
+        for idx in 1..=10 {
+            let _ = reduce(
+                &mut live_model,
+                SessionUiInput::Progress(SessionTransientProgress::ThinkingDelta {
+                    turn_id,
+                    text: format!("Reasoning line {idx}: check mounted volumes\n"),
+                }),
+            );
+        }
+        assert_eq!(
+            progress_text(&live_model.progress[0]),
+            format!(
+                "… thinking: {}",
+                (1..=10)
+                    .map(|idx| format!("Reasoning line {idx}: check mounted volumes\n"))
+                    .collect::<Vec<_>>()
+                    .concat()
+            )
+        );
+        let live_buf = rendered_buffer(&live_model, 120, 34);
+        let live_text = rendered(&live_model, 120, 34);
+        assert!(live_text.contains("▾ Thinking…"), "{live_text}");
+        assert!(live_text.contains("… (2 earlier lines)"), "{live_text}");
+        assert!(
+            live_text.contains("Reasoning line 10: check mounted volumes"),
+            "{live_text}"
+        );
+        assert!(live_text.contains("••• Thinking…"), "{live_text}");
+
+        // Click `▾ Thinking…` to tuck live reasoning away, then click again to re-open.
+        let (live_x, live_y) = find_text_row(&live_buf, "▾ Thinking…").expect("live thinking row");
+        click_row(&mut live_model, live_x + 2, live_y);
+        let collapsed_live = rendered(&live_model, 120, 34);
+        assert!(
+            collapsed_live.contains("▸ Thinking… · Reasoning line 10")
+                && !collapsed_live.contains("… (2 earlier lines)"),
+            "{collapsed_live}"
+        );
+        let collapsed_live_buf = rendered_buffer(&live_model, 120, 34);
+        let (reopen_x, reopen_y) =
+            find_text_row(&collapsed_live_buf, "▸ Thinking…").expect("collapsed live thinking");
+        click_row(&mut live_model, reopen_x + 2, reopen_y);
+        assert!(rendered(&live_model, 120, 34).contains("▾ Thinking…"));
+
+        // Streaming `AssistantDelta` transitions working status from `Thinking…` to `Generating response…`.
+        let _ = reduce(
+            &mut live_model,
+            SessionUiInput::Progress(SessionTransientProgress::AssistantDelta {
+                turn_id,
+                text: "磁盘报告如下：".into(),
+            }),
+        );
+        assert!(rendered(&live_model, 120, 34).contains("Generating response…"));
+
+        // 2. Durable single-tool turn (`df -h` screenshot reproduction) + durable thinking blocks
+        //    (`reasoning_content`, `thinking_blocks`, and `redacted_thinking`).
+        let long_reasoning = (1..=26)
+            .map(|n| format!("Step {n}: inspect mounted APFS volumes"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut durable = snapshot(SessionLifecycle::Ready);
+        durable.latest_turn_id = Some(turn_id);
+        durable.turns.push(SessionTurnSummary {
+            turn_id,
+            parent_turn_id: None,
+            turn_ordinal: 1,
+            turn_revision: 4,
+            status: SessionTurnStatus::Completed,
+            failure_code: None,
+            completed_at_ms: Some(100),
+        });
+        durable.transcript.entries = vec![
+            transcript_entry(
+                &ids,
+                1,
+                Some(turn_id),
+                TranscriptKind::User,
+                "你看看当前的电脑磁盘使用量",
+                None,
+            ),
+            // Intermediate tool-calling assistant entry with empty `.text` and `reasoning_content`!
+            transcript_entry(
+                &ids,
+                2,
+                Some(turn_id),
+                TranscriptKind::Assistant,
+                "",
+                Some(serde_json::json!({
+                    "reasoning_content": long_reasoning
+                })),
+            ),
+            transcript_entry(
+                &ids,
+                3,
+                Some(turn_id),
+                TranscriptKind::ToolCall,
+                "Run shell command: df -h (cwd: .)",
+                Some(serde_json::json!({
+                    "descriptor": {
+                        "tool_call_id": "call-df",
+                        "name": "process",
+                        "input": { "shell": "df -h" }
+                    }
+                })),
+            ),
+            transcript_entry(
+                &ids,
+                4,
+                Some(turn_id),
+                TranscriptKind::ToolResult,
+                r#"{"exit_code":0,"stdout":"Filesystem Size Used Avail\n/dev/disk3s3s1 460Gi 17Gi 129Gi"}"#,
+                Some(serde_json::json!({
+                    "tool_call_id": "call-df",
+                    "name": "process"
+                })),
+            ),
+            // Anthropic `thinking_blocks` + `redacted_thinking` coverage.
+            transcript_entry(
+                &ids,
+                5,
+                Some(turn_id),
+                TranscriptKind::Assistant,
+                "",
+                Some(serde_json::json!({
+                    "thinking_blocks": [
+                        { "type": "redacted_thinking", "data": "enc" }
+                    ]
+                })),
+            ),
+            // Final assistant entry paired with `Completion` (Completion deduplicates prose but keeps Thinking!).
+            transcript_entry(
+                &ids,
+                6,
+                Some(turn_id),
+                TranscriptKind::Assistant,
+                "Disk summary: 460Gi total, 129Gi free.",
+                Some(serde_json::json!({
+                    "thinking_blocks": [
+                        { "type": "thinking", "thinking": "Summarize df -h output for the user." }
+                    ]
+                })),
+            ),
+            transcript_entry(
+                &ids,
+                7,
+                Some(turn_id),
+                TranscriptKind::Completion,
+                "Disk summary: 460Gi total, 129Gi free.",
+                Some(serde_json::json!({
+                    "reasoning_content": "Summarize df -h output for the user."
+                })),
+            ),
+        ];
+
+        let mut model = SessionUiModel {
+            size: (120, 38),
+            ..Default::default()
+        };
+        let _ = reduce(&mut model, SessionUiInput::Snapshot(vec![durable]));
+        let initial = rendered(&model, 120, 38);
+        assert!(
+            initial.contains("▸ Thought · Step 1: inspect mounted APFS volumes…"),
+            "{initial}"
+        );
+        assert!(
+            initial.contains("▸ Thought · [Redacted reasoning]"),
+            "{initial}"
+        );
+        assert!(
+            initial.contains("▸ Thought · Summarize df -h output for the user."),
+            "{initial}"
+        );
+        assert!(
+            initial.contains("Bash df -h") && initial.contains("^O details"),
+            "{initial}"
+        );
+        assert!(!initial.contains("Shell: df -h"), "{initial}");
+
+        // Click 1 on single `df -h` tool row -> expands (`Shell: df -h` + `^O hide` visible).
+        let buf0 = rendered_buffer(&model, 120, 38);
+        let (tool_x, tool_y) = find_text_row(&buf0, "Bash df -h").expect("collapsed df -h row");
+        click_row(&mut model, tool_x + 2, tool_y);
+        let expanded_tool = rendered(&model, 120, 38);
+        assert!(
+            expanded_tool.contains("process Run shell command: df -h (cwd: .)")
+                && expanded_tool.contains("Shell: df -h")
+                && expanded_tool.contains("^O hide"),
+            "single tool row did not expand on click:\n{expanded_tool}"
+        );
+
+        // Click 2 on expanded `process Run shell command: df -h` header -> collapses RIGHT BACK!
+        let buf1 = rendered_buffer(&model, 120, 38);
+        let (exp_tool_x, exp_tool_y) =
+            find_text_row(&buf1, "process Run shell command: df -h").expect("expanded df -h row");
+        click_row(&mut model, exp_tool_x + 2, exp_tool_y);
+        let recollapsed_tool = rendered(&model, 120, 38);
+        assert!(
+            recollapsed_tool.contains("Bash df -h")
+                && recollapsed_tool.contains("^O details")
+                && !recollapsed_tool.contains("Shell: df -h"),
+            "expanded single tool row failed to collapse on second click:\n{recollapsed_tool}"
+        );
+
+        // Click 1 on `▸ Thought · Step 1` -> expands >16-line reasoning with `… (10 more lines)`,
+        // then Click 2 on `▾ Thought` -> collapses RIGHT BACK!
+        let buf2 = rendered_buffer(&model, 120, 38);
+        let (th_x, th_y) =
+            find_text_row(&buf2, "▸ Thought · Step 1").expect("collapsed thought row");
+        click_row(&mut model, th_x + 2, th_y);
+        let expanded_thought = rendered(&model, 120, 38);
+        assert!(
+            expanded_thought.contains("▾ Thought")
+                && expanded_thought.contains("Step 16: inspect mounted APFS volumes")
+                && expanded_thought.contains("… (10 more lines)"),
+            "{expanded_thought}"
+        );
+        let buf3 = rendered_buffer(&model, 120, 38);
+        let (th_open_x, th_open_y) =
+            find_text_row(&buf3, "▾ Thought").expect("expanded thought header");
+        click_row(&mut model, th_open_x + 2, th_open_y);
+        let recollapsed_thought = rendered(&model, 120, 38);
+        assert!(
+            recollapsed_thought.contains("▸ Thought · Step 1")
+                && !recollapsed_thought.contains("Step 16: inspect mounted APFS volumes"),
+            "{recollapsed_thought}"
+        );
+
+        // Ctrl+O globally expands both tools and thoughts; clicking an expanded tool header collapses tools back!
+        let _ = reduce(
+            &mut model,
+            SessionUiInput::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+        );
+        assert!(model.tools_expanded);
+        let all_open_buf = rendered_buffer(&model, 120, 38);
+        let (all_tool_x, all_tool_y) =
+            find_text_row(&all_open_buf, "process Run shell command: df -h")
+                .expect("globally expanded tool header");
+        click_row(&mut model, all_tool_x + 2, all_tool_y);
+        assert!(!model.tools_expanded);
+        assert!(!rendered(&model, 120, 38).contains("Shell: df -h"));
+
+        // Terminated (`Failed`) turn with an unmatched `"started"` system marker must NOT stay stuck
+        // in `ActivityState::Running` (`>_ process`), folding cleanly to `Recorded` (`·`).
+        let failed_turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+        let mut failed_sess = snapshot(SessionLifecycle::Failed);
+        failed_sess.active_turn_id = None;
+        failed_sess.latest_turn_id = Some(failed_turn_id);
+        failed_sess.turns.push(SessionTurnSummary {
+            turn_id: failed_turn_id,
+            parent_turn_id: None,
+            turn_ordinal: 2,
+            turn_revision: 3,
+            status: SessionTurnStatus::Failed,
+            failure_code: Some(FailureCode::RuntimeFailed),
+            completed_at_ms: Some(200),
+        });
+        failed_sess.transcript.entries = vec![
+            transcript_entry(
+                &ids,
+                1,
+                Some(failed_turn_id),
+                TranscriptKind::ToolCall,
+                "Run shell command: du -sh ~ (cwd: .)",
+                Some(serde_json::json!({
+                    "descriptor": {
+                        "effect_id": "eff-du",
+                        "tool_call_id": "call-du",
+                        "name": "process",
+                        "input": { "shell": "du -sh ~" }
+                    }
+                })),
+            ),
+            transcript_entry(
+                &ids,
+                2,
+                Some(failed_turn_id),
+                TranscriptKind::System,
+                "started",
+                Some(serde_json::json!({ "status": "started", "effect_id": "eff-du" })),
+            ),
+        ];
+        let projected_failed = project_transcript(&failed_sess);
+        assert!(matches!(
+            &projected_failed[0].items[0],
+            PresentationItem::Action {
+                state: ActivityState::Recorded,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn upward_transcript_pagination_and_reconciled_session_continuation_cover_all_ui_paths() {
+        use latte_core::TranscriptPage;
+        let ids = SystemIdSource::default();
+        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+        let mut sess = snapshot(SessionLifecycle::Ready);
+        let sid = sess.session_id;
+        sess.latest_turn_id = Some(turn_id);
+        sess.turns = vec![SessionTurnSummary {
+            turn_id,
+            parent_turn_id: None,
+            turn_ordinal: 1,
+            turn_revision: 4,
+            status: SessionTurnStatus::Completed,
+            failure_code: None,
+            completed_at_ms: Some(100),
+        }];
+        // Populate tail sequences 11..=35 with `has_more = true`.
+        sess.transcript = TranscriptPage {
+            entries: (11_u64..=35_u64)
+                .map(|seq| {
+                    transcript_entry(
+                        &ids,
+                        seq,
+                        Some(turn_id),
+                        if seq % 2 == 1 {
+                            TranscriptKind::User
+                        } else {
+                            TranscriptKind::Assistant
+                        },
+                        &format!("card-{seq}"),
+                        None,
+                    )
+                })
+                .collect(),
+            next_after: Some(35),
+            has_more: true,
+        };
+
+        let mut model = SessionUiModel {
+            size: (120, 20),
+            ..SessionUiModel::default()
+        };
+        let _ = reduce(&mut model, SessionUiInput::SessionOpened(Box::new(sess)));
+
+        // Scroll to the top via `Home` in Navigation focus -> emits `LoadOlderTranscript`!
+        model.focus = SessionFocus::Navigation;
+        let _ = rendered(&model, 120, 20);
+        let home_actions = reduce(&mut model, key(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(
+            home_actions,
+            vec![SessionUiAction::LoadOlderTranscript {
+                session_id: sid,
+                before_sequence: 11,
+            }]
+        );
+        assert_eq!(model.loading_older_transcript, Some((sid, 11)));
+        model.focus = SessionFocus::Composer;
+
+        // Duplicate `PageUp` or banner click while loading is deduplicated (no duplicate HTTP storm).
+        assert!(reduce(&mut model, key(KeyCode::PageUp, KeyModifiers::NONE)).is_empty());
+
+        // Error clears loading flag and surfaces feedback without corrupting existing entries.
+        let _ = reduce(
+            &mut model,
+            SessionUiInput::OlderTranscriptError {
+                session_id: sid,
+                before_sequence: 11,
+                error: "temporary network error".into(),
+            },
+        );
+        assert!(model.loading_older_transcript.is_none());
+
+        // Clicking the `[↑ earlier transcript cards are omitted — click or scroll up to load]` banner triggers load!
+        let buf = rendered_buffer(&model, 120, 20);
+        let (bx, by) = find_text_row(&buf, "earlier transcript cards are omitted")
+            .expect("omitted banner at top of transcript");
+        let _ = reduce(
+            &mut model,
+            SessionUiInput::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: bx + 2,
+                row: by,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        let click_actions = reduce(
+            &mut model,
+            SessionUiInput::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: bx + 2,
+                row: by,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert_eq!(
+            click_actions,
+            vec![SessionUiAction::LoadOlderTranscript {
+                session_id: sid,
+                before_sequence: 11,
+            }]
+        );
+
+        // Deliver page 6..=10 (plus duplicate 11 to test dedup) with `has_more = true`.
+        let _ = reduce(
+            &mut model,
+            SessionUiInput::OlderTranscriptLoaded {
+                session_id: sid,
+                before_sequence: 11,
+                page: Box::new(TranscriptPage {
+                    entries: (6_u64..=11_u64)
+                        .map(|seq| {
+                            transcript_entry(
+                                &ids,
+                                seq,
+                                Some(turn_id),
+                                TranscriptKind::Assistant,
+                                &format!("card-{seq}"),
+                                None,
+                            )
+                        })
+                        .collect(),
+                    next_after: Some(11),
+                    has_more: true,
+                }),
+            },
+        );
+        assert!(model.loading_older_transcript.is_none());
+        assert_eq!(
+            model.sessions[0]
+                .transcript
+                .entries
+                .first()
+                .unwrap()
+                .sequence,
+            6
+        );
+        assert!(model.sessions[0].transcript.has_more);
+
+        // Live tail refresh (`SessionUiInput::Snapshot` carrying only tail 12..=36) MUST preserve prepended 6..=11!
+        let mut refreshed_tail = model.sessions[0].clone();
+        refreshed_tail.session_revision += 1;
+        refreshed_tail.sequence = 36;
+        refreshed_tail.transcript = TranscriptPage {
+            entries: (12_u64..=36_u64)
+                .map(|seq| {
+                    transcript_entry(
+                        &ids,
+                        seq,
+                        Some(turn_id),
+                        TranscriptKind::Assistant,
+                        &format!("card-{seq}"),
+                        None,
+                    )
+                })
+                .collect(),
+            next_after: Some(36),
+            has_more: true,
+        };
+        let _ = reduce(&mut model, SessionUiInput::Snapshot(vec![refreshed_tail]));
+        assert_eq!(
+            model.sessions[0]
+                .transcript
+                .entries
+                .first()
+                .unwrap()
+                .sequence,
+            6,
+            "live snapshot refresh must preserve already-loaded older transcript cards"
+        );
+        assert_eq!(
+            model.sessions[0]
+                .transcript
+                .entries
+                .last()
+                .unwrap()
+                .sequence,
+            36
+        );
+        assert!(model.sessions[0].transcript.has_more);
+
+        // Mouse wheel `ScrollUp` at the top triggers the final page 1..=5 (`has_more = false`).
+        model.scroll = u16::MAX;
+        let _ = rendered(&model, 120, 20);
+        let wheel_actions = reduce(
+            &mut model,
+            SessionUiInput::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert_eq!(
+            wheel_actions,
+            vec![SessionUiAction::LoadOlderTranscript {
+                session_id: sid,
+                before_sequence: 6,
+            }]
+        );
+        let _ = reduce(
+            &mut model,
+            SessionUiInput::OlderTranscriptLoaded {
+                session_id: sid,
+                before_sequence: 6,
+                page: Box::new(TranscriptPage {
+                    entries: (1_u64..=5_u64)
+                        .map(|seq| {
+                            transcript_entry(
+                                &ids,
+                                seq,
+                                Some(turn_id),
+                                TranscriptKind::User,
+                                &format!("card-{seq}"),
+                                None,
+                            )
+                        })
+                        .collect(),
+                    next_after: Some(5),
+                    has_more: false,
+                }),
+            },
+        );
+        assert!(!model.sessions[0].transcript.has_more);
+        assert_eq!(
+            model.sessions[0]
+                .transcript
+                .entries
+                .first()
+                .unwrap()
+                .sequence,
+            1
+        );
+
+        // Reconciled `Failed` session renders `Reconciled` in WhisperBar and unlocks follow-up submission!
+        let rec_turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+        let mut rec_sess = snapshot(SessionLifecycle::Failed);
+        let rec_sid = rec_sess.session_id;
+        let rec_rev = rec_sess.session_revision;
+        rec_sess.active_turn_id = None;
+        rec_sess.latest_turn_id = Some(rec_turn_id);
+        rec_sess.turns = vec![SessionTurnSummary {
+            turn_id: rec_turn_id,
+            parent_turn_id: None,
+            turn_ordinal: 1,
+            turn_revision: 3,
+            status: SessionTurnStatus::Failed,
+            failure_code: Some(FailureCode::RuntimeFailed),
+            completed_at_ms: Some(200),
+        }];
+        rec_sess.transcript = TranscriptPage {
+            entries: vec![transcript_entry(
+                &ids,
+                1,
+                Some(rec_turn_id),
+                TranscriptKind::Failure,
+                "unknown effect acknowledged failed; turn aborted",
+                None,
+            )],
+            next_after: Some(1),
+            has_more: false,
+        };
+        let _ = reduce(
+            &mut model,
+            SessionUiInput::SessionOpened(Box::new(rec_sess)),
+        );
+        let rec_screen = rendered(&model, 120, 24);
+        assert!(
+            rec_screen.contains("Reconciled"),
+            "WhisperBar should display Reconciled state:\n{rec_screen}"
+        );
+        assert!(
+            !rec_screen.contains("Session ended with a terminal failure"),
+            "reconciled session must not show bricked terminal failure lock:\n{rec_screen}"
+        );
+        let _ = reduce(&mut model, SessionUiInput::Paste("发生了什么错误？".into()));
+        let submit_actions = reduce(&mut model, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            submit_actions.iter().any(|action| matches!(
+                action,
+                SessionUiAction::FollowUp {
+                    session_id,
+                    expected_session_revision,
+                    prompt,
+                    ..
+                } if *session_id == rec_sid && *expected_session_revision == rec_rev && prompt == "发生了什么错误？"
+            )),
+            "expected FollowUp action on reconciled session, got {submit_actions:?}"
+        );
+
+        // Calibrated high-token-density ContextUsage reflects token fill % in header (`Context 84% ~5898/7000 tokens`).
+        let mut calibrated_usage = usage(5_898, 28_000, 0, false);
+        calibrated_usage.estimated_used_tokens = 5_898;
+        calibrated_usage.estimated_budget_tokens = 7_000;
+        let _ = reduce(
+            &mut model,
+            SessionUiInput::ContextUsage {
+                session_id: rec_sid,
+                usage: Box::new(calibrated_usage),
+            },
+        );
+        let calibrated_header = rendered(&model, 120, 24);
+        assert!(
+            calibrated_header.contains("Context 84%"),
+            "calibrated token fill should render 84% instead of 21%:\n{calibrated_header}"
+        );
+
+        // Pre-compaction older history (`has_more == false`, `CompactSummary` starting at seq > 1)
+        // remains upward-paginatable until sequence 1 is reached!
+        let mut comp_sess = snapshot(SessionLifecycle::Ready);
+        let comp_sid = comp_sess.session_id;
+        let comp_turn = TurnId::from_uuid(ids.next_uuid_v7());
+        comp_sess.transcript = TranscriptPage {
+            entries: vec![transcript_entry(
+                &ids,
+                10,
+                Some(comp_turn),
+                TranscriptKind::CompactSummary,
+                "Compacted summary",
+                None,
+            )],
+            next_after: Some(10),
+            has_more: false,
+        };
+        let _ = reduce(
+            &mut model,
+            SessionUiInput::SessionOpened(Box::new(comp_sess)),
+        );
+        assert!(rendered(&model, 120, 24).contains("earlier transcript cards are omitted"));
+        let comp_page_up = reduce(&mut model, key(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(
+            comp_page_up,
+            vec![SessionUiAction::LoadOlderTranscript {
+                session_id: comp_sid,
+                before_sequence: 10,
+            }]
+        );
+        let _ = reduce(
+            &mut model,
+            SessionUiInput::OlderTranscriptLoaded {
+                session_id: comp_sid,
+                before_sequence: 10,
+                page: Box::new(TranscriptPage {
+                    entries: vec![transcript_entry(
+                        &ids,
+                        1,
+                        Some(comp_turn),
+                        TranscriptKind::User,
+                        "pre-compaction anchor",
+                        None,
+                    )],
+                    next_after: Some(1),
+                    has_more: false,
+                }),
+            },
+        );
+        let after_comp_page = rendered(&model, 120, 24);
+        assert!(after_comp_page.contains("pre-compaction anchor"));
+        assert!(!after_comp_page.contains("earlier transcript cards are omitted"));
     }
 }

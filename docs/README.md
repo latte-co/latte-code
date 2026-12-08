@@ -1,6 +1,7 @@
 # Latte Code Documentation
 
 - [Project Overview](../README.md): installation, CLI/TUI usage, layered `latte-code.jsonc` Provider configuration, environment-variable secret references, safety mechanisms, and development checks.
+- [TUI Design Language & Control System](../DESIGN.md): cell-grid optical surface planes, 4-rung ink hierarchy, surgical semantic accents, closed 12-glyph vocabulary, stateless `crates/latte-tui/src/ui/` widget catalog, Dual-Pane Pair Workbench, and above-composer `FloatTray` / `SafetyTray` specifications.
 - [Capability Roadmap](roadmap.md): dependency-layered product capability checklist; an item is checked only when implemented and backed by automated verification.
 - [Architecture](design/architecture-overview.md): crate layout and runtime boundaries of the current Rust implementation.
 - [Concept Alignment](design/concept-alignment.md): `Session`/`Turn`/`Round` concept hierarchy, the `Thread` -> `Session` and `Run` -> `Turn` rename batches, and remaining structural work.

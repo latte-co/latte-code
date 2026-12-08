@@ -220,6 +220,22 @@ impl ProviderDefinition {
         self.models_catalog().name(selected)
     }
 
+    const fn default_max_tokens(&self) -> Option<u32> {
+        match self {
+            Self::OpenaiChat { max_tokens, .. } | Self::AnthropicMessages { max_tokens, .. } => {
+                *max_tokens
+            }
+        }
+    }
+
+    const fn timeout_ms(&self) -> u64 {
+        match self {
+            Self::OpenaiChat { timeout_ms, .. } | Self::AnthropicMessages { timeout_ms, .. } => {
+                *timeout_ms
+            }
+        }
+    }
+
     fn require_model(&self, provider: &str, selected: &str) -> Result<(), RegistryError> {
         if self.available_models().contains(&selected) {
             Ok(())
@@ -566,6 +582,17 @@ impl ProviderRegistry {
             .and_then(|options| options.context_window)
     }
 
+    /// Returns the effective `max_tokens` output limit configured on the model
+    /// or its provider definition, if any.
+    #[must_use]
+    pub fn model_max_tokens(&self, provider: &str, model: &str) -> Option<u32> {
+        let definition = self.config.providers.get(provider)?;
+        definition
+            .model_options(model)
+            .and_then(|options| options.max_tokens)
+            .or_else(|| definition.default_max_tokens())
+    }
+
     #[must_use]
     pub fn provider_tool_presentation(&self, provider: &str) -> Option<ToolPresentationStyle> {
         self.config
@@ -603,7 +630,14 @@ impl ProviderRegistry {
         // match). See `legacy_placeholder_tools_fingerprint`.
         let legacy_tools_fingerprint =
             legacy_placeholder_tools_fingerprint(tools, &proposed.aliases)?;
-        if !binding_matches_with_legacy_tools(binding, &proposed, &legacy_tools_fingerprint) {
+        let legacy_config_fingerprint =
+            legacy_60s_timeout_config_fingerprint(definition, &binding.model)?;
+        if !binding_matches_with_legacy_tools(
+            binding,
+            &proposed,
+            &legacy_tools_fingerprint,
+            legacy_config_fingerprint.as_deref(),
+        ) {
             return Err(RegistryError::BindingMismatch(
                 "provider binding, aliases, credential reference/generation, or data scope changed"
                     .into(),
@@ -964,64 +998,87 @@ struct AliasedProvider<P> {
     style: ToolPresentationStyle,
 }
 
-impl<P: Provider> Provider for AliasedProvider<P> {
-    fn complete(
+impl<P> AliasedProvider<P> {
+    fn lower_request(
         &self,
         mut request: ProviderRequest,
-        context: ProviderContext,
-    ) -> ProviderFuture<'_> {
+    ) -> Result<ProviderRequest, ProviderError> {
         let style = self.style;
-        let lowered = (|| {
-            for tool in &mut request.tools {
-                let canonical = tool.name.clone();
-                let wire = self.forward.get(&canonical).cloned().ok_or_else(|| {
-                    ProviderError::Malformed("tool binding does not contain a declaration".into())
-                })?;
-                present_tool_descriptor(tool, &canonical, wire, style);
-            }
-            for message in &mut request.messages {
-                match message {
-                    Message::Assistant { tool_calls, .. } => {
-                        for call in tool_calls {
-                            let canonical = call.name.clone();
-                            call.name = self.forward.get(&canonical).cloned().ok_or_else(|| {
-                                ProviderError::Malformed(
-                                    "historical tool call is not in the pinned binding".into(),
-                                )
-                            })?;
-                            if style == ToolPresentationStyle::ClaudeCode {
-                                call.input =
-                                    canonical_input_to_claude_wire(&canonical, &call.input);
-                            }
+        for tool in &mut request.tools {
+            let canonical = tool.name.clone();
+            let wire = self.forward.get(&canonical).cloned().ok_or_else(|| {
+                ProviderError::Malformed("tool binding does not contain a declaration".into())
+            })?;
+            present_tool_descriptor(tool, &canonical, wire, style);
+        }
+        for message in &mut request.messages {
+            match message {
+                Message::Assistant { tool_calls, .. } => {
+                    for call in tool_calls {
+                        let canonical = call.name.clone();
+                        call.name = self.forward.get(&canonical).cloned().ok_or_else(|| {
+                            ProviderError::Malformed(
+                                "historical tool call is not in the pinned binding".into(),
+                            )
+                        })?;
+                        if style == ToolPresentationStyle::ClaudeCode {
+                            call.input = canonical_input_to_claude_wire(&canonical, &call.input);
                         }
                     }
-                    Message::Tool {
-                        name: Some(name), ..
-                    } => {
-                        *name = self.forward.get(name).cloned().ok_or_else(|| {
-                            ProviderError::Malformed(
-                                "historical tool result is not in the pinned binding".into(),
-                            )
-                        })?
-                    }
-                    _ => {}
                 }
+                Message::Tool {
+                    name: Some(name), ..
+                } => {
+                    *name = self.forward.get(name).cloned().ok_or_else(|| {
+                        ProviderError::Malformed(
+                            "historical tool result is not in the pinned binding".into(),
+                        )
+                    })?
+                }
+                _ => {}
             }
-            Ok(request)
-        })();
+        }
+        Ok(request)
+    }
+
+    fn lift_response(
+        &self,
+        mut outcome: crate::provider::ProviderResponse,
+    ) -> Result<crate::provider::ProviderResponse, ProviderError> {
+        let style = self.style;
+        for call in &mut outcome.tool_calls {
+            let canonical = self.reverse.get(&call.name).cloned().ok_or_else(|| {
+                ProviderError::Malformed("provider returned an unknown tool alias".into())
+            })?;
+            if style == ToolPresentationStyle::ClaudeCode {
+                call.input = claude_wire_input_to_canonical(&canonical, &call.input);
+            }
+            call.name = canonical;
+        }
+        Ok(outcome)
+    }
+}
+
+impl<P: Provider> Provider for AliasedProvider<P> {
+    fn complete(&self, request: ProviderRequest, context: ProviderContext) -> ProviderFuture<'_> {
+        let lowered = self.lower_request(request);
         Box::pin(async move {
             let request = lowered?;
-            let mut outcome = self.inner.complete(request, context).await?;
-            for call in &mut outcome.tool_calls {
-                let canonical = self.reverse.get(&call.name).cloned().ok_or_else(|| {
-                    ProviderError::Malformed("provider returned an unknown tool alias".into())
-                })?;
-                if style == ToolPresentationStyle::ClaudeCode {
-                    call.input = claude_wire_input_to_canonical(&canonical, &call.input);
-                }
-                call.name = canonical;
-            }
-            Ok(outcome)
+            let outcome = self.inner.complete(request, context).await?;
+            self.lift_response(outcome)
+        })
+    }
+
+    fn complete_text_only(
+        &self,
+        request: ProviderRequest,
+        context: ProviderContext,
+    ) -> ProviderFuture<'_> {
+        let lowered = self.lower_request(request);
+        Box::pin(async move {
+            let request = lowered?;
+            let outcome = self.inner.complete_text_only(request, context).await?;
+            self.lift_response(outcome)
         })
     }
     #[cfg(test)]
@@ -1422,8 +1479,11 @@ fn valid_wire_name(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
+const DEFAULT_PROVIDER_TIMEOUT_MS: u64 = 120_000;
+const LEGACY_DEFAULT_PROVIDER_TIMEOUT_MS: u64 = 60_000;
+
 fn default_timeout() -> u64 {
-    60_000
+    DEFAULT_PROVIDER_TIMEOUT_MS
 }
 const fn default_streaming() -> bool {
     true
@@ -1520,17 +1580,40 @@ fn legacy_placeholder_tools_fingerprint(
 /// exactly; only `tools_fingerprint` is allowed to be the legacy placeholder
 /// description hash for the identical tool set (see
 /// [`legacy_placeholder_tools_fingerprint`]).
+fn legacy_60s_timeout_config_fingerprint(
+    definition: &ProviderDefinition,
+    selected_model: &str,
+) -> Result<Option<String>, RegistryError> {
+    if definition.timeout_ms() != DEFAULT_PROVIDER_TIMEOUT_MS {
+        return Ok(None);
+    }
+    let mut value = semantic_definition_for_model(definition, selected_model)?;
+    if let Some(provider_obj) = value
+        .get_mut("provider")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        provider_obj.insert(
+            "timeout_ms".into(),
+            serde_json::json!(LEGACY_DEFAULT_PROVIDER_TIMEOUT_MS),
+        );
+    }
+    Ok(Some(fingerprint(&value)))
+}
+
 fn binding_matches_with_legacy_tools(
     stored: &SessionProviderBinding,
     proposed: &SessionProviderBinding,
     legacy_tools_fingerprint: &str,
+    legacy_config_fingerprint: Option<&str>,
 ) -> bool {
+    let config_matches = stored.config_fingerprint == proposed.config_fingerprint
+        || legacy_config_fingerprint == Some(stored.config_fingerprint.as_str());
     let identity_matches = stored.binding_version == proposed.binding_version
         && stored.provider_name == proposed.provider_name
         && stored.provider_type == proposed.provider_type
         && stored.protocol == proposed.protocol
         && stored.model == proposed.model
-        && stored.config_fingerprint == proposed.config_fingerprint
+        && config_matches
         && stored.credential_ref_id == proposed.credential_ref_id
         && stored.data_scope_id == proposed.data_scope_id
         && stored.credential_generation == proposed.credential_generation
@@ -2582,5 +2665,147 @@ mod tests {
         );
         assert_eq!(builtin_mapped["shell"], "export FOO=1");
         assert!(builtin_mapped.get("argv").is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn default_timeout_is_120s_model_max_tokens_resolves_and_legacy_60s_fingerprints_upgrade_cleanly()
+     {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0_u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&raw[..pos + 4]);
+                    let len = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= pos + 4 + len {
+                        tx.send(
+                            serde_json::from_slice::<serde_json::Value>(
+                                &raw[pos + 4..pos + 4 + len],
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap();
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"ALIASED-TEXT-ONLY"},"finish_reason":"stop"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let current_reg = ProviderRegistry::parse_jsonc(&format!(
+            r#"{{
+                version: 1,
+                default_model: "p/m",
+                providers: {{
+                    p: {{
+                        type: "openai-chat",
+                        streaming: false,
+                        tool_style: "claude_code",
+                        endpoint: "http://{addr}/v1/chat/completions",
+                        api_key: "k",
+                        models: {{
+                            m: {{ options: {{ context_window: 64000, max_tokens: 4096 }} }}
+                        }}
+                    }}
+                }}
+            }}"#
+        ))
+        .unwrap();
+        assert_eq!(current_reg.config.providers["p"].timeout_ms(), 120_000);
+        assert_eq!(current_reg.model_context_window("p", "m"), Some(64_000));
+        assert_eq!(current_reg.model_max_tokens("p", "m"), Some(4_096));
+        assert_eq!(current_reg.model_max_tokens("p", "missing"), None);
+
+        // A session created under the pre-upgrade 60_000 ms default timeout
+        // still resolves cleanly without a spurious `BindingMismatch`.
+        let legacy_60s_reg = ProviderRegistry::parse_jsonc(&format!(
+            r#"{{
+                version: 1,
+                default_model: "p/m",
+                providers: {{
+                    p: {{
+                        type: "openai-chat",
+                        timeout_ms: 60000,
+                        streaming: false,
+                        tool_style: "claude_code",
+                        endpoint: "http://{addr}/v1/chat/completions",
+                        api_key: "k",
+                        models: {{
+                            m: {{ options: {{ context_window: 64000, max_tokens: 4096 }} }}
+                        }}
+                    }}
+                }}
+            }}"#
+        ))
+        .unwrap();
+        let descriptors = vec![tool("read_file")];
+        let legacy_binding = legacy_60s_reg
+            .session_binding_for_model("p", "m", &descriptors)
+            .unwrap();
+        let current_binding = current_reg
+            .session_binding_for_model("p", "m", &descriptors)
+            .unwrap();
+        assert_ne!(
+            legacy_binding.config_fingerprint,
+            current_binding.config_fingerprint
+        );
+        let resolved = current_reg
+            .resolve_session_bound(&legacy_binding, &descriptors)
+            .expect("legacy 60s default session fingerprint must resolve seamlessly");
+
+        // Meanwhile, a genuinely tampered fingerprint still fails closed!
+        let mut tampered = legacy_binding.clone();
+        tampered.config_fingerprint = "tampered-fingerprint".into();
+        assert!(matches!(
+            current_reg.resolve_session_bound(&tampered, &descriptors),
+            Err(RegistryError::BindingMismatch(_))
+        ));
+
+        // `AliasedProvider::complete_text_only` forwards `tool_choice: "none"` with mapped tools.
+        let text_only = resolved
+            .provider
+            .complete_text_only(
+                ProviderRequest {
+                    session_ref: "s".into(),
+                    tools: descriptors,
+                    messages: vec![Message::User {
+                        content: "summarize".into(),
+                    }],
+                },
+                test_provider_context(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(text_only.message.as_deref(), Some("ALIASED-TEXT-ONLY"));
+        let wire = rx.recv().unwrap();
+        assert_eq!(wire["tool_choice"], "none");
+        assert_eq!(wire["tools"][0]["function"]["name"], "Read");
     }
 }

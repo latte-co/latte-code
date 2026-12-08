@@ -333,6 +333,13 @@ pub(crate) struct VerificationRecord {
     pub summary: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TurnBaselineState {
+    Uncaptured,
+    Captured,
+    Skipped,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct MaterializingPrepared {
     pub user_entry: TranscriptEntry,
@@ -994,6 +1001,17 @@ impl Storage {
             }
             tx.commit()?;
         }
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_file_snapshots(\
+             scope TEXT NOT NULL,\
+             path TEXT NOT NULL,\
+             hash TEXT NOT NULL,\
+             size INTEGER NOT NULL,\
+             modified_ns TEXT NOT NULL,\
+             updated_at_ms INTEGER NOT NULL,\
+             PRIMARY KEY(scope, path)\
+             );",
+        )?;
         let integrity: String =
             connection.pragma_query_value(None, "integrity_check", |row| row.get(0))?;
         if integrity != "ok" {
@@ -2463,22 +2481,6 @@ impl Storage {
                 actual: current_mode,
             });
         }
-        if lifecycle != "ready"
-            || tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM session_active_turns WHERE session_id=?1)",
-                [session_id.to_string()],
-                |row| row.get::<_, bool>(0),
-            )?
-        {
-            return Err(StorageError::InvalidData(
-                "follow-up requires a ready session with no active child".into(),
-            ));
-        }
-        if latest.is_none() && fork_parent.is_none() {
-            return Err(StorageError::InvalidData(
-                "follow-up session has no completed child".into(),
-            ));
-        }
         let parent_state = latest
             .as_ref()
             .map(|parent| {
@@ -2491,16 +2493,46 @@ impl Storage {
                 .and_then(|state| serde_json::from_str::<TurnState>(&state).map_err(invalid_json))
             })
             .transpose()?;
+        let parent_is_continuable_failed = match (&latest, &parent_state) {
+            (Some(tid), Some(parent)) => is_continuable_failed_turn(&tx, tid, parent)?,
+            _ => false,
+        };
+        let lifecycle_accepts = matches!(lifecycle.as_str(), "ready" | "interrupted")
+            || (lifecycle == "failed" && parent_is_continuable_failed);
+        if !lifecycle_accepts
+            || tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_active_turns WHERE session_id=?1)",
+                [session_id.to_string()],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(StorageError::InvalidData(
+                "follow-up requires a ready session (or interrupted/cancelled/reconciled session) with no active child"
+                    .into(),
+            ));
+        }
+        if latest.is_none() && fork_parent.is_none() {
+            return Err(StorageError::InvalidData(
+                "follow-up session has no completed child".into(),
+            ));
+        }
         if parent_state.as_ref().is_some_and(|parent| {
-            parent.status != TurnStatus::Completed
-                && !(parent.status == TurnStatus::Failed
+            let can_follow = matches!(
+                parent.status,
+                TurnStatus::Completed | TurnStatus::Interrupted
+            ) || parent_is_continuable_failed
+                || (parent.status == TurnStatus::Failed
                     && parent.failure.as_ref().is_some_and(|failure| {
                         failure.retryability == Retryability::Retryable
-                            || failure.code == FailureCode::PermissionDenied
-                    }))
+                            || matches!(
+                                failure.code,
+                                FailureCode::PermissionDenied | FailureCode::Cancelled
+                            )
+                    }));
+            !can_follow
         }) {
             return Err(StorageError::InvalidData(
-                "follow-up parent must be completed, retryably failed, or permission-denied".into(),
+                "follow-up parent must be completed, interrupted, cancelled, reconciled, retryably failed, or permission-denied".into(),
             ));
         }
         let ordinal: u64 = from_i64(tx.query_row(
@@ -2706,11 +2738,25 @@ impl Storage {
         if !authoritative {
             return Err(StorageError::LeaseLost);
         }
-        let (revision, sequence, lifecycle, current_binding): (i64, i64, String, String) = tx
+        let (revision, sequence, lifecycle, current_binding, latest_turn): (
+            i64,
+            i64,
+            String,
+            String,
+            Option<String>,
+        ) = tx
             .query_row(
-                "SELECT revision,last_seq,lifecycle,binding_json FROM sessions WHERE session_id=?1",
+                "SELECT revision,last_seq,lifecycle,binding_json,latest_turn_id FROM sessions WHERE session_id=?1",
                 [session_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .optional()?
             .ok_or(StorageError::SessionNotFound(session_id))?;
@@ -2721,7 +2767,25 @@ impl Storage {
                 actual: revision,
             });
         }
-        if lifecycle != "ready"
+        let latest_continuable_failed = match latest_turn.as_ref() {
+            Some(tid) => {
+                let state = tx
+                    .query_row(
+                        "SELECT state_json FROM turns WHERE turn_id=?1",
+                        [tid],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(StorageError::from)
+                    .and_then(|raw| {
+                        serde_json::from_str::<TurnState>(&raw).map_err(invalid_json)
+                    })?;
+                is_continuable_failed_turn(&tx, tid, &state)?
+            }
+            None => false,
+        };
+        let lifecycle_accepts = matches!(lifecycle.as_str(), "ready" | "interrupted")
+            || (lifecycle == "failed" && latest_continuable_failed);
+        if !lifecycle_accepts
             || tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM session_active_turns WHERE session_id=?1)",
                 [session_id.to_string()],
@@ -2729,7 +2793,8 @@ impl Storage {
             )?
         {
             return Err(StorageError::InvalidData(
-                "model switching requires a ready session with no active child".into(),
+                "model switching requires a ready session (or interrupted/cancelled/reconciled session) with no active child"
+                    .into(),
             ));
         }
         let current_binding: SessionProviderBinding =
@@ -2813,6 +2878,95 @@ impl Storage {
     ) -> Result<SessionSnapshot, StorageError> {
         let conn = self.connection.lock().expect("storage mutex poisoned");
         current_session_snapshot(&conn, session_id, limit)
+    }
+
+    pub(crate) fn session_transcript_before_v2(
+        &self,
+        session_id: latte_core::SessionId,
+        before_sequence: Option<u64>,
+        limit: usize,
+    ) -> Result<TranscriptPage, StorageError> {
+        let conn = self.connection.lock().expect("storage mutex poisoned");
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id=?1 AND lifecycle <> 'materializing')",
+            [session_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StorageError::SessionNotFound(session_id));
+        }
+        let Some(before) = before_sequence else {
+            return session_transcript_tail(&conn, session_id, limit);
+        };
+        let bounded_limit = limit.clamp(1, SESSION_PROJECTION_TRANSCRIPT_LIMIT);
+        let mut newest_first = conn
+            .prepare(
+                "SELECT entry_json FROM conversation_outbox WHERE session_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3",
+            )?
+            .query_map(
+                params![
+                    session_id.to_string(),
+                    to_i64(before)?,
+                    i64::try_from(bounded_limit + 1)
+                        .map_err(|_| StorageError::InvalidData("page limit overflow".into()))?
+                ],
+                |row| row.get::<_, String>(0),
+            )?
+            .map(|row| {
+                row.map_err(StorageError::from)
+                    .and_then(|json| serde_json::from_str(&json).map_err(invalid_json))
+            })
+            .collect::<Result<Vec<TranscriptEntry>, StorageError>>()?;
+        let has_more = newest_first.len() > bounded_limit;
+        newest_first.truncate(bounded_limit);
+        newest_first.reverse();
+        let next_after = newest_first.last().map(|entry| entry.sequence);
+        Ok(TranscriptPage {
+            entries: newest_first,
+            next_after,
+            has_more,
+        })
+    }
+
+    pub(crate) fn save_file_snapshot(
+        &self,
+        scope: &str,
+        path: &str,
+        hash: &str,
+        size: u64,
+        modified_ns: u128,
+        now_ms: u64,
+    ) {
+        let Ok(size_i64) = to_i64(size) else {
+            return;
+        };
+        let Ok(now_i64) = to_i64(now_ms) else {
+            return;
+        };
+        let conn = self.connection.lock().expect("storage mutex poisoned");
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO session_file_snapshots(scope,path,hash,size,modified_ns,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![scope, path, hash, size_i64, modified_ns.to_string(), now_i64],
+        );
+    }
+
+    pub(crate) fn load_file_snapshot(
+        &self,
+        scope: &str,
+        path: &str,
+    ) -> Option<(String, u64, u128)> {
+        let conn = self.connection.lock().expect("storage mutex poisoned");
+        let (hash, size_raw, mod_raw): (String, i64, String) = conn
+            .query_row(
+                "SELECT hash,size,modified_ns FROM session_file_snapshots WHERE scope=?1 AND path=?2",
+                params![scope, path],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .ok()??;
+        let size = from_i64(size_raw).ok()?;
+        let modified_ns = mod_raw.parse::<u128>().ok()?;
+        Some((hash, size, modified_ns))
     }
 
     /// Snapshot whose transcript is the complete *projection window* rather
@@ -4381,7 +4535,7 @@ impl Storage {
     pub(crate) fn session_turn_mutation_summary(
         &self,
         turn_id: TurnId,
-    ) -> Result<(bool, Vec<crate::EffectAuthority>, bool), StorageError> {
+    ) -> Result<(TurnBaselineState, Vec<crate::EffectAuthority>, bool), StorageError> {
         let conn = self.connection.lock().expect("storage mutex poisoned");
         let (baseline_json, captured_raw): (String, i64) = conn
             .query_row(
@@ -4395,7 +4549,13 @@ impl Storage {
             })?;
         let baseline: std::collections::BTreeMap<String, String> =
             serde_json::from_str(&baseline_json).map_err(invalid_json)?;
-        let baseline_captured = captured_raw != 0 || !baseline.is_empty();
+        let baseline_state = if captured_raw < 0 {
+            TurnBaselineState::Skipped
+        } else if captured_raw > 0 || !baseline.is_empty() {
+            TurnBaselineState::Captured
+        } else {
+            TurnBaselineState::Uncaptured
+        };
         let mut stmt = conn.prepare(
             "SELECT e.effect_id, e.status, c.descriptor_json \
              FROM effects e \
@@ -4433,7 +4593,7 @@ impl Storage {
                 _ => {}
             }
         }
-        Ok((baseline_captured, file_mutations, mutating_process_ran))
+        Ok((baseline_state, file_mutations, mutating_process_ran))
     }
 
     pub(crate) fn is_turn_baseline_captured(&self, turn_id: TurnId) -> Result<bool, StorageError> {
@@ -4458,6 +4618,15 @@ impl Storage {
         conn.execute(
             "UPDATE turn_baselines SET manifest_json=?1, captured=1 WHERE turn_id=?2 AND captured=0",
             params![encoded, turn_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn mark_turn_baseline_skipped(&self, turn_id: TurnId) -> Result<(), StorageError> {
+        let conn = self.connection.lock().expect("storage mutex poisoned");
+        conn.execute(
+            "UPDATE turn_baselines SET captured=-1 WHERE turn_id=?1 AND captured=0",
+            [turn_id.to_string()],
         )?;
         Ok(())
     }
@@ -7494,6 +7663,31 @@ fn session_snapshot(
         },
         focus,
     })
+}
+
+fn is_continuable_failed_turn(
+    tx: &rusqlite::Transaction<'_>,
+    turn_id: &str,
+    state: &TurnState,
+) -> Result<bool, StorageError> {
+    if state.status != TurnStatus::Failed {
+        return Ok(false);
+    }
+    if state.failure.as_ref().is_some_and(|failure| {
+        failure.code == FailureCode::Cancelled
+            || (failure.code == FailureCode::RuntimeFailed
+                && failure
+                    .message
+                    .ends_with("acknowledged failed; turn aborted"))
+    }) {
+        return Ok(true);
+    }
+    tx.query_row(
+        r#"SELECT EXISTS(SELECT 1 FROM effects WHERE turn_id=?1 AND post_evidence_json='{"reconciliation":"acknowledged_failed"}')"#,
+        [turn_id],
+        |row| row.get::<_, bool>(0),
+    )
+    .map_err(StorageError::from)
 }
 
 fn current_session_snapshot(

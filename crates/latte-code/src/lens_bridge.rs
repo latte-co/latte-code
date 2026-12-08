@@ -323,18 +323,47 @@ fn map_preview(snap: FilePreviewSnapshot) -> ViewerFilePreview {
     }
 }
 
+fn is_noisy_git_diff_header(
+    text: &str,
+    kind: ViewerDiffLineKind,
+    has_staged_section: bool,
+) -> bool {
+    if kind != ViewerDiffLineKind::Metadata {
+        return false;
+    }
+    let trimmed = text.trim();
+    if !has_staged_section && trimmed == "── WORKTREE ──" {
+        return true;
+    }
+    trimmed.starts_with("diff --git ")
+        || trimmed.starts_with("index ")
+        || trimmed.starts_with("--- ")
+        || trimmed.starts_with("+++ ")
+        || trimmed.starts_with("old mode ")
+        || trimmed.starts_with("new mode ")
+        || trimmed.starts_with("new file mode ")
+        || trimmed.starts_with("deleted file mode ")
+        || trimmed.starts_with("similarity index ")
+        || trimmed.starts_with("rename from ")
+        || trimmed.starts_with("rename to ")
+}
+
 fn map_diff(snap: FileDiffSnapshot) -> ViewerFileDiff {
     let total_lines = snap.lines.len();
+    let has_staged_section = snap.lines.iter().any(|l| l.trim() == "── STAGED ──");
     let mut lines: Vec<ViewerDiffLine> = snap
         .lines
         .into_iter()
         .zip(snap.annotations)
         .take(MAX_VIEWER_DIFF_LINES)
-        .map(|(text, ann)| ViewerDiffLine {
-            text,
-            kind: map_diff_line_kind(ann.kind),
-            old_line: ann.old_line,
-            new_line: ann.new_line,
+        .filter_map(|(text, ann)| {
+            let kind = map_diff_line_kind(ann.kind);
+            (!is_noisy_git_diff_header(&text, kind, has_staged_section)).then_some(ViewerDiffLine {
+                text,
+                kind,
+                old_line: ann.old_line,
+                new_line: ann.new_line,
+            })
         })
         .collect();
     if total_lines > MAX_VIEWER_DIFF_LINES {
@@ -780,5 +809,94 @@ mod tests {
             ViewerDiffLineKind::Metadata
         );
         assert!(mapped.lines.last().unwrap().text.contains("truncated"));
+    }
+
+    #[test]
+    fn map_diff_strips_noisy_plumbing_headers_while_preserving_dual_sections() {
+        // Plumbing headers (`diff --git`, `index`, `---`, `+++`, solitary `── WORKTREE ──`) are stripped,
+        // while dual `── STAGED ──` + `── WORKTREE ──` section headers remain intact.
+        let mixed_snap = FileDiffSnapshot {
+            path: PathBuf::from("src/lib.rs"),
+            status: Some(FileStatus {
+                index: 'M',
+                worktree: 'M',
+            }),
+            lines: vec![
+                "── STAGED ──".into(),
+                "diff --git a/src/lib.rs b/src/lib.rs".into(),
+                "index 111..222 100644".into(),
+                "--- a/src/lib.rs".into(),
+                "+++ b/src/lib.rs".into(),
+                "@@ -1 +1 @@".into(),
+                "+staged".into(),
+                "── WORKTREE ──".into(),
+                "old mode 100644".into(),
+                "new mode 100755".into(),
+                "new file mode 100644".into(),
+                "deleted file mode 100644".into(),
+                "similarity index 98%".into(),
+                "rename from a.rs".into(),
+                "rename to b.rs".into(),
+                "@@ -2 +2 @@".into(),
+                "+worktree".into(),
+            ],
+            annotations: vec![
+                latte_lens::diff::DiffLineAnnotation {
+                    kind: DiffLineKind::Metadata,
+                    old_line: None,
+                    new_line: None,
+                };
+                5
+            ]
+            .into_iter()
+            .chain([
+                latte_lens::diff::DiffLineAnnotation {
+                    kind: DiffLineKind::Hunk,
+                    old_line: None,
+                    new_line: None,
+                },
+                latte_lens::diff::DiffLineAnnotation {
+                    kind: DiffLineKind::Addition,
+                    old_line: None,
+                    new_line: Some(1),
+                },
+            ])
+            .chain(vec![
+                latte_lens::diff::DiffLineAnnotation {
+                    kind: DiffLineKind::Metadata,
+                    old_line: None,
+                    new_line: None,
+                };
+                8
+            ])
+            .chain([
+                latte_lens::diff::DiffLineAnnotation {
+                    kind: DiffLineKind::Hunk,
+                    old_line: None,
+                    new_line: None,
+                },
+                latte_lens::diff::DiffLineAnnotation {
+                    kind: DiffLineKind::Addition,
+                    old_line: None,
+                    new_line: Some(2),
+                },
+            ])
+            .collect(),
+            added: 2,
+            deleted: 0,
+        };
+        let mixed = map_diff(mixed_snap);
+        let texts: Vec<&str> = mixed.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "── STAGED ──",
+                "@@ -1 +1 @@",
+                "+staged",
+                "── WORKTREE ──",
+                "@@ -2 +2 @@",
+                "+worktree",
+            ]
+        );
     }
 }

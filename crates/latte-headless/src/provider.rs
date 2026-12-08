@@ -171,6 +171,10 @@ pub enum ProviderEvent {
     Attempt {
         number: u32,
     },
+    /// A real provider-stream reasoning/thinking delta. Non-streaming paths never emit this.
+    ThinkingDelta {
+        text: String,
+    },
     /// A real provider-stream text delta. Non-streaming paths never emit this.
     AssistantDelta {
         text: String,
@@ -248,6 +252,16 @@ pub type ProviderFuture<'a> =
     Pin<Box<dyn Future<Output = Result<ProviderResponse, ProviderError>> + Send + 'a>>;
 pub trait Provider: Send + Sync + 'static {
     fn complete(&self, request: ProviderRequest, context: ProviderContext) -> ProviderFuture<'_>;
+    /// Issues a text-only completion (such as context compaction summarization)
+    /// that preserves any warm `tools` prefix for prompt caching while
+    /// forbidding tool calls (`tool_choice: "none"`).
+    fn complete_text_only(
+        &self,
+        request: ProviderRequest,
+        context: ProviderContext,
+    ) -> ProviderFuture<'_> {
+        self.complete(request, context)
+    }
     #[cfg(test)]
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
@@ -509,6 +523,8 @@ struct WireMessage {
     #[serde(default)]
     reasoning_content: Option<String>,
     #[serde(default)]
+    reasoning: Option<Value>,
+    #[serde(default)]
     tool_calls: Vec<WireCall>,
     #[serde(default)]
     input_request: Option<InputRequest>,
@@ -561,9 +577,13 @@ fn wire_message(message: &Message) -> Result<WireRequestMessage<'_>, ProviderErr
         },
     })
 }
-impl Provider for OpenAiProvider {
-    #[allow(clippy::too_many_lines)]
-    fn complete(&self, request: ProviderRequest, context: ProviderContext) -> ProviderFuture<'_> {
+impl OpenAiProvider {
+    fn complete_inner(
+        &self,
+        request: ProviderRequest,
+        context: ProviderContext,
+        disable_tool_calls: bool,
+    ) -> ProviderFuture<'_> {
         let this = self.clone();
         Box::pin(async move {
             let messages = &request.messages;
@@ -571,6 +591,13 @@ impl Provider for OpenAiProvider {
             if context.cancellation.is_cancelled() {
                 return Err(ProviderError::Cancelled);
             }
+            let tool_choice = if tools.is_empty() {
+                None
+            } else if disable_tool_calls {
+                Some("none")
+            } else {
+                Some("auto")
+            };
             let body = Request {
                 model: &this.model,
                 messages: messages
@@ -588,7 +615,7 @@ impl Provider for OpenAiProvider {
                         },
                     })
                     .collect(),
-                tool_choice: (!tools.is_empty()).then_some("auto"),
+                tool_choice,
                 temperature: this.temperature,
                 max_tokens: this.max_tokens,
                 reasoning_effort: this.reasoning_effort.as_deref(),
@@ -652,6 +679,20 @@ impl Provider for OpenAiProvider {
                 .map_err(|e| ProviderError::Malformed(e.to_string()))?;
             decode_wire(wire, this.compatibility_input_request)
         })
+    }
+}
+
+impl Provider for OpenAiProvider {
+    fn complete(&self, request: ProviderRequest, context: ProviderContext) -> ProviderFuture<'_> {
+        self.complete_inner(request, context, false)
+    }
+
+    fn complete_text_only(
+        &self,
+        request: ProviderRequest,
+        context: ProviderContext,
+    ) -> ProviderFuture<'_> {
+        self.complete_inner(request, context, true)
     }
     #[cfg(test)]
     fn capabilities(&self) -> ProviderCapabilities {
@@ -717,7 +758,7 @@ fn extract_request_id(headers: &reqwest::header::HeaderMap) -> String {
 /// local byte budget is only an estimate, so this provider-side signal is
 /// the authoritative "the request really did not fit".
 fn classify_http_error(status: u16, request_id: String, body: &[u8]) -> ProviderError {
-    if matches!(status, 400 | 413) && body_signals_context_overflow(body) {
+    if matches!(status, 400 | 413 | 422) && body_signals_context_overflow(body) {
         return ProviderError::ContextOverflow { request_id };
     }
     ProviderError::Http {
@@ -729,23 +770,45 @@ fn classify_http_error(status: u16, request_id: String, body: &[u8]) -> Provider
 
 /// Exact provider error codes that unambiguously mean "input exceeded the
 /// context window". OpenAI-family and several OpenAI-compatible servers
-/// (`Azure`, `DeepSeek`, `Together`) emit one of these on
+/// (`Azure`, `DeepSeek`, `Together`, `Ark`, `vLLM`) emit one of these on
 /// `error.code`/`error.type`.
 const CONTEXT_OVERFLOW_CODES: &[&str] = &[
     "context_length_exceeded",
+    "context_window_exceeded",
+    "model_context_window_exceeded",
     "string_above_max_length",
     "invalid_request_error.context_length_exceeded",
+    "prompt_too_long",
+    "input_too_long",
+    "max_tokens_exceeded",
+    "requestentitytoolarge",
+    "invalidparameter.totaltokens",
 ];
 
 /// Message substrings used only when no structured code is present
-/// (proxies, Anthropic `/v1/messages`, and non-OpenAI-compatible error envelopes).
+/// (proxies, Anthropic `/v1/messages`, vLLM/SGLang, and domestic gateways).
 const CONTEXT_OVERFLOW_MESSAGE_MARKERS: &[&str] = &[
     "maximum context length",
     "context length",
     "context window",
+    "context size",
     "too many tokens",
     "prompt is too long",
     "exceed context limit",
+    "exceeds the maximum",
+    "max_model_len",
+    "max_seq_len",
+    "maximum input length",
+    "input length",
+    "input tokens",
+    "input_tokens",
+    "token limit",
+    "tokens exceed",
+    "request too large",
+    "上下文长度",
+    "最大长度",
+    "超出最大",
+    "token数超过",
 ];
 
 fn body_signals_context_overflow(body: &[u8]) -> bool {
@@ -1042,10 +1105,19 @@ fn decode_wire(
         ));
     }
     let tool_calls = decode_tool_calls(message.tool_calls)?;
-    let provider_state = message
+    let reasoning_text = message
         .reasoning_content
         .filter(|value| !value.is_empty())
-        .map(|reasoning| serde_json::json!({ "reasoning_content": reasoning }));
+        .or_else(|| {
+            message
+                .reasoning
+                .as_ref()
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        });
+    let provider_state =
+        reasoning_text.map(|reasoning| serde_json::json!({ "reasoning_content": reasoning }));
     Ok(ProviderResponse {
         message: message.content,
         tool_calls,
@@ -1130,6 +1202,8 @@ struct StreamDelta {
     content: Option<String>,
     #[serde(default)]
     reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<Value>,
     #[serde(default)]
     tool_calls: Vec<StreamToolCall>,
 }
@@ -1301,15 +1375,27 @@ fn consume_sse_event(
     if let Some(reason) = choice.finish_reason {
         assembly.finish_reason = Some(reason);
     }
-    if let Some(reasoning) = choice.delta.reasoning_content
-        && !reasoning.is_empty()
-    {
+    let reasoning_delta = choice
+        .delta
+        .reasoning_content
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            choice
+                .delta
+                .reasoning
+                .as_ref()
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        });
+    if let Some(reasoning) = reasoning_delta {
         assembly.reasoning_content.push_str(&reasoning);
         if assembly.reasoning_content.len() > MAX_SSE_BODY_BYTES {
             return Err(ProviderError::Malformed(
                 "stream reasoning content exceeds limit".into(),
             ));
         }
+        emit_provider_event(context, ProviderEvent::ThinkingDelta { text: reasoning });
     }
     if let Some(delta) = choice.delta.content
         && !delta.is_empty()
@@ -1588,13 +1674,27 @@ fn push_anthropic_turn(turns: &mut Vec<(String, Vec<Value>)>, role: &str, blocks
     turns.push((role.to_owned(), blocks));
 }
 
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 fn build_anthropic_payload(
     provider: &AnthropicProvider,
     request: &ProviderRequest,
 ) -> Result<(Value, bool), ProviderError> {
-    let (max_tokens, thinking_budget) =
+    build_anthropic_payload_with_options(provider, request, false)
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_anthropic_payload_with_options(
+    provider: &AnthropicProvider,
+    request: &ProviderRequest,
+    disable_tool_calls: bool,
+) -> Result<(Value, bool), ProviderError> {
+    let (max_tokens, mut thinking_budget) =
         resolve_anthropic_budgets(provider.max_tokens, provider.reasoning_effort.as_deref());
+    if disable_tool_calls {
+        // Anthropic rejects `tool_choice: {"type": "none"}` when Extended
+        // Thinking is active, and summarization needs plain text only.
+        thinking_budget = None;
+    }
     let ephemeral = || serde_json::json!({ "type": "ephemeral" });
     let last_plain_user_idx = request
         .messages
@@ -1647,6 +1747,7 @@ fn build_anthropic_payload(
                 ..
             } => {
                 let mut blocks = Vec::<Value>::new();
+                let mut signed_thinking_count = 0usize;
                 let mut had_unsigned_thinking = false;
                 for block in thinking_blocks {
                     match block {
@@ -1654,6 +1755,7 @@ fn build_anthropic_payload(
                             thinking,
                             signature: Some(sig),
                         } if !sig.is_empty() => {
+                            signed_thinking_count += 1;
                             blocks.push(serde_json::json!({
                                 "type": "thinking",
                                 "thinking": thinking,
@@ -1661,6 +1763,7 @@ fn build_anthropic_payload(
                             }));
                         }
                         ThinkingBlock::RedactedThinking { data } if !data.is_empty() => {
+                            signed_thinking_count += 1;
                             blocks.push(serde_json::json!({
                                 "type": "redacted_thinking",
                                 "data": data,
@@ -1678,6 +1781,14 @@ fn build_anthropic_payload(
                         "signed thinking block could not be replayed verbatim after transcript secret redaction"
                             .into(),
                     ));
+                }
+                if in_open_continuation && !tool_calls.is_empty() && signed_thinking_count == 0 {
+                    // Resuming an open tool continuation without replayable signed
+                    // thinking blocks (for example, unsigned gateway CoT or blocks
+                    // omitted on reload after durable transcript secret redaction
+                    // across a permission pause): disable Extended Thinking on this
+                    // continuation request so `/v1/messages` accepts the `tool_use` turn.
+                    thinking_budget = None;
                 }
                 if let Some(text) = content.as_deref().filter(|s| !s.is_empty()) {
                     blocks.push(serde_json::json!({ "type": "text", "text": text }));
@@ -1777,7 +1888,9 @@ fn build_anthropic_payload(
     }
     if !wire_tools.is_empty() {
         body["tools"] = Value::Array(wire_tools);
-        body["tool_choice"] = serde_json::json!({ "type": "auto" });
+        body["tool_choice"] = serde_json::json!({
+            "type": if disable_tool_calls { "none" } else { "auto" }
+        });
     }
     if let Some(budget) = thinking_budget {
         body["thinking"] = serde_json::json!({
@@ -1793,15 +1906,21 @@ fn build_anthropic_payload(
     Ok((body, thinking_budget.is_some()))
 }
 
-impl Provider for AnthropicProvider {
+impl AnthropicProvider {
     #[allow(clippy::too_many_lines)]
-    fn complete(&self, request: ProviderRequest, context: ProviderContext) -> ProviderFuture<'_> {
+    fn complete_inner(
+        &self,
+        request: ProviderRequest,
+        context: ProviderContext,
+        disable_tool_calls: bool,
+    ) -> ProviderFuture<'_> {
         let this = self.clone();
         Box::pin(async move {
             if context.cancellation.is_cancelled() {
                 return Err(ProviderError::Cancelled);
             }
-            let (body, thinking_enabled) = build_anthropic_payload(&this, &request)?;
+            let (body, thinking_enabled) =
+                build_anthropic_payload_with_options(&this, &request, disable_tool_calls)?;
             let mut attempt = 1_u32;
             loop {
                 if context.cancellation.is_cancelled() {
@@ -1906,6 +2025,20 @@ impl Provider for AnthropicProvider {
                 return decode_anthropic_message(wire);
             }
         })
+    }
+}
+
+impl Provider for AnthropicProvider {
+    fn complete(&self, request: ProviderRequest, context: ProviderContext) -> ProviderFuture<'_> {
+        self.complete_inner(request, context, false)
+    }
+
+    fn complete_text_only(
+        &self,
+        request: ProviderRequest,
+        context: ProviderContext,
+    ) -> ProviderFuture<'_> {
+        self.complete_inner(request, context, true)
     }
 
     #[cfg(test)]
@@ -2319,10 +2452,21 @@ fn consume_anthropic_sse_event(
                     }
                     AnthropicStreamBlock::Text(initial)
                 }
-                "thinking" => AnthropicStreamBlock::Thinking {
-                    thinking: block.thinking.unwrap_or_default(),
-                    signature: block.signature.unwrap_or_default(),
-                },
+                "thinking" => {
+                    let initial = block.thinking.unwrap_or_default();
+                    if !initial.is_empty() {
+                        emit_provider_event(
+                            context,
+                            ProviderEvent::ThinkingDelta {
+                                text: initial.clone(),
+                            },
+                        );
+                    }
+                    AnthropicStreamBlock::Thinking {
+                        thinking: initial,
+                        signature: block.signature.unwrap_or_default(),
+                    }
+                }
                 "redacted_thinking" => AnthropicStreamBlock::RedactedThinking {
                     data: block.data.unwrap_or_default(),
                 },
@@ -2383,13 +2527,21 @@ fn consume_anthropic_sse_event(
                     }
                 }
                 (AnthropicStreamBlock::Thinking { thinking, .. }, "thinking_delta") => {
-                    if let Some(chunk) = delta.get("thinking").and_then(Value::as_str) {
+                    if let Some(chunk) = delta.get("thinking").and_then(Value::as_str)
+                        && !chunk.is_empty()
+                    {
                         thinking.push_str(chunk);
                         if thinking.len() > MAX_SSE_BODY_BYTES {
                             return Err(ProviderError::Malformed(
                                 "stream thinking content exceeds limit".into(),
                             ));
                         }
+                        emit_provider_event(
+                            context,
+                            ProviderEvent::ThinkingDelta {
+                                text: chunk.to_owned(),
+                            },
+                        );
                     }
                 }
                 (AnthropicStreamBlock::Thinking { signature, .. }, "signature_delta") => {
@@ -5813,5 +5965,382 @@ mod tests {
             1,
             "future HTTP-date Retry-After beyond deadline must stop before a 2nd attempt"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sse_and_wire_emit_thinking_deltas_across_openai_and_anthropic_formats() {
+        #[derive(Default)]
+        struct CollectEvents(Mutex<Vec<ProviderEvent>>);
+        impl ProviderEventSink for CollectEvents {
+            fn observe(&self, event: ProviderEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let sink = Arc::new(CollectEvents::default());
+        let ctx = ProviderContext {
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancellation: latte_engine::CancellationToken::new(),
+            events: Some(Arc::clone(&sink) as Arc<dyn ProviderEventSink>),
+        };
+
+        // 1. OpenAI SSE: `reasoning_content`, string `reasoning` fallback, non-string `reasoning` ignored, and `content`.
+        let mut oai = StreamAssembly::default();
+        assert!(
+            !consume_sse_event(
+                r#"{"choices":[{"delta":{"reasoning_content":"step 1 · "}}]}"#,
+                &mut oai,
+                &ctx,
+            )
+            .unwrap()
+        );
+        assert!(
+            !consume_sse_event(
+                r#"{"choices":[{"delta":{"reasoning":"step 2"}}]}"#,
+                &mut oai,
+                &ctx,
+            )
+            .unwrap()
+        );
+        assert!(
+            !consume_sse_event(
+                r#"{"choices":[{"delta":{"reasoning":{"effort":"high"},"content":"done"}}]}"#,
+                &mut oai,
+                &ctx,
+            )
+            .unwrap()
+        );
+        assert!(consume_sse_event("[DONE]", &mut oai, &ctx).unwrap());
+        assert_eq!(oai.reasoning_content, "step 1 · step 2");
+        assert_eq!(oai.content, "done");
+
+        // Non-streaming OpenAI wire message with string `reasoning` fallback also populates `reasoning_content`.
+        let non_stream = decode_wire(
+            serde_json::from_str::<Wire>(
+                r#"{"choices":[{"message":{"content":"answer","reasoning":"fallback thought","tool_calls":[]},"finish_reason":"stop"}]}"#,
+            )
+            .unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(non_stream.reasoning_content(), Some("fallback thought"));
+
+        // 2. Anthropic SSE: initial `"thinking"` block + `"thinking_delta"` + `"text_delta"`.
+        let mut anth = AnthropicStreamAssembly::default();
+        assert!(
+            !consume_anthropic_sse_event(
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"anth-init ","signature":"sig"}}"#,
+                &mut anth,
+                &ctx,
+            )
+            .unwrap()
+        );
+        assert!(
+            !consume_anthropic_sse_event(
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"anth-more"}}"#,
+                &mut anth,
+                &ctx,
+            )
+            .unwrap()
+        );
+        assert!(
+            !consume_anthropic_sse_event(
+                r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+                &mut anth,
+                &ctx,
+            )
+            .unwrap()
+        );
+        assert!(
+            !consume_anthropic_sse_event(
+                r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"anth-reply"}}"#,
+                &mut anth,
+                &ctx,
+            )
+            .unwrap()
+        );
+
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            vec![
+                ProviderEvent::ThinkingDelta {
+                    text: "step 1 · ".into()
+                },
+                ProviderEvent::ThinkingDelta {
+                    text: "step 2".into()
+                },
+                ProviderEvent::AssistantDelta {
+                    text: "done".into()
+                },
+                ProviderEvent::ThinkingDelta {
+                    text: "anth-init ".into()
+                },
+                ProviderEvent::ThinkingDelta {
+                    text: "anth-more".into()
+                },
+                ProviderEvent::AssistantDelta {
+                    text: "anth-reply".into()
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn complete_text_only_and_expanded_overflow_classification_cover_openai_anthropic_and_gateways()
+     {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // 1. Expanded HTTP ContextOverflow classification across 400 / 413 / 422, vLLM, and Chinese gateways.
+        for (status, body) in [
+            (
+                422_u16,
+                br#"{"error":{"message":"This model's max_model_len is 32768 tokens, requested 35000"}}"#
+                    .as_slice(),
+            ),
+            (
+                400_u16,
+                br#"{"error":{"code":"InvalidParameter.TotalTokens","message":"bad param"}}"#
+                    .as_slice(),
+            ),
+            (
+                400_u16,
+                br#"{"error":{"type":"prompt_too_long","message":"too large"}}"#.as_slice(),
+            ),
+            (
+                413_u16,
+                b"upstream gateway: input_tokens exceed token limit".as_slice(),
+            ),
+            (
+                422_u16,
+                "{\"error\":{\"message\":\"请求输入超出最大上下文长度限制\"}}".as_bytes(),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    classify_http_error(status, " (request r1)".into(), body),
+                    ProviderError::ContextOverflow { .. }
+                ),
+                "status={status} body={}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        assert!(matches!(
+            classify_http_error(
+                422,
+                String::new(),
+                br#"{"error":{"message":"invalid schema"}}"#
+            ),
+            ProviderError::Http {
+                status: 422,
+                retryable: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_http_error(
+                500,
+                String::new(),
+                br#"{"error":{"code":"context_length_exceeded"}}"#
+            ),
+            ProviderError::Http { status: 500, .. }
+        ));
+
+        // 2. Anthropic `complete_text_only` sets `tool_choice: {"type": "none"}` and disables `thinking`,
+        //    and open continuations without replayable signed thinking blocks also disable `thinking`.
+        let anth_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let anth_addr = anth_listener.local_addr().unwrap();
+        let (anth_tx, anth_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut sock, _) = anth_listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0_u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&raw[..pos + 4]);
+                    let len = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= pos + 4 + len {
+                        anth_tx
+                            .send(
+                                serde_json::from_slice::<Value>(&raw[pos + 4..pos + 4 + len])
+                                    .unwrap(),
+                            )
+                            .unwrap();
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"type":"message","content":[{"type":"text","text":"SUMMARY-OK"}],"stop_reason":"end_turn","usage":{"input_tokens":15,"output_tokens":6}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let anth = AnthropicProvider::new(
+            format!("http://{anth_addr}/v1/messages"),
+            "claude-sonnet",
+            "k",
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_streaming(false)
+        .with_reasoning_effort(Some("high".into()));
+
+        let summary_resp = anth
+            .complete_text_only(
+                ProviderRequest {
+                    session_ref: "s".into(),
+                    tools: vec![latte_engine::ToolDescriptor {
+                        name: "read_file".into(),
+                        description: "read".into(),
+                        input_schema: tool_schema("read_file"),
+                        version: 1,
+                        effect: "read".into(),
+                    }],
+                    messages: vec![Message::User {
+                        content: "summarize above".into(),
+                    }],
+                },
+                ProviderContext {
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    cancellation: latte_engine::CancellationToken::new(),
+                    events: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary_resp.message.as_deref(), Some("SUMMARY-OK"));
+        let anth_wire = anth_rx.recv().unwrap();
+        assert_eq!(anth_wire["tool_choice"]["type"], "none");
+        assert!(anth_wire.get("thinking").is_none());
+
+        let (resumed_payload, resumed_thinking) = build_anthropic_payload(
+            &anth,
+            &ProviderRequest {
+                session_ref: "s".into(),
+                tools: vec![],
+                messages: vec![
+                    Message::User {
+                        content: "edit file".into(),
+                    },
+                    Message::Assistant {
+                        content: None,
+                        reasoning_content: Some("token=[REDACTED]".into()),
+                        thinking_blocks: vec![],
+                        tool_calls: vec![ToolCall {
+                            id: "call_1".into(),
+                            name: "write_file".into(),
+                            input: serde_json::json!({"path": "a.txt", "content": "hi"}),
+                        }],
+                    },
+                    Message::Tool {
+                        tool_call_id: "call_1".into(),
+                        name: Some("write_file".into()),
+                        content: "{\"written\":true}".into(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        assert!(!resumed_thinking);
+        assert!(resumed_payload.get("thinking").is_none());
+
+        // 3. OpenAI `complete_text_only` sets `tool_choice: "none"` when tools are present.
+        let oai_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let oai_addr = oai_listener.local_addr().unwrap();
+        let (oai_tx, oai_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut sock, _) = oai_listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0_u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&raw[..pos + 4]);
+                    let len = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= pos + 4 + len {
+                        oai_tx
+                            .send(
+                                serde_json::from_slice::<Value>(&raw[pos + 4..pos + 4 + len])
+                                    .unwrap(),
+                            )
+                            .unwrap();
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"OAI-SUMMARY"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":4,"total_tokens":15}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let oai = OpenAiProvider::new(
+            format!("http://{oai_addr}/v1/chat/completions"),
+            "gpt-test",
+            "k",
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_streaming(false);
+        let oai_resp = oai
+            .complete_text_only(
+                ProviderRequest {
+                    session_ref: "s".into(),
+                    tools: vec![latte_engine::ToolDescriptor {
+                        name: "read_file".into(),
+                        description: "read".into(),
+                        input_schema: tool_schema("read_file"),
+                        version: 1,
+                        effect: "read".into(),
+                    }],
+                    messages: vec![Message::User {
+                        content: "summarize".into(),
+                    }],
+                },
+                ProviderContext {
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    cancellation: latte_engine::CancellationToken::new(),
+                    events: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(oai_resp.message.as_deref(), Some("OAI-SUMMARY"));
+        let oai_wire = oai_rx.recv().unwrap();
+        assert_eq!(oai_wire["tool_choice"], "none");
     }
 }

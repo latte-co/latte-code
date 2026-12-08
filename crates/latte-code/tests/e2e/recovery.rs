@@ -19,6 +19,10 @@ pub(super) struct ServerChild {
 
 impl ServerChild {
     pub(super) fn start(scenario: &Scenario) -> Self {
+        Self::start_with_env(scenario, &[])
+    }
+
+    pub(super) fn start_with_env(scenario: &Scenario, extra_env: &[(&str, &str)]) -> Self {
         use std::io::{BufRead, BufReader};
         use std::process::Stdio;
 
@@ -27,6 +31,9 @@ impl ServerChild {
             .env("TEST_OPENAI_KEY", "e2e-server-secret")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for (key, val) in extra_env {
+            command.env(key, val);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

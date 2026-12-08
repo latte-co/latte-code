@@ -10,7 +10,11 @@ fn local_markdown_links_resolve() {
         .and_then(Path::parent)
         .expect("latte-code crate must be inside the workspace")
         .to_path_buf();
-    let mut markdown = vec![root.join("README.md"), root.join("AGENTS.md")];
+    let mut markdown = vec![
+        root.join("README.md"),
+        root.join("AGENTS.md"),
+        root.join("DESIGN.md"),
+    ];
     collect_markdown(&root.join("docs"), &mut markdown);
 
     assert!(

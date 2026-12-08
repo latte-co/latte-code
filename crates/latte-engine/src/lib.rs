@@ -484,6 +484,179 @@ pub struct EngineBuilder {
     permission_mode: latte_core::PermissionMode,
     require_verification: bool,
 }
+struct DurableSnapshotStore {
+    storage: Arc<storage::Storage>,
+    conversation_store: Option<Arc<conversation::ConversationStore>>,
+    workspace_root: std::path::PathBuf,
+}
+
+impl DurableSnapshotStore {
+    fn normalize_rel(&self, raw: &str) -> Option<String> {
+        let ws = workspace::WorkspacePath::new(&self.workspace_root).ok()?;
+        ws.display(raw).ok()
+    }
+
+    fn collect_tool_call_targets(
+        &self,
+        entries: &[latte_core::TranscriptEntry],
+    ) -> std::collections::HashMap<String, String> {
+        let mut call_targets = std::collections::HashMap::<String, String>::new();
+        for entry in entries {
+            match entry.kind {
+                TranscriptKind::Assistant => {
+                    if let Some(calls) = entry
+                        .payload
+                        .as_ref()
+                        .and_then(|p| p.get("tool_calls"))
+                        .and_then(serde_json::Value::as_array)
+                    {
+                        for call in calls {
+                            let Some(id) = call.get("id").and_then(serde_json::Value::as_str)
+                            else {
+                                continue;
+                            };
+                            let Some(name) = call.get("name").and_then(serde_json::Value::as_str)
+                            else {
+                                continue;
+                            };
+                            if matches!(
+                                name,
+                                "read_file"
+                                    | "edit_file"
+                                    | "write_file"
+                                    | "Read"
+                                    | "Edit"
+                                    | "Write"
+                            ) && let Some(raw_p) = call
+                                .get("input")
+                                .and_then(|inp| inp.get("path").or_else(|| inp.get("file_path")))
+                                .and_then(serde_json::Value::as_str)
+                                && let Some(norm) = self.normalize_rel(raw_p)
+                            {
+                                call_targets.insert(id.to_owned(), norm);
+                            }
+                        }
+                    }
+                }
+                TranscriptKind::ToolCall => {
+                    if let Some(desc) = entry.payload.as_ref().and_then(|p| p.get("descriptor"))
+                        && let Some(id) =
+                            desc.get("tool_call_id").and_then(serde_json::Value::as_str)
+                        && let Some(name) = desc.get("name").and_then(serde_json::Value::as_str)
+                        && matches!(name, "read_file" | "edit_file" | "write_file")
+                        && let Some(raw_p) = desc
+                            .get("input")
+                            .and_then(|inp| inp.get("path").or_else(|| inp.get("file_path")))
+                            .and_then(serde_json::Value::as_str)
+                        && let Some(norm) = self.normalize_rel(raw_p)
+                    {
+                        call_targets.insert(id.to_owned(), norm);
+                    }
+                }
+                _ => {}
+            }
+        }
+        call_targets
+    }
+
+    fn recover_from_transcript(
+        &self,
+        session_id: SessionId,
+        target_path: &str,
+    ) -> Option<workspace::FileIdentity> {
+        let entries = if let Some(store) = &self.conversation_store {
+            if let Ok(pending) = self.storage.conversation_outbox_entries(session_id)
+                && !pending.is_empty()
+            {
+                let mut combined = store.read(session_id).unwrap_or_default();
+                let max_seq = combined.last().map_or(0, |e| e.sequence);
+                combined.extend(pending.into_iter().filter(|e| e.sequence > max_seq));
+                combined
+            } else {
+                store.read(session_id).ok()?
+            }
+        } else {
+            self.storage.conversation_outbox_entries(session_id).ok()?
+        };
+        let call_targets = self.collect_tool_call_targets(&entries);
+        for entry in entries.iter().rev() {
+            if entry.kind != TranscriptKind::ToolResult {
+                continue;
+            }
+            let Some(payload) = entry.payload.as_ref() else {
+                continue;
+            };
+            let Some(call_id) = payload
+                .get("tool_call_id")
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            if call_targets.get(call_id).map(String::as_str) != Some(target_path) {
+                continue;
+            }
+            let Some(raw_content) = payload
+                .get("provider_content")
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_content) else {
+                continue;
+            };
+            let Some(hash) = parsed
+                .get("sha256")
+                .and_then(serde_json::Value::as_str)
+                .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+            else {
+                continue;
+            };
+            let size = parsed
+                .get("size")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let modified_ns = parsed
+                .get("modified_ns")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(0_u128, u128::from);
+            return Some(workspace::FileIdentity {
+                hash: hash.to_owned(),
+                size,
+                modified_ns,
+            });
+        }
+        None
+    }
+}
+
+impl tools::FileSnapshotStore for DurableSnapshotStore {
+    fn save(&self, scope: &str, path: &str, id: &workspace::FileIdentity) {
+        self.storage.save_file_snapshot(
+            scope,
+            path,
+            &id.hash,
+            id.size,
+            id.modified_ns,
+            wall_now_ms(),
+        );
+    }
+
+    fn load(&self, scope: &str, path: &str) -> Option<workspace::FileIdentity> {
+        if let Some((hash, size, modified_ns)) = self.storage.load_file_snapshot(scope, path) {
+            return Some(workspace::FileIdentity {
+                hash,
+                size,
+                modified_ns,
+            });
+        }
+        let raw_sid = scope.strip_prefix("session:")?;
+        let sid = SessionId::from_uuid(uuid::Uuid::parse_str(raw_sid).ok()?);
+        let recovered = self.recover_from_transcript(sid, path)?;
+        self.save(scope, path, &recovered);
+        Some(recovered)
+    }
+}
+
 impl EngineBuilder {
     /// Creates a builder.
     #[must_use]
@@ -613,6 +786,12 @@ impl EngineBuilder {
             .transpose()
             .map_err(StorageError::InvalidData)?
             .map(Arc::new);
+        let storage = Arc::new(storage);
+        let tools = tools.with_snapshot_store(Arc::new(DurableSnapshotStore {
+            storage: Arc::clone(&storage),
+            conversation_store: conversation_store.clone(),
+            workspace_root: workspace_identity.clone(),
+        }));
         #[cfg(test)]
         let (events, _) = broadcast::channel(32);
         let (session_events, _) = broadcast::channel(64);
@@ -620,7 +799,7 @@ impl EngineBuilder {
             #[cfg(test)]
             events,
             session_events,
-            storage: Arc::new(storage),
+            storage,
             tools: Arc::new(tools),
             workspace_root: Arc::from(workspace_root),
             project_key,
@@ -1903,6 +2082,38 @@ impl EngineHandle {
         Ok(snapshot)
     }
 
+    /// Reads up to `limit` (clamped to `1..=500`) transcript entries strictly
+    /// older than `before_sequence` (or the newest tail when `before_sequence`
+    /// is `None`), in ascending sequence order, reporting `has_more` when even
+    /// earlier entries exist.
+    pub fn session_transcript_before_v2(
+        &self,
+        session_id: SessionId,
+        before_sequence: Option<u64>,
+        limit: usize,
+    ) -> Result<TranscriptPage, StorageError> {
+        let page = self
+            .storage
+            .session_transcript_before_v2(session_id, before_sequence, limit)?;
+        if let Some(store) = &self.conversation_store {
+            self.sync_session_conversation(session_id)?;
+            let mut entries = store.read(session_id).map_err(StorageError::InvalidData)?;
+            if let Some(before) = before_sequence {
+                entries.retain(|entry| entry.sequence < before);
+            }
+            let bounded = limit.clamp(1, 500);
+            let start = entries.len().saturating_sub(bounded);
+            let slice = entries.split_off(start);
+            let next_after = slice.last().map(|entry| entry.sequence);
+            return Ok(TranscriptPage {
+                entries: slice,
+                next_after,
+                has_more: start > 0,
+            });
+        }
+        Ok(page)
+    }
+
     /// Reads one session's complete projection window: the newest
     /// `compact_summary` card and every entry at or after its semantic retain
     /// floor (the verbatim suffix the summary promised to replay). Provider
@@ -2199,7 +2410,7 @@ impl EngineHandle {
         &self,
         turn_id: TurnId,
     ) -> Result<(String, Vec<String>), StorageError> {
-        let (baseline_captured, file_mutations, mutating_process_ran) =
+        let (baseline_state, file_mutations, mutating_process_ran) =
             self.storage.session_turn_mutation_summary(turn_id)?;
         let mut changed = BTreeSet::new();
         for authority in &file_mutations {
@@ -2209,13 +2420,16 @@ impl EngineHandle {
                 changed.insert(display);
             }
         }
+        let baseline_captured = baseline_state == storage::TurnBaselineState::Captured;
         if mutating_process_ran || baseline_captured {
             let (digest, current_manifest) = self.stable_completion_snapshot()?;
-            for path in self
-                .storage
-                .session_changed_files(turn_id, &current_manifest)?
-            {
-                changed.insert(path);
+            if baseline_captured {
+                for path in self
+                    .storage
+                    .session_changed_files(turn_id, &current_manifest)?
+                {
+                    changed.insert(path);
+                }
             }
             return Ok((digest, changed.into_iter().collect()));
         }
@@ -2253,7 +2467,8 @@ impl EngineHandle {
     /// effect records without scanning the workspace tree; mutating `process`
     /// turns diff against the lazy pre-process baseline.
     pub fn session_turn_changed_files(&self, turn_id: TurnId) -> Result<Vec<String>, StorageError> {
-        let (baseline_captured, file_mutations, mutating_process_ran) =
+        const MAX_LAZY_BASELINE_ENTRIES: usize = 4_096;
+        let (baseline_state, file_mutations, mutating_process_ran) =
             self.storage.session_turn_mutation_summary(turn_id)?;
         let mut changed = BTreeSet::new();
         for authority in &file_mutations {
@@ -2263,16 +2478,49 @@ impl EngineHandle {
                 changed.insert(display);
             }
         }
-        if !mutating_process_ran && !baseline_captured {
-            return Ok(changed.into_iter().collect());
+        match baseline_state {
+            storage::TurnBaselineState::Skipped => return Ok(changed.into_iter().collect()),
+            storage::TurnBaselineState::Uncaptured if !mutating_process_ran => {
+                return Ok(changed.into_iter().collect());
+            }
+            storage::TurnBaselineState::Captured | storage::TurnBaselineState::Uncaptured => {}
         }
-        let current = self
-            .workspace_manifest()
-            .map_err(|error| StorageError::InvalidData(error.to_string()))?;
+        let current = if self.require_verification {
+            self.workspace_manifest()
+                .map_err(|error| StorageError::InvalidData(error.to_string()))?
+        } else {
+            let Some(manifest) = self
+                .tools
+                .workspace_manifest_bounded(Some(MAX_LAZY_BASELINE_ENTRIES))
+                .ok()
+                .flatten()
+            else {
+                return Ok(changed.into_iter().collect());
+            };
+            manifest
+        };
         for path in self.storage.session_changed_files(turn_id, &current)? {
             changed.insert(path);
         }
         Ok(changed.into_iter().collect())
+    }
+
+    fn capture_lazy_turn_baseline(&self, turn_id: TurnId) -> Result<(), StorageError> {
+        const MAX_LAZY_BASELINE_ENTRIES: usize = 4_096;
+        if self.require_verification {
+            let manifest = self
+                .workspace_manifest()
+                .map_err(|error| StorageError::InvalidData(error.to_string()))?;
+            return self.storage.store_lazy_turn_baseline(turn_id, &manifest);
+        }
+        if let Ok(Some(manifest)) = self
+            .tools
+            .workspace_manifest_bounded(Some(MAX_LAZY_BASELINE_ENTRIES))
+        {
+            self.storage.store_lazy_turn_baseline(turn_id, &manifest)
+        } else {
+            self.storage.mark_turn_baseline_skipped(turn_id)
+        }
     }
     /// Persists the actual configured verification result under the linked
     /// child's current fenced revision/effect epoch.  This is deliberately
@@ -2638,11 +2886,7 @@ impl EngineHandle {
             && !process::is_readonly_process_input(&authority.input)
             && !self.storage.is_turn_baseline_captured(request.turn_id)?
         {
-            let manifest = self
-                .workspace_manifest()
-                .map_err(|error| StorageError::InvalidData(error.to_string()))?;
-            self.storage
-                .store_lazy_turn_baseline(request.turn_id, &manifest)?;
+            self.capture_lazy_turn_baseline(request.turn_id)?;
         }
         let effect_stage_marker_json = session_effect_stage_marker(
             "started",
@@ -2757,11 +3001,9 @@ impl EngineHandle {
         cancellation: &CancellationToken,
     ) -> Result<SessionEffectObservedValue, SessionEffectExecutionError> {
         if cancellation.is_cancelled() {
-            return Err(if tools::is_readonly_tool_name(&authority.name) {
-                SessionEffectExecutionError::Certified("tool cancelled after Started".into())
-            } else {
-                SessionEffectExecutionError::Uncertain("tool cancelled after Started".into())
-            });
+            return Err(SessionEffectExecutionError::Certified(
+                "tool cancelled after Started".into(),
+            ));
         }
         let invocation = ToolInvocation {
             name: &authority.name,
@@ -4899,9 +5141,10 @@ mod tool_effect_tests {
                 &lease,
                 &cancelled
             ),
-            Err(SessionEffectExecutionError::Uncertain(message))
+            Err(SessionEffectExecutionError::Certified(message))
                 if message.contains("cancelled")
         ));
+        assert!(!dir.path().join("cancel-out.txt").exists());
         assert!(matches!(
             engine.execute_started_session_tool(
                 worker_sid,
@@ -8554,5 +8797,687 @@ mod tool_effect_tests {
             .acquire_session_lease(jsonl_sid, wall_now_ms(), 60_000)
             .expect("promoting expired materializing row must clear its expired lease");
         engine_b.release_lease(&check_lease).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn lazy_turn_baseline_handles_restricted_and_skipped_trees_and_interrupted_follow_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("readme.md"), "hello\n").unwrap();
+        let restricted = dir.path().join("restricted_tcc");
+        std::fs::create_dir_all(&restricted).unwrap();
+        std::fs::write(restricted.join("mail.db"), "tcc\n").unwrap();
+        std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let ids = SystemIdSource::default();
+        let engine = EngineBuilder::new()
+            .workspace_root(dir.path())
+            .permission_mode(latte_core::PermissionMode::Ask)
+            .build()
+            .unwrap();
+        let sid = SessionId::from_uuid(ids.next_uuid_v7());
+        let tid = TurnId::from_uuid(ids.next_uuid_v7());
+        let lease = engine.acquire_session_lease(sid, 10, 60_000).unwrap();
+        let created = match engine
+            .create_started_session_v2_with_mode(
+                &latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                sid,
+                tid,
+                test_session_binding(),
+                "run shell in restricted tree",
+                None,
+                &lease,
+                11,
+                None,
+            )
+            .unwrap()
+        {
+            latte_core::CreateOutcome::Created(snap)
+            | latte_core::CreateOutcome::Replayed(snap) => snap,
+        };
+        let effect_id = latte_core::EffectId::new("effect-shell-restricted").unwrap();
+        let prepared = engine
+            .prepare_session_effect(
+                SessionEffectRequest {
+                    session_id: sid,
+                    turn_id: tid,
+                    expected_session_revision: created.session_revision,
+                    expected_turn_revision: created.turns[0].turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    source_key: "prep:shell".into(),
+                    authority: EffectAuthority {
+                        effect_id: effect_id.clone(),
+                        tool_call_id: "call-shell".into(),
+                        name: "process".into(),
+                        input: serde_json::json!({ "shell": "printf ok > created_by_shell.txt" }),
+                        attempt: 1,
+                    },
+                },
+                &lease,
+                12,
+            )
+            .unwrap();
+        assert_eq!(prepared.policy, SessionEffectPolicy::Ask);
+        let resolved = engine
+            .resolve_session_effect_permission(
+                sid,
+                tid,
+                prepared.snapshot.session_revision,
+                prepared.snapshot.turns[0].turn_revision,
+                effect_id.to_string(),
+                "resolve:shell".into(),
+                true,
+                latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                &lease,
+                13,
+            )
+            .unwrap();
+        let digest = engine.session_effect_digest(effect_id.as_str()).unwrap();
+        let started = engine.start_session_effect(
+            SessionEffectStartRequest {
+                session_id: sid,
+                turn_id: tid,
+                expected_session_revision: resolved.session_revision,
+                expected_turn_revision: resolved.turns[0].turn_revision,
+                command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                source_key: "start:shell".into(),
+                effect_id: effect_id.clone(),
+            },
+            digest,
+            &lease,
+            14,
+        );
+        let started = match started {
+            Ok(started) => started,
+            Err(err) => {
+                let _ =
+                    std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o700));
+                panic!("restricted directory must not abort start_session_effect: {err}");
+            }
+        };
+        let obs_val = engine
+            .execute_started_session_effect(&started, &lease, &CancellationToken::new())
+            .await
+            .unwrap();
+        let observed = engine
+            .observe_session_effect(
+                &started,
+                "obs:shell".into(),
+                latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                obs_val,
+                &lease,
+                15,
+            )
+            .unwrap()
+            .snapshot;
+        let changed = engine.session_turn_changed_files(tid);
+        std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(changed.unwrap(), vec!["created_by_shell.txt".to_owned()]);
+
+        // Interrupt turn 1, switch model on the idle Interrupted session, and start Turn 2 via follow-up.
+        let interrupted = engine
+            .commit_session_turn_update(
+                SessionCommitRequest {
+                    session_id: sid,
+                    turn_id: tid,
+                    expected_session_revision: observed.session_revision,
+                    expected_turn_revision: observed.turns[0].turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    request_id: None,
+                    effect_id: None,
+                    update: CommitSessionTurnUpdate::Interrupt {
+                        source_key: "interrupt:t1".into(),
+                        reconciliation_effect_id: None,
+                    },
+                },
+                &lease,
+                16,
+            )
+            .unwrap()
+            .snapshot;
+        assert_eq!(
+            interrupted.lifecycle,
+            latte_core::SessionLifecycle::Interrupted
+        );
+
+        let lease_2 = engine.acquire_session_lease(sid, 20, 60_000).unwrap();
+        let mut switched_binding = test_session_binding();
+        switched_binding.model = "next-model".into();
+        let switched = engine
+            .switch_session_binding_v2(
+                sid,
+                interrupted.session_revision,
+                &switched_binding,
+                &lease_2,
+                21,
+            )
+            .unwrap();
+        assert_eq!(switched.binding.model, "next-model");
+        assert_eq!(
+            switched.lifecycle,
+            latte_core::SessionLifecycle::Interrupted
+        );
+
+        let tid_2 = TurnId::from_uuid(ids.next_uuid_v7());
+        let resumed = match engine
+            .create_started_session_follow_up_v2_with_mode(
+                Some(&latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7())),
+                sid,
+                tid_2,
+                switched.session_revision,
+                "follow-up after interruption",
+                None,
+                None,
+                &lease_2,
+                22,
+            )
+            .unwrap()
+        {
+            latte_core::CreateOutcome::Created(snap)
+            | latte_core::CreateOutcome::Replayed(snap) => snap,
+        };
+        assert_eq!(resumed.lifecycle, latte_core::SessionLifecycle::Running);
+        assert_eq!(resumed.active_turn_id, Some(tid_2));
+
+        // Skipped lazy baseline (`captured = -1`) resolves in O(1) without diffing against empty `{}`.
+        engine.storage.mark_turn_baseline_skipped(tid_2).unwrap();
+        assert!(engine.storage.is_turn_baseline_captured(tid_2).unwrap());
+        assert!(engine.session_turn_changed_files(tid_2).unwrap().is_empty());
+        engine.release_lease(&lease_2).unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn durable_file_snapshots_reverse_transcript_paging_and_post_reconcile_follow_ups_work_across_restarts()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("state.db");
+        let conv_dir = root.path().join("sessions");
+        std::fs::write(root.path().join("target.txt"), "alpha = 1\nbeta = 2\n").unwrap();
+
+        let ids = SystemIdSource::default();
+        let sid = SessionId::from_uuid(ids.next_uuid_v7());
+        let tid_1 = TurnId::from_uuid(ids.next_uuid_v7());
+
+        // Process 1: read `target.txt`, then start a second effect and mark it Unknown + Reconciled!
+        let reconciled_rev = {
+            let engine = EngineBuilder::new()
+                .workspace_root(root.path())
+                .database_path(&db_path)
+                .conversation_root(&conv_dir)
+                .build()
+                .unwrap();
+            let lease = engine.acquire_session_lease(sid, 1, 60_000).unwrap();
+            let created = match engine
+                .create_started_session_v2_with_mode(
+                    &latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    sid,
+                    tid_1,
+                    test_session_binding(),
+                    "read target then reconcile",
+                    Some(latte_core::PermissionMode::FullAuto),
+                    &lease,
+                    2,
+                    None,
+                )
+                .unwrap()
+            {
+                latte_core::CreateOutcome::Created(s) | latte_core::CreateOutcome::Replayed(s) => s,
+            };
+
+            let read_eff: latte_core::EffectId = "eff-read-1".parse().unwrap();
+            let SessionEffectPrepareOutcome::Prepared(prep_read) = engine
+                .prepare_or_reject_session_effect(
+                    SessionEffectRequest {
+                        session_id: sid,
+                        turn_id: tid_1,
+                        expected_session_revision: created.session_revision,
+                        expected_turn_revision: created.turns[0].turn_revision,
+                        command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                        source_key: "prep:read-1".into(),
+                        authority: EffectAuthority {
+                            effect_id: read_eff.clone(),
+                            tool_call_id: "call-read-1".into(),
+                            name: "read_file".into(),
+                            input: json!({"path": "target.txt"}),
+                            attempt: 1,
+                        },
+                    },
+                    &lease,
+                    3,
+                )
+                .unwrap()
+            else {
+                panic!("expected Prepared read_file");
+            };
+            let started_read = engine
+                .start_session_effect(
+                    SessionEffectStartRequest {
+                        session_id: sid,
+                        turn_id: tid_1,
+                        expected_session_revision: prep_read.snapshot.session_revision,
+                        expected_turn_revision: prep_read.snapshot.turns[0].turn_revision,
+                        command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                        source_key: "start:read-1".into(),
+                        effect_id: read_eff,
+                    },
+                    prep_read.operation_digest.clone(),
+                    &lease,
+                    4,
+                )
+                .unwrap();
+            let read_val = engine
+                .execute_started_session_effect(&started_read, &lease, &CancellationToken::new())
+                .await
+                .unwrap();
+            let after_read = engine
+                .observe_session_effect(
+                    &started_read,
+                    "obs:read-1".into(),
+                    latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    read_val,
+                    &lease,
+                    5,
+                )
+                .unwrap()
+                .snapshot;
+
+            // Append several extra transcript entries so reverse paging has multiple distinct sequences.
+            let mut cur = after_read;
+            for idx in 0..4 {
+                cur = engine
+                    .commit_session_turn_update(
+                        SessionCommitRequest {
+                            session_id: sid,
+                            turn_id: tid_1,
+                            expected_session_revision: cur.session_revision,
+                            expected_turn_revision: cur.turns.last().unwrap().turn_revision,
+                            command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                            request_id: None,
+                            effect_id: None,
+                            update: CommitSessionTurnUpdate::AppendTranscript {
+                                source_key: format!("note:{idx}"),
+                                kind: latte_core::TranscriptKind::Assistant,
+                                text: format!("assistant-step-{idx}"),
+                                payload: None,
+                            },
+                        },
+                        &lease,
+                        10 + idx,
+                    )
+                    .unwrap()
+                    .snapshot;
+            }
+
+            // Start a shell effect, mark it Unknown, then ReconcileUnknownEffect.
+            let unk_eff: latte_core::EffectId = "eff-unk-1".parse().unwrap();
+            let SessionEffectPrepareOutcome::Prepared(prep_unk) = engine
+                .prepare_or_reject_session_effect(
+                    SessionEffectRequest {
+                        session_id: sid,
+                        turn_id: tid_1,
+                        expected_session_revision: cur.session_revision,
+                        expected_turn_revision: cur.turns.last().unwrap().turn_revision,
+                        command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                        source_key: "prep:unk-1".into(),
+                        authority: EffectAuthority {
+                            effect_id: unk_eff.clone(),
+                            tool_call_id: "call-unk-1".into(),
+                            name: "process".into(),
+                            input: json!({"argv": ["/bin/echo", "hi"]}),
+                            attempt: 1,
+                        },
+                    },
+                    &lease,
+                    20,
+                )
+                .unwrap()
+            else {
+                panic!("expected Prepared process");
+            };
+            let started_unk = engine
+                .start_session_effect(
+                    SessionEffectStartRequest {
+                        session_id: sid,
+                        turn_id: tid_1,
+                        expected_session_revision: prep_unk.snapshot.session_revision,
+                        expected_turn_revision: prep_unk
+                            .snapshot
+                            .turns
+                            .last()
+                            .unwrap()
+                            .turn_revision,
+                        command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                        source_key: "start:unk-1".into(),
+                        effect_id: unk_eff.clone(),
+                    },
+                    prep_unk.operation_digest.clone(),
+                    &lease,
+                    21,
+                )
+                .unwrap();
+            let unknown_snap = engine
+                .mark_session_effect_unknown(
+                    &started_unk,
+                    "unk:1".into(),
+                    latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    &lease,
+                    22,
+                )
+                .unwrap();
+            assert_eq!(
+                unknown_snap.lifecycle,
+                latte_core::SessionLifecycle::ReconciliationRequired
+            );
+            let reconcile_lease = engine.acquire_session_lease(sid, 23, 60_000).unwrap();
+            let reconciled = engine
+                .reconcile_session_effect_unknown(
+                    sid,
+                    tid_1,
+                    unknown_snap.session_revision,
+                    unknown_snap.turns.last().unwrap().turn_revision,
+                    unk_eff,
+                    "rec:1".into(),
+                    latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    &reconcile_lease,
+                    24,
+                )
+                .unwrap();
+            assert!(latte_core::snapshot_is_reconciled_turn(&reconciled));
+            reconciled.session_revision
+        };
+
+        // Process 2 (fresh EngineBuilder!):
+        // 1) Reverse transcript pagination over JSONL-drained entries works cleanly;
+        // 2) Post-reconcile `/model` switch AND `create_started_session_follow_up_v2_with_mode` succeed;
+        // 3) `edit_file` succeeds without re-reading `target.txt` (via `session_file_snapshots`);
+        // 4) Even if `session_file_snapshots` is wiped, transcript `sha256` fallback recovers it;
+        // 5) External disk modification still fails closed!
+        let engine2 = EngineBuilder::new()
+            .workspace_root(root.path())
+            .database_path(&db_path)
+            .conversation_root(&conv_dir)
+            .build()
+            .unwrap();
+
+        assert!(
+            engine2
+                .session_transcript_before_v2(SessionId::from_uuid(ids.next_uuid_v7()), Some(10), 5)
+                .is_err()
+        );
+        let full_snap = engine2.session_snapshot_v2(sid, None, 500).unwrap();
+        let max_seq = full_snap.transcript.entries.last().unwrap().sequence;
+        let page_a = engine2
+            .session_transcript_before_v2(sid, Some(max_seq), 3)
+            .unwrap();
+        assert_eq!(page_a.entries.len(), 3);
+        assert!(page_a.has_more);
+        assert!(page_a.entries.last().unwrap().sequence < max_seq);
+        let oldest_a = page_a.entries.first().unwrap().sequence;
+        let page_b = engine2
+            .session_transcript_before_v2(sid, Some(oldest_a), 100)
+            .unwrap();
+        assert!(!page_b.has_more);
+        assert_eq!(page_b.entries.first().unwrap().sequence, 1);
+        let empty_page = engine2
+            .session_transcript_before_v2(sid, Some(1), 10)
+            .unwrap();
+        assert!(empty_page.entries.is_empty());
+        assert!(!empty_page.has_more);
+
+        let lease2 = engine2.acquire_session_lease(sid, 30, 60_000).unwrap();
+        let mut next_binding = test_session_binding();
+        next_binding.model = "post-reconcile-model".into();
+        let switched = engine2
+            .switch_session_binding_v2(sid, reconciled_rev, &next_binding, &lease2, 31)
+            .unwrap();
+        assert_eq!(switched.binding.model, "post-reconcile-model");
+
+        let tid_2 = TurnId::from_uuid(ids.next_uuid_v7());
+        let resumed = match engine2
+            .create_started_session_follow_up_v2_with_mode(
+                Some(&latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7())),
+                sid,
+                tid_2,
+                switched.session_revision,
+                "edit without re-reading",
+                None,
+                Some(latte_core::PermissionMode::FullAuto),
+                &lease2,
+                32,
+            )
+            .unwrap()
+        {
+            latte_core::CreateOutcome::Created(s) | latte_core::CreateOutcome::Replayed(s) => s,
+        };
+
+        // Direct `edit_file` in Process 2 succeeds via persisted `session_file_snapshots`!
+        let edit_eff_1: latte_core::EffectId = "eff-edit-1".parse().unwrap();
+        let SessionEffectPrepareOutcome::Prepared(prep_edit_1) = engine2
+            .prepare_or_reject_session_effect(
+                SessionEffectRequest {
+                    session_id: sid,
+                    turn_id: tid_2,
+                    expected_session_revision: resumed.session_revision,
+                    expected_turn_revision: resumed.turns.last().unwrap().turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    source_key: "prep:edit-1".into(),
+                    authority: EffectAuthority {
+                        effect_id: edit_eff_1.clone(),
+                        tool_call_id: "call-edit-1".into(),
+                        name: "edit_file".into(),
+                        input: json!({
+                            "path": "target.txt",
+                            "before": "alpha = 1",
+                            "after": "alpha = 2"
+                        }),
+                        attempt: 1,
+                    },
+                },
+                &lease2,
+                33,
+            )
+            .unwrap()
+        else {
+            panic!("expected edit_file to recover persisted file snapshot across restart");
+        };
+        let started_edit_1 = engine2
+            .start_session_effect(
+                SessionEffectStartRequest {
+                    session_id: sid,
+                    turn_id: tid_2,
+                    expected_session_revision: prep_edit_1.snapshot.session_revision,
+                    expected_turn_revision: prep_edit_1
+                        .snapshot
+                        .turns
+                        .last()
+                        .unwrap()
+                        .turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    source_key: "start:edit-1".into(),
+                    effect_id: edit_eff_1,
+                },
+                prep_edit_1.operation_digest.clone(),
+                &lease2,
+                34,
+            )
+            .unwrap();
+        let edit_val_1 = engine2
+            .execute_started_session_effect(&started_edit_1, &lease2, &CancellationToken::new())
+            .await
+            .unwrap();
+        let _after_edit_1 = engine2
+            .observe_session_effect(
+                &started_edit_1,
+                "obs:edit-1".into(),
+                latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                edit_val_1,
+                &lease2,
+                35,
+            )
+            .unwrap()
+            .snapshot;
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("target.txt")).unwrap(),
+            "alpha = 2\nbeta = 2\n"
+        );
+        engine2.release_lease(&lease2).unwrap();
+        drop(engine2);
+
+        // Wipe `session_file_snapshots` directly to exercise transcript `sha256` fallback in Process 3!
+        {
+            let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+            raw_conn
+                .execute("DELETE FROM session_file_snapshots", [])
+                .unwrap();
+        }
+        let engine3 = EngineBuilder::new()
+            .workspace_root(root.path())
+            .database_path(&db_path)
+            .conversation_root(&conv_dir)
+            .build()
+            .unwrap();
+        let snap3 = engine3.session_snapshot_v2(sid, None, 10).unwrap();
+        let lease3 = engine3.acquire_session_lease(sid, 40, 60_000).unwrap();
+        let tid_3 = TurnId::from_uuid(ids.next_uuid_v7());
+        let resumed3 = match engine3
+            .create_started_session_follow_up_v2_with_mode(
+                Some(&latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7())),
+                sid,
+                tid_3,
+                snap3.session_revision,
+                "edit via transcript sha256 fallback",
+                None,
+                Some(latte_core::PermissionMode::FullAuto),
+                &lease3,
+                40,
+            )
+            .unwrap()
+        {
+            latte_core::CreateOutcome::Created(s) | latte_core::CreateOutcome::Replayed(s) => s,
+        };
+        let edit_eff_2: latte_core::EffectId = "eff-edit-2".parse().unwrap();
+        let prep_edit_2 = engine3
+            .prepare_or_reject_session_effect(
+                SessionEffectRequest {
+                    session_id: sid,
+                    turn_id: tid_3,
+                    expected_session_revision: resumed3.session_revision,
+                    expected_turn_revision: resumed3.turns.last().unwrap().turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    source_key: "prep:edit-2".into(),
+                    authority: EffectAuthority {
+                        effect_id: edit_eff_2.clone(),
+                        tool_call_id: "call-edit-2".into(),
+                        name: "edit_file".into(),
+                        input: json!({
+                            "path": "target.txt",
+                            "before": "beta = 2",
+                            "after": "beta = 3"
+                        }),
+                        attempt: 1,
+                    },
+                },
+                &lease3,
+                41,
+            )
+            .unwrap();
+        let SessionEffectPrepareOutcome::Prepared(prepared_2) = prep_edit_2 else {
+            panic!("expected transcript sha256 fallback to recover snapshot");
+        };
+        let started_edit_2 = engine3
+            .start_session_effect(
+                SessionEffectStartRequest {
+                    session_id: sid,
+                    turn_id: tid_3,
+                    expected_session_revision: prepared_2.snapshot.session_revision,
+                    expected_turn_revision: prepared_2.snapshot.turns.last().unwrap().turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    source_key: "start:edit-2".into(),
+                    effect_id: edit_eff_2,
+                },
+                prepared_2.operation_digest.clone(),
+                &lease3,
+                42,
+            )
+            .unwrap();
+        let edit_val_2 = engine3
+            .execute_started_session_effect(&started_edit_2, &lease3, &CancellationToken::new())
+            .await
+            .unwrap();
+        let after_edit_2 = engine3
+            .observe_session_effect(
+                &started_edit_2,
+                "obs:edit-2".into(),
+                latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                edit_val_2,
+                &lease3,
+                43,
+            )
+            .unwrap()
+            .snapshot;
+
+        // Safety negative check: external disk edit makes the recovered snapshot stale ->
+        // `execute_started_session_effect` fails closed (`Certified` stale error) before mutation!
+        std::fs::write(root.path().join("target.txt"), "externally mutated\n").unwrap();
+        let stale_eff: latte_core::EffectId = "eff-edit-stale".parse().unwrap();
+        let SessionEffectPrepareOutcome::Prepared(prep_stale) = engine3
+            .prepare_or_reject_session_effect(
+                SessionEffectRequest {
+                    session_id: sid,
+                    turn_id: tid_3,
+                    expected_session_revision: after_edit_2.session_revision,
+                    expected_turn_revision: after_edit_2.turns.last().unwrap().turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    source_key: "prep:edit-stale".into(),
+                    authority: EffectAuthority {
+                        effect_id: stale_eff.clone(),
+                        tool_call_id: "call-edit-stale".into(),
+                        name: "write_file".into(),
+                        input: json!({
+                            "path": "target.txt",
+                            "content": "clobber\n"
+                        }),
+                        attempt: 1,
+                    },
+                },
+                &lease3,
+                44,
+            )
+            .unwrap()
+        else {
+            panic!("expected Prepared binding recovered expected_hash");
+        };
+        let started_stale = engine3
+            .start_session_effect(
+                SessionEffectStartRequest {
+                    session_id: sid,
+                    turn_id: tid_3,
+                    expected_session_revision: prep_stale.snapshot.session_revision,
+                    expected_turn_revision: prep_stale.snapshot.turns.last().unwrap().turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    source_key: "start:edit-stale".into(),
+                    effect_id: stale_eff,
+                },
+                prep_stale.operation_digest.clone(),
+                &lease3,
+                45,
+            )
+            .unwrap();
+        let stale_exec = engine3
+            .execute_started_session_effect(&started_stale, &lease3, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            !stale_exec.success && stale_exec.result.contains("file changed since read"),
+            "external file modification must fail closed before disk write: {stale_exec:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("target.txt")).unwrap(),
+            "externally mutated\n"
+        );
     }
 }

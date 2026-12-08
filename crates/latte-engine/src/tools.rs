@@ -13,7 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 use thiserror::Error;
 
@@ -154,13 +154,22 @@ fn is_ignored_walk_dir(name: Option<&str>) -> bool {
                 | ".oh-my-code"
                 | ".opencode"
                 | ".worktree"
+                | ".worktrees"
                 | ".tmp"
+                | ".Trash"
                 | "target"
                 | "node_modules"
                 | ".venv"
                 | "__pycache__"
                 | ".pytest_cache"
         )
+    )
+}
+
+fn is_skippable_manifest_io_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
     )
 }
 
@@ -386,12 +395,18 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     }
 }
 
+pub(crate) trait FileSnapshotStore: Send + Sync {
+    fn save(&self, scope: &str, path: &str, id: &FileIdentity);
+    fn load(&self, scope: &str, path: &str) -> Option<FileIdentity>;
+}
+
 pub(crate) struct ToolRegistry {
     workspace: WorkspacePath,
     database_path: Option<std::path::PathBuf>,
     policy: PermissionPolicy,
     tools: BTreeMap<String, Box<dyn Tool>>,
     snapshots: Mutex<BTreeMap<(String, String), FileIdentity>>,
+    snapshot_store: Option<Arc<dyn FileSnapshotStore>>,
     #[cfg(test)]
     approvals: Mutex<BTreeMap<String, PendingApproval>>,
 }
@@ -427,6 +442,14 @@ impl ToolRegistry {
         }
     }
     pub(crate) fn workspace_manifest(&self) -> Result<BTreeMap<String, String>, ToolError> {
+        Ok(self.workspace_manifest_bounded(None)?.unwrap_or_default())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn workspace_manifest_bounded(
+        &self,
+        max_entries: Option<usize>,
+    ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
         const STREAM_HASH_CAP_BYTES: u64 = 16 * 1024 * 1024;
         let mut result = BTreeMap::new();
         for entry in WalkBuilder::new(self.workspace.root())
@@ -438,15 +461,27 @@ impl ToolRegistry {
             .filter_entry(|entry| !is_ignored_walk_dir(entry.file_name().to_str()))
             .build()
         {
-            let entry = entry.map_err(|e| ToolError::Io(std::io::Error::other(e)))?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) if err.io_error().is_some_and(is_skippable_manifest_io_error) => continue,
+                Err(err) => return Err(ToolError::Io(std::io::Error::other(err))),
+            };
             if self.is_database_artifact(entry.path()) {
                 continue;
             }
             let relative = self.utf8_relative(entry.path())?;
             let file_type = entry.file_type();
             if file_type.is_some_and(|kind| kind.is_symlink()) {
-                let before = fs::symlink_metadata(entry.path())?;
-                let raw_target = fs::read_link(entry.path())?;
+                let before = match fs::symlink_metadata(entry.path()) {
+                    Ok(meta) => meta,
+                    Err(err) if is_skippable_manifest_io_error(&err) => continue,
+                    Err(err) => return Err(ToolError::Io(err)),
+                };
+                let raw_target = match fs::read_link(entry.path()) {
+                    Ok(target) => target,
+                    Err(err) if is_skippable_manifest_io_error(&err) => continue,
+                    Err(err) => return Err(ToolError::Io(err)),
+                };
                 let raw_target_components = Self::raw_target_components(&raw_target)?;
                 let normalized = self.safe_symlink_target(entry.path(), &raw_target).ok();
                 let target_identity = normalized.as_ref().and_then(|_| {
@@ -458,13 +493,28 @@ impl ToolRegistry {
                         .and_then(|canonical| WorkspacePath::identity(&canonical).ok())
                         .map(|identity| identity.hash)
                 });
-                let after_target = fs::read_link(entry.path())?;
-                let after = fs::symlink_metadata(entry.path())?;
+                let after_target = match fs::read_link(entry.path()) {
+                    Ok(target) => target,
+                    Err(err) if is_skippable_manifest_io_error(&err) => {
+                        return Err(ToolError::WorkspaceUnstable(relative));
+                    }
+                    Err(err) => return Err(ToolError::Io(err)),
+                };
+                let after = match fs::symlink_metadata(entry.path()) {
+                    Ok(meta) => meta,
+                    Err(err) if is_skippable_manifest_io_error(&err) => {
+                        return Err(ToolError::WorkspaceUnstable(relative));
+                    }
+                    Err(err) => return Err(ToolError::Io(err)),
+                };
                 if raw_target != after_target
                     || before.len() != after.len()
                     || before.modified()? != after.modified()?
                 {
                     return Err(ToolError::WorkspaceUnstable(relative));
+                }
+                if max_entries.is_some_and(|limit| result.len() >= limit) {
+                    return Ok(None);
                 }
                 let record = serde_json::json!({
                     "path": relative,
@@ -496,8 +546,15 @@ impl ToolRegistry {
             if !file_type.is_some_and(|kind| kind.is_file()) {
                 continue;
             }
-            let before = fs::metadata(entry.path())?;
+            let before = match fs::metadata(entry.path()) {
+                Ok(meta) => meta,
+                Err(err) if is_skippable_manifest_io_error(&err) => continue,
+                Err(err) => return Err(ToolError::Io(err)),
+            };
             let before_modified = before.modified()?;
+            if max_entries.is_some_and(|limit| result.len() >= limit) {
+                return Ok(None);
+            }
             let file_hash = if before.len() > STREAM_HASH_CAP_BYTES {
                 let modified_ns = before_modified
                     .duration_since(std::time::UNIX_EPOCH)
@@ -508,12 +565,26 @@ impl ToolRegistry {
                     Sha256::digest(format!("oversized:{}:{modified_ns}", before.len()).as_bytes())
                 )
             } else {
-                let mut file = fs::File::open(entry.path())?;
+                let mut file = match fs::File::open(entry.path()) {
+                    Ok(file) => file,
+                    Err(err) if is_skippable_manifest_io_error(&err) => continue,
+                    Err(err) => return Err(ToolError::Io(err)),
+                };
                 let mut hasher = Sha256::new();
-                std::io::copy(&mut file, &mut hasher)?;
+                match std::io::copy(&mut file, &mut hasher) {
+                    Ok(_) => {}
+                    Err(err) if is_skippable_manifest_io_error(&err) => continue,
+                    Err(err) => return Err(ToolError::Io(err)),
+                }
                 format!("{:x}", hasher.finalize())
             };
-            let after = fs::metadata(entry.path())?;
+            let after = match fs::metadata(entry.path()) {
+                Ok(meta) => meta,
+                Err(err) if is_skippable_manifest_io_error(&err) => {
+                    return Err(ToolError::WorkspaceUnstable(relative));
+                }
+                Err(err) => return Err(ToolError::Io(err)),
+            };
             if before.len() != after.len() || before_modified != after.modified()? {
                 return Err(ToolError::WorkspaceUnstable(relative));
             }
@@ -521,7 +592,7 @@ impl ToolRegistry {
                 return Err(ToolError::WorkspaceUnsafe("duplicate manifest path".into()));
             }
         }
-        Ok(result)
+        Ok(Some(result))
     }
     fn safe_symlink_target(&self, link: &Path, target: &Path) -> Result<Vec<String>, ToolError> {
         if target.is_absolute() {
@@ -699,9 +770,35 @@ impl ToolRegistry {
             policy,
             tools,
             snapshots: Mutex::new(BTreeMap::new()),
+            snapshot_store: None,
             #[cfg(test)]
             approvals: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    pub(crate) fn with_snapshot_store(mut self, store: Arc<dyn FileSnapshotStore>) -> Self {
+        self.snapshot_store = Some(store);
+        self
+    }
+
+    fn record_snapshot(&self, scope: &str, path: &str, id: FileIdentity) {
+        if let Some(store) = &self.snapshot_store {
+            store.save(scope, path, &id);
+        }
+        self.snapshots
+            .lock()
+            .unwrap()
+            .insert((scope.to_owned(), path.to_owned()), id);
+    }
+
+    fn lookup_snapshot(&self, scope: &str, path: &str) -> Option<FileIdentity> {
+        let key = (scope.to_owned(), path.to_owned());
+        if let Some(found) = self.snapshots.lock().unwrap().get(&key).cloned() {
+            return Some(found);
+        }
+        let loaded = self.snapshot_store.as_ref()?.load(scope, path)?;
+        self.snapshots.lock().unwrap().insert(key, loaded.clone());
+        Some(loaded)
     }
     #[cfg(test)]
     pub(crate) fn new_with_safe_support(
@@ -744,11 +841,7 @@ impl ToolRegistry {
         }
         if prepared.effect == EffectClass::Modify && !explicit_precondition {
             let snap = self
-                .snapshots
-                .lock()
-                .unwrap()
-                .get(&(snapshot_scope.to_owned(), prepared.target.clone()))
-                .cloned()
+                .lookup_snapshot(snapshot_scope, &prepared.target)
                 .ok_or(ToolError::ReadRequired(prepared.target))?;
             if let Some(obj) = authority.input.as_object_mut() {
                 obj.insert("precondition".into(), Value::String(snap.hash));
@@ -789,11 +882,7 @@ impl ToolRegistry {
                 prepared.expected_hash = Some(hash.to_owned());
             } else {
                 let snap = self
-                    .snapshots
-                    .lock()
-                    .unwrap()
-                    .get(&(snapshot_scope.to_owned(), prepared.target.clone()))
-                    .cloned()
+                    .lookup_snapshot(snapshot_scope, &prepared.target)
                     .ok_or_else(|| ToolError::ReadRequired(prepared.target.clone()))?;
                 prepared.expected_hash = Some(snap.hash);
             }
@@ -835,12 +924,8 @@ impl ToolRegistry {
         if prepared.effect == EffectClass::Modify {
             if let Some(hash) = invocation.precondition {
                 prepared.expected_hash = Some(hash.to_owned());
-            } else if let Some(snap) = self
-                .snapshots
-                .lock()
-                .unwrap()
-                .get(&(prepared.snapshot_scope.clone(), prepared.target.clone()))
-                .cloned()
+            } else if let Some(snap) =
+                self.lookup_snapshot(&prepared.snapshot_scope, &prepared.target)
             {
                 prepared.expected_hash = Some(snap.hash);
             }
@@ -898,10 +983,7 @@ impl ToolRegistry {
                         prepared.target
                     )));
                 }
-                self.snapshots.lock().unwrap().insert(
-                    (prepared.snapshot_scope.clone(), prepared.target),
-                    id.clone(),
-                );
+                self.record_snapshot(&prepared.snapshot_scope, &prepared.target, id.clone());
                 let full_text = String::from_utf8_lossy(&bytes);
                 let total_lines = full_text.lines().count();
                 if offset.is_some() || limit.is_some() {
@@ -1175,10 +1257,7 @@ impl ToolRegistry {
                 self.workspace
                     .atomic_replace(&prepared.target, next.as_bytes(), false)?;
                 let id = WorkspacePath::identity(&path)?;
-                self.snapshots.lock().unwrap().insert(
-                    (prepared.snapshot_scope.clone(), prepared.target),
-                    id.clone(),
-                );
+                self.record_snapshot(&prepared.snapshot_scope, &prepared.target, id.clone());
                 Ok(ToolOutput {
                     value: json!({"sha256":id.hash,"size":id.size}),
                     truncated: false,
@@ -1211,10 +1290,7 @@ impl ToolRegistry {
                 self.workspace
                     .atomic_replace(&prepared.target, content.as_bytes(), create)?;
                 let id = WorkspacePath::identity(&path)?;
-                self.snapshots.lock().unwrap().insert(
-                    (prepared.snapshot_scope.clone(), prepared.target),
-                    id.clone(),
-                );
+                self.record_snapshot(&prepared.snapshot_scope, &prepared.target, id.clone());
                 Ok(ToolOutput {
                     value: json!({"sha256":id.hash,"size":id.size}),
                     truncated: false,
@@ -2705,5 +2781,49 @@ mod tests {
         assert!(!patch.contains("keys.env"), "{patch}");
         assert!(!patch.contains("TOP_SECRET"), "{patch}");
         assert!(!patch.contains("untracked.key"), "{patch}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_skips_unreadable_entries_and_enforces_bounded_entry_limit() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("ok.txt"), "readable\n").unwrap();
+        symlink("ok.txt", dir.path().join("link_ok")).unwrap();
+        fs::create_dir_all(dir.path().join(".worktrees/feat")).unwrap();
+        fs::write(dir.path().join(".worktrees/feat/skip.txt"), "skip\n").unwrap();
+        fs::create_dir_all(dir.path().join(".Trash")).unwrap();
+        fs::write(dir.path().join(".Trash/trash.txt"), "skip\n").unwrap();
+
+        let restricted_dir = dir.path().join("restricted_tcc");
+        fs::create_dir_all(&restricted_dir).unwrap();
+        fs::write(restricted_dir.join("inside.txt"), "hidden\n").unwrap();
+        let locked_file = dir.path().join("locked.txt");
+        fs::write(&locked_file, "secret\n").unwrap();
+        fs::set_permissions(&restricted_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let registry = ToolRegistry::new(dir.path(), None, &[], None).unwrap();
+        let manifest = registry.workspace_manifest();
+        let bounded_exceeded = registry.workspace_manifest_bounded(Some(1));
+        let bounded_ok = registry.workspace_manifest_bounded(Some(8));
+        let restricted_enforced = fs::read_dir(&restricted_dir).is_err();
+
+        fs::set_permissions(&restricted_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let manifest = manifest.expect("unreadable entries must be skipped cleanly");
+        assert!(manifest.contains_key(r#"["ok.txt"]"#));
+        assert!(manifest.contains_key(r#"["link_ok"]"#));
+        assert!(!manifest.contains_key(r#"["worktrees","feat","skip.txt"]"#));
+        assert!(!manifest.contains_key(r#"[".worktrees","feat","skip.txt"]"#));
+        assert!(!manifest.contains_key(r#"[".Trash","trash.txt"]"#));
+        if restricted_enforced {
+            assert!(!manifest.contains_key(r#"["restricted_tcc","inside.txt"]"#));
+            assert!(!manifest.contains_key(r#"["locked.txt"]"#));
+        }
+        assert_eq!(bounded_exceeded.unwrap(), None);
+        assert!(bounded_ok.unwrap().is_some());
     }
 }
