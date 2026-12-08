@@ -990,7 +990,7 @@ impl SessionUiModel {
         self.connection == ConnectionState::Connected
     }
 
-    fn mark_selected_permission_rendered(&mut self) {
+    fn mark_selected_permission_rendered(&mut self) -> bool {
         let next = self.selected_session().and_then(|session| {
             let SessionPendingRequest::Permission { request_id, .. } = session.pending.as_ref()?
             else {
@@ -1001,7 +1001,9 @@ impl SessionUiModel {
         if self.rendered_permission_request != next {
             self.permission_focus = None;
             self.rendered_permission_request = next;
+            return self.rendered_permission_request.is_some();
         }
+        false
     }
 
     fn permission_was_rendered(&self, session_id: SessionId, request_id: &str) -> bool {
@@ -1023,7 +1025,18 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
 fn reduce_inner(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionUiAction> {
     match input {
         SessionUiInput::Resize(width, height) => model.size = (width, height),
-        SessionUiInput::FrameRendered => model.mark_selected_permission_rendered(),
+        SessionUiInput::FrameRendered => {
+            if model.mark_selected_permission_rendered() {
+                model.viewer_v_scroll = 0;
+                model.viewer_h_scroll = 0;
+                if model.viewer.initialized
+                    && let Some(path) = pending_write_overwrite_needing_preview(model)
+                {
+                    let request_id = model.viewer.begin_preview();
+                    return vec![SessionUiAction::ViewerLoadPreview { request_id, path }];
+                }
+            }
+        }
         SessionUiInput::Connected => {
             model.connection = ConnectionState::Connected;
             model.progress.clear();
@@ -1044,7 +1057,11 @@ fn reduce_inner(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<Sessio
         }
         SessionUiInput::Snapshot(mut sessions) => {
             let selected_id = model.selected_session().map(|session| session.session_id);
-            preserve_loaded_older_transcript_prefixes(&model.sessions, &mut sessions);
+            preserve_loaded_older_transcript_prefixes(
+                &model.sessions,
+                &mut sessions,
+                &mut model.older_transcript_exhausted,
+            );
             model.sessions = sessions;
             if model.active_session == Some(ActiveSession::SessionDraft)
                 && let Some(pending) = model.pending_submission.as_ref()
@@ -1208,7 +1225,11 @@ fn reduce_inner(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<Sessio
                 .is_some_and(|current| current.session_id == session_id);
             if same_session {
                 let mut wrapped = vec![snapshot];
-                preserve_loaded_older_transcript_prefixes(&model.sessions, &mut wrapped);
+                preserve_loaded_older_transcript_prefixes(
+                    &model.sessions,
+                    &mut wrapped,
+                    &mut model.older_transcript_exhausted,
+                );
                 snapshot = wrapped.remove(0);
             } else {
                 model.loading_older_transcript = None;
@@ -2838,74 +2859,6 @@ fn is_permission_confirm_key(key: KeyEvent, plain_or_shift: bool) -> bool {
         || (key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('j' | 'm')))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PermissionPasteOutcome {
-    Dispatch(usize),
-    StepFocus { forward: bool },
-    Ignore,
-}
-
-fn classify_permission_paste(value: &str, focused: Option<usize>) -> PermissionPasteOutcome {
-    let mut stripped = String::with_capacity(value.len());
-    let mut chars = value.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            if matches!(chars.peek(), Some('[')) {
-                let _ = chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        stripped.push(ch);
-    }
-    let trimmed = stripped.trim_matches(char::is_whitespace);
-    if trimmed.is_empty() {
-        if stripped.contains(['\r', '\n', ' ', '\u{3000}'])
-            && let Some(choice) = focused
-        {
-            return PermissionPasteOutcome::Dispatch(choice);
-        }
-        return PermissionPasteOutcome::Ignore;
-    }
-    match trimmed {
-        "1" | "１" => return PermissionPasteOutcome::Dispatch(0),
-        "2" | "２" => return PermissionPasteOutcome::Dispatch(1),
-        "3" | "３" => return PermissionPasteOutcome::Dispatch(2),
-        "h" | "H" | "k" | "K" | "ｈ" | "Ｈ" | "ｋ" | "Ｋ" => {
-            return PermissionPasteOutcome::StepFocus { forward: false };
-        }
-        "l" | "L" | "j" | "J" | "ｌ" | "Ｌ" | "ｊ" | "Ｊ" => {
-            return PermissionPasteOutcome::StepFocus { forward: true };
-        }
-        _ => {}
-    }
-    if trimmed.chars().count() <= 8 {
-        if trimmed
-            .chars()
-            .all(|c| matches!(c, 'y' | 'Y' | 'ｙ' | 'Ｙ'))
-        {
-            return PermissionPasteOutcome::Dispatch(0);
-        }
-        if trimmed
-            .chars()
-            .all(|c| matches!(c, 'a' | 'A' | 'ａ' | 'Ａ'))
-        {
-            return PermissionPasteOutcome::Dispatch(1);
-        }
-        if trimmed
-            .chars()
-            .all(|c| matches!(c, 'n' | 'N' | 'ｎ' | 'Ｎ' | 'd' | 'D' | 'ｄ' | 'Ｄ'))
-        {
-            return PermissionPasteOutcome::Dispatch(2);
-        }
-    }
-    PermissionPasteOutcome::Ignore
-}
-
 fn dispatch_permission_choice(
     model: &mut SessionUiModel,
     session: &SessionSnapshot,
@@ -3123,6 +3076,7 @@ fn session_has_loadable_older_history(model: &SessionUiModel, session: &SessionS
 fn preserve_loaded_older_transcript_prefixes(
     previous: &[SessionSnapshot],
     incoming: &mut [SessionSnapshot],
+    exhausted: &mut BTreeSet<SessionId>,
 ) {
     for next in incoming {
         let Some(incoming_first_seq) = next.transcript.entries.first().map(|entry| entry.sequence)
@@ -3138,6 +3092,17 @@ fn preserve_loaded_older_transcript_prefixes(
         else {
             continue;
         };
+        let Some(prev_max_seq) = prev.transcript.entries.last().map(|entry| entry.sequence) else {
+            continue;
+        };
+        // Only stitch the loaded prefix when `prev` overlaps or is strictly
+        // contiguous with `incoming_first_seq`. If a long disconnect advanced
+        // the server's bounded tail past `prev_max_seq + 1`, stitching would
+        // silently drop the missing middle sequences and misreport `has_more`.
+        if prev_max_seq.saturating_add(1) < incoming_first_seq {
+            exhausted.remove(&next.session_id);
+            continue;
+        }
         let mut older_prefix: Vec<TranscriptEntry> = prev
             .transcript
             .entries
@@ -3292,7 +3257,11 @@ fn reduce_mouse(model: &mut SessionUiModel, mouse: MouseEvent) -> Vec<SessionUiA
     match mouse.kind {
         MouseEventKind::ScrollUp => {
             if in_right_pane {
-                model.viewer_manual_override = true;
+                if model.viewer_reader.is_some()
+                    || pending_permission_synthetic_diff(model).is_none()
+                {
+                    model.viewer_manual_override = true;
+                }
                 if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                     model.viewer_h_scroll = model.viewer_h_scroll.saturating_sub(4);
                 } else {
@@ -3315,7 +3284,11 @@ fn reduce_mouse(model: &mut SessionUiModel, mouse: MouseEvent) -> Vec<SessionUiA
         }
         MouseEventKind::ScrollDown => {
             if in_right_pane {
-                model.viewer_manual_override = true;
+                if model.viewer_reader.is_some()
+                    || pending_permission_synthetic_diff(model).is_none()
+                {
+                    model.viewer_manual_override = true;
+                }
                 if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                     model.viewer_h_scroll = model.viewer_h_scroll.saturating_add(4);
                 } else {
@@ -3832,7 +3805,33 @@ fn reduce_key_at(model: &mut SessionUiModel, key: KeyEvent, now: Instant) -> Vec
                 {
                     return dispatch_permission_choice(model, &session, request_id, 1);
                 }
-                if matches!(key.code, KeyCode::Left | KeyCode::Up | KeyCode::BackTab)
+                let alt_only = key.modifiers == KeyModifiers::ALT;
+                if matches!(key.code, KeyCode::PageUp) || (alt_only && key.code == KeyCode::Up) {
+                    let step = if key.code == KeyCode::PageUp { 10 } else { 3 };
+                    model.viewer_v_scroll = model.viewer_v_scroll.saturating_sub(step);
+                    return Vec::new();
+                }
+                if matches!(key.code, KeyCode::PageDown) || (alt_only && key.code == KeyCode::Down)
+                {
+                    if let Some(diff) = pending_permission_synthetic_diff(model) {
+                        let max_scroll =
+                            u16::try_from(diff.lines.len().saturating_sub(1)).unwrap_or(u16::MAX);
+                        let step = if key.code == KeyCode::PageDown { 10 } else { 3 };
+                        model.viewer_v_scroll =
+                            model.viewer_v_scroll.saturating_add(step).min(max_scroll);
+                    }
+                    return Vec::new();
+                }
+                if alt_only && key.code == KeyCode::Left {
+                    model.viewer_h_scroll = model.viewer_h_scroll.saturating_sub(6);
+                    return Vec::new();
+                }
+                if alt_only && key.code == KeyCode::Right {
+                    model.viewer_h_scroll = model.viewer_h_scroll.saturating_add(6);
+                    return Vec::new();
+                }
+                if (!alt_only && matches!(key.code, KeyCode::Left | KeyCode::Up))
+                    || key.code == KeyCode::BackTab
                     || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
                     || (plain_or_shift
                         && matches!(
@@ -3843,7 +3842,8 @@ fn reduce_key_at(model: &mut SessionUiModel, key: KeyEvent, now: Instant) -> Vec
                     step_permission_focus(model, false);
                     return Vec::new();
                 }
-                if matches!(key.code, KeyCode::Right | KeyCode::Down | KeyCode::Tab)
+                if (!alt_only && matches!(key.code, KeyCode::Right | KeyCode::Down))
+                    || key.code == KeyCode::Tab
                     || (plain_or_shift
                         && matches!(
                             key.code,
@@ -4271,6 +4271,7 @@ fn command_context(model: &SessionUiModel) -> CommandContext {
         has_queued_follow_up: model.queued_follow_up.is_some(),
         #[cfg(not(test))]
         has_queued_follow_up: false,
+        accepts_idle_follow_up: session.is_some_and(latte_core::snapshot_accepts_idle_follow_up),
     }
 }
 
@@ -5245,22 +5246,15 @@ fn append_bounded_filter_query(target: &mut String, value: &str, max_bytes: usiz
 fn reduce_paste(model: &mut SessionUiModel, value: &str) -> Vec<SessionUiAction> {
     model.ctrl_c_exit_armed_until = None;
     model.ctrl_c_last_observed_at = None;
-    if let Some(session) = model.selected_session().cloned()
-        && let Some(SessionPendingRequest::Permission { request_id, .. }) = session.pending.as_ref()
+    if let Some(session) = model.selected_session()
+        && matches!(
+            session.pending,
+            Some(SessionPendingRequest::Permission { .. })
+        )
     {
-        if model.authority_enabled()
-            && model.permission_was_rendered(session.session_id, request_id)
-        {
-            match classify_permission_paste(value, model.permission_focus) {
-                PermissionPasteOutcome::Dispatch(choice) => {
-                    return dispatch_permission_choice(model, &session, request_id, choice);
-                }
-                PermissionPasteOutcome::StepFocus { forward } => {
-                    step_permission_focus(model, forward);
-                }
-                PermissionPasteOutcome::Ignore => {}
-            }
-        }
+        // Bracketed clipboard paste is strictly inert during a permission gate:
+        // ordinary or multi-character pastes must never grant approval or change
+        // the session's authorization mode (`PermissionMode`).
         return Vec::new();
     }
     let blocked = model.pending_input_submission.is_some()
@@ -6929,11 +6923,9 @@ fn tool_metadata(entry: &TranscriptEntry) -> Vec<(String, String)> {
 
 fn presentation_text(value: &str, cap: usize) -> String {
     let redacted = latte_core::redact_session_text(value);
-    let mut output = String::with_capacity(redacted.len().min(cap));
-    for ch in redacted.chars() {
-        if ch.is_control() && ch != '\n' && ch != '\t' {
-            continue;
-        }
+    let sanitized = crate::ui::sanitize_terminal_text(&redacted);
+    let mut output = String::with_capacity(sanitized.len().min(cap));
+    for ch in sanitized.chars() {
         if output.len() + ch.len_utf8() > cap {
             output.push('…');
             break;
@@ -7119,6 +7111,190 @@ fn active_split_mode(model: &SessionUiModel) -> SplitMode {
     }
 }
 
+fn normalize_synthetic_diff_rel_path(raw: &str) -> String {
+    let trimmed = raw.trim().replace('\\', "/");
+    trimmed
+        .strip_prefix("./")
+        .unwrap_or(&trimmed)
+        .trim_matches('/')
+        .to_owned()
+}
+
+#[allow(clippy::too_many_lines)]
+fn recover_prior_file_lines_from_transcript(
+    session: &SessionSnapshot,
+    target_norm: &str,
+    stop_effect_id: &str,
+) -> Option<Vec<String>> {
+    use std::collections::HashMap;
+    let mut call_meta: HashMap<String, (String, serde_json::Value)> = HashMap::new();
+    let mut current: Option<String> = None;
+
+    for entry in &session.transcript.entries {
+        match entry.kind {
+            TranscriptKind::ToolCall => {
+                let Some(desc) = entry.payload.as_ref().and_then(|p| p.get("descriptor")) else {
+                    continue;
+                };
+                if desc.get("effect_id").and_then(serde_json::Value::as_str) == Some(stop_effect_id)
+                {
+                    break;
+                }
+                let Some(name) = desc.get("name").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let Some(inp) = desc.get("input") else {
+                    continue;
+                };
+                let Some(raw_p) = inp
+                    .get("path")
+                    .or_else(|| inp.get("file_path"))
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                if normalize_synthetic_diff_rel_path(raw_p) != target_norm {
+                    continue;
+                }
+                if let Some(eff_id) = desc.get("effect_id").and_then(serde_json::Value::as_str) {
+                    call_meta.insert(eff_id.to_owned(), (name.to_owned(), inp.clone()));
+                }
+                if let Some(call_id) = desc.get("tool_call_id").and_then(serde_json::Value::as_str)
+                {
+                    call_meta.insert(
+                        format!(
+                            "tc:{}:{call_id}",
+                            entry.turn_id.map_or(String::new(), |t| t.to_string())
+                        ),
+                        (name.to_owned(), inp.clone()),
+                    );
+                }
+            }
+            TranscriptKind::ToolResult => {
+                let Some(payload) = entry.payload.as_ref() else {
+                    continue;
+                };
+                if payload.get("error").is_some() {
+                    continue;
+                }
+                let meta = payload
+                    .get("effect_id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|eff| call_meta.get(eff))
+                    .or_else(|| {
+                        let cid = payload
+                            .get("tool_call_id")
+                            .and_then(serde_json::Value::as_str)?;
+                        call_meta.get(&format!(
+                            "tc:{}:{cid}",
+                            entry.turn_id.map_or(String::new(), |t| t.to_string())
+                        ))
+                    });
+                let Some((tool_name, inp)) = meta else {
+                    continue;
+                };
+                match tool_name.as_str() {
+                    "read_file" => {
+                        let out = payload.get("output").cloned().or_else(|| {
+                            payload
+                                .get("provider_content")
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                        });
+                        if let Some(out) = out
+                            && out
+                                .get("start_line")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(1)
+                                == 1
+                            && !out
+                                .get("has_more")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false)
+                            && let Some(text) =
+                                out.get("content").and_then(serde_json::Value::as_str)
+                        {
+                            current = Some(text.to_owned());
+                        }
+                    }
+                    "write_file" => {
+                        if let Some(text) = inp.get("content").and_then(serde_json::Value::as_str) {
+                            current = Some(text.to_owned());
+                        }
+                    }
+                    "edit_file" => {
+                        if let (Some(prev), Some(before), Some(after)) = (
+                            current.as_mut(),
+                            inp.get("before")
+                                .or_else(|| inp.get("anchor"))
+                                .and_then(serde_json::Value::as_str),
+                            inp.get("after").and_then(serde_json::Value::as_str),
+                        ) {
+                            let replace_all = inp
+                                .get("replace_all")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false);
+                            if prev.contains(before) {
+                                *prev = if replace_all {
+                                    prev.replace(before, after)
+                                } else {
+                                    prev.replacen(before, after, 1)
+                                };
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    current.map(|text| text.lines().map(str::to_owned).collect())
+}
+
+fn pending_write_overwrite_needing_preview(model: &SessionUiModel) -> Option<String> {
+    let session = model.selected_session()?;
+    let SessionPendingRequest::Permission { request_id, .. } = session.pending.as_ref()? else {
+        return None;
+    };
+    let descriptor = session.transcript.entries.iter().rev().find_map(|entry| {
+        if entry.kind != TranscriptKind::ToolCall {
+            return None;
+        }
+        let desc = entry.payload.as_ref()?.get("descriptor")?;
+        (desc.get("effect_id").and_then(serde_json::Value::as_str) == Some(request_id))
+            .then_some(desc)
+    })?;
+    if descriptor.get("name").and_then(serde_json::Value::as_str) != Some("write_file") {
+        return None;
+    }
+    let input = descriptor.get("input")?;
+    let raw_path = input.get("path").and_then(serde_json::Value::as_str)?;
+    let norm = normalize_synthetic_diff_rel_path(raw_path);
+    let is_overwrite =
+        input
+            .get("create_intent")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+            || input.get("precondition").is_some()
+            || model.viewer.tree.iter().any(|entry| {
+                !entry.is_dir && normalize_synthetic_diff_rel_path(&entry.path) == norm
+            });
+    if !is_overwrite {
+        return None;
+    }
+    let already_have_preview = model.viewer.active_preview.as_ref().is_some_and(|p| {
+        normalize_synthetic_diff_rel_path(&p.path) == norm && p.unsupported_reason.is_none()
+    });
+    if already_have_preview
+        || recover_prior_file_lines_from_transcript(session, &norm, request_id).is_some()
+    {
+        return None;
+    }
+    Some(norm)
+}
+
+#[allow(clippy::too_many_lines)]
 fn pending_permission_synthetic_diff(model: &SessionUiModel) -> Option<ViewerFileDiff> {
     let session = model.selected_session()?;
     let SessionPendingRequest::Permission { request_id, .. } = session.pending.as_ref()? else {
@@ -7134,13 +7310,13 @@ fn pending_permission_synthetic_diff(model: &SessionUiModel) -> Option<ViewerFil
     })?;
     let name = descriptor.get("name").and_then(serde_json::Value::as_str)?;
     let input = descriptor.get("input")?;
-    let path = input
-        .get("path")
-        .and_then(serde_json::Value::as_str)
-        .map(|p| presentation_text(p, 360))?;
+    let raw_path = input.get("path").and_then(serde_json::Value::as_str)?;
+    let path = presentation_text(raw_path, 360);
+    let norm_path = normalize_synthetic_diff_rel_path(raw_path);
     let mut lines = Vec::new();
     let mut added = 0usize;
     let mut deleted = 0usize;
+    let mut status = ViewerGitStatus::Modified;
     match name {
         "edit_file" => {
             if let Some(before) = input
@@ -7171,8 +7347,125 @@ fn pending_permission_synthetic_diff(model: &SessionUiModel) -> Option<ViewerFil
             }
         }
         "write_file" => {
-            if let Some(content) = input.get("content").and_then(serde_json::Value::as_str) {
-                for (i, row) in content.lines().take(200).enumerate() {
+            let content = input.get("content").and_then(serde_json::Value::as_str)?;
+            let new_rows: Vec<&str> = content.lines().collect();
+            let old_lines = model
+                .viewer
+                .active_preview
+                .as_ref()
+                .filter(|preview| {
+                    normalize_synthetic_diff_rel_path(&preview.path) == norm_path
+                        && preview.unsupported_reason.is_none()
+                })
+                .map(|preview| preview.lines.clone())
+                .or_else(|| {
+                    recover_prior_file_lines_from_transcript(session, &norm_path, request_id)
+                });
+            let is_overwrite = input
+                .get("create_intent")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+                || input.get("precondition").is_some()
+                || old_lines.is_some()
+                || model.viewer.tree.iter().any(|entry| {
+                    !entry.is_dir && normalize_synthetic_diff_rel_path(&entry.path) == norm_path
+                })
+                || model.viewer.git_changes.iter().any(|change| {
+                    normalize_synthetic_diff_rel_path(&change.path) == norm_path
+                        && change.status != ViewerGitStatus::Deleted
+                });
+            if !is_overwrite {
+                status = ViewerGitStatus::Added;
+                for (i, row) in new_rows.iter().take(200).enumerate() {
+                    added += 1;
+                    lines.push(ViewerDiffLine {
+                        text: format!("+{}", presentation_text(row, 320)),
+                        kind: ViewerDiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(i + 1),
+                    });
+                }
+            } else if let Some(old_rows) = old_lines {
+                let mut prefix = 0usize;
+                while prefix < old_rows.len()
+                    && prefix < new_rows.len()
+                    && old_rows[prefix] == new_rows[prefix]
+                {
+                    prefix += 1;
+                }
+                let mut suffix = 0usize;
+                while suffix < old_rows.len().saturating_sub(prefix)
+                    && suffix < new_rows.len().saturating_sub(prefix)
+                    && old_rows[old_rows.len() - 1 - suffix]
+                        == new_rows[new_rows.len() - 1 - suffix]
+                {
+                    suffix += 1;
+                }
+                let old_mid_end = old_rows.len() - suffix;
+                let new_mid_end = new_rows.len() - suffix;
+                deleted = old_mid_end.saturating_sub(prefix);
+                added = new_mid_end.saturating_sub(prefix);
+                if deleted == 0 && added == 0 {
+                    lines.push(ViewerDiffLine {
+                        text: "── No line changes (identical content overwrite) ──".into(),
+                        kind: ViewerDiffLineKind::Metadata,
+                        old_line: None,
+                        new_line: None,
+                    });
+                } else {
+                    let ctx_before = prefix.saturating_sub(3);
+                    for (idx, row) in old_rows.iter().enumerate().take(prefix).skip(ctx_before) {
+                        lines.push(ViewerDiffLine {
+                            text: format!(" {}", presentation_text(row, 320)),
+                            kind: ViewerDiffLineKind::Context,
+                            old_line: Some(idx + 1),
+                            new_line: Some(idx + 1),
+                        });
+                    }
+                    for (idx, row) in old_rows.iter().enumerate().take(old_mid_end).skip(prefix) {
+                        if lines.len() >= 200 {
+                            break;
+                        }
+                        lines.push(ViewerDiffLine {
+                            text: format!("-{}", presentation_text(row, 320)),
+                            kind: ViewerDiffLineKind::Removed,
+                            old_line: Some(idx + 1),
+                            new_line: None,
+                        });
+                    }
+                    for (idx, row) in new_rows.iter().enumerate().take(new_mid_end).skip(prefix) {
+                        if lines.len() >= 400 {
+                            break;
+                        }
+                        lines.push(ViewerDiffLine {
+                            text: format!("+{}", presentation_text(row, 320)),
+                            kind: ViewerDiffLineKind::Added,
+                            old_line: None,
+                            new_line: Some(idx + 1),
+                        });
+                    }
+                    let ctx_after_end = (old_mid_end + 3).min(old_rows.len());
+                    for (offset, idx) in (old_mid_end..ctx_after_end).enumerate() {
+                        if lines.len() >= 406 {
+                            break;
+                        }
+                        lines.push(ViewerDiffLine {
+                            text: format!(" {}", presentation_text(&old_rows[idx], 320)),
+                            kind: ViewerDiffLineKind::Context,
+                            old_line: Some(idx + 1),
+                            new_line: Some(new_mid_end + offset + 1),
+                        });
+                    }
+                }
+            } else {
+                lines.push(ViewerDiffLine {
+                    text: "── Overwriting existing file (previous lines unavailable in preview) ──"
+                        .into(),
+                    kind: ViewerDiffLineKind::Metadata,
+                    old_line: None,
+                    new_line: None,
+                });
+                for (i, row) in new_rows.iter().take(200).enumerate() {
                     added += 1;
                     lines.push(ViewerDiffLine {
                         text: format!("+{}", presentation_text(row, 320)),
@@ -7187,11 +7480,7 @@ fn pending_permission_synthetic_diff(model: &SessionUiModel) -> Option<ViewerFil
     }
     (!lines.is_empty()).then_some(ViewerFileDiff {
         path,
-        status: Some(if name == "write_file" {
-            ViewerGitStatus::Added
-        } else {
-            ViewerGitStatus::Modified
-        }),
+        status: Some(status),
         lines,
         added,
         deleted,
@@ -7686,7 +7975,7 @@ fn render_right_pane(frame: &mut Frame<'_>, model: &SessionUiModel, layout: View
                         Style::default().fg(theme.accent.caution).bg(bg),
                     ),
                 ],
-                right: "j/k scroll · ←/→ pan ",
+                right: "PgUp/PgDn · Alt+↑/↓ scroll · Alt+←/→ pan ",
                 bg,
             }
             .render(
@@ -20476,34 +20765,32 @@ mod tests {
             let act = reduce(&mut model, SessionUiInput::Key(k));
             assert_eq!(act.len(), 2);
         }
-        assert!(matches!(
-            reduce(&mut model, SessionUiInput::Paste("ｙ\n".into())).as_slice(),
-            [SessionUiAction::ResolvePermission { allow: true, .. }]
-        ));
-        assert!(matches!(
-            reduce(
-                &mut model,
-                SessionUiInput::Paste("\x1b[31myy\x1b[0m".into())
-            )
-            .as_slice(),
-            [SessionUiAction::ResolvePermission { allow: true, .. }]
-        ));
-        assert_eq!(
-            reduce(&mut model, SessionUiInput::Paste("aa".into())).len(),
-            2
-        );
-        assert!(matches!(
-            reduce(&mut model, SessionUiInput::Paste("nn".into())).as_slice(),
-            [SessionUiAction::ResolvePermission { allow: false, .. }]
-        ));
-        assert!(matches!(
-            reduce(&mut model, SessionUiInput::Paste("n".into())).as_slice(),
-            [SessionUiAction::ResolvePermission { allow: false, .. }]
-        ));
-        assert_eq!(
-            reduce(&mut model, SessionUiInput::Paste("2".into())).len(),
-            2
-        );
+        // Ordinary and multi-character pastes are strictly inert during `WaitingPermission`
+        // (even when an option is focused) and must never approve or escalate `PermissionMode`.
+        model.permission_mode = latte_core::PermissionMode::Ask;
+        model.permission_focus = Some(1);
+        for pasted in [
+            "y",
+            "ｙ\n",
+            "\x1b[31myy\x1b[0m",
+            "a",
+            "aa",
+            "aaaa",
+            "n",
+            "nn",
+            "1",
+            "2",
+            "3",
+            "\n",
+            " ",
+        ] {
+            assert!(
+                reduce(&mut model, SessionUiInput::Paste(pasted.into())).is_empty(),
+                "paste {pasted:?} must not dispatch permission actions"
+            );
+        }
+        assert_eq!(model.permission_mode, latte_core::PermissionMode::Ask);
+        model.permission_focus = None;
 
         // 3b. SSE Lagged / Disconnected recovery via `SessionOpened` & `SessionCatalog`
         //     must restore `ConnectionState::Connected` so all 3 approval paths remain live!
@@ -20533,8 +20820,9 @@ mod tests {
             reduce(&mut recovered, key(KeyCode::Char('y'), KeyModifiers::NONE)).as_slice(),
             [SessionUiAction::ResolvePermission { allow: true, .. }]
         ));
-        // Selecting via Vim `h` / IME `"l"` / `"h"` and confirming via `Enter`, `Ctrl+Enter`,
-        // `Ctrl+J` (raw LF), `Ctrl+M`, and IME `"\r"` paste all confirm the focused option.
+        // Selecting via Vim `h` / `k` and confirming via `Enter`, `Ctrl+Enter`,
+        // `Ctrl+J` (raw LF), and `Ctrl+M` confirm the focused option, while
+        // pasted `"l"`, `"h"`, and `"\r\n"` remain strictly inert.
         assert!(reduce(&mut recovered, key(KeyCode::Char('h'), KeyModifiers::NONE)).is_empty());
         assert_eq!(recovered.permission_focus, Some(0));
         assert!(reduce(&mut recovered, key(KeyCode::Char('k'), KeyModifiers::NONE)).is_empty());
@@ -20544,13 +20832,11 @@ mod tests {
             [SessionUiAction::ResolvePermission { allow: false, .. }]
         ));
         assert!(reduce(&mut recovered, SessionUiInput::Paste("l".into())).is_empty());
-        assert_eq!(recovered.permission_focus, Some(0));
+        assert_eq!(recovered.permission_focus, Some(2));
         assert!(reduce(&mut recovered, SessionUiInput::Paste("h".into())).is_empty());
         assert_eq!(recovered.permission_focus, Some(2));
-        assert!(matches!(
-            reduce(&mut recovered, SessionUiInput::Paste("\r\n".into())).as_slice(),
-            [SessionUiAction::ResolvePermission { allow: false, .. }]
-        ));
+        assert!(reduce(&mut recovered, SessionUiInput::Paste("\r\n".into())).is_empty());
+        assert_eq!(recovered.permission_focus, Some(2));
         assert!(reduce(&mut recovered, key(KeyCode::Right, KeyModifiers::NONE)).is_empty());
         assert_eq!(recovered.permission_focus, Some(0));
         assert!(matches!(
@@ -21602,5 +21888,162 @@ mod tests {
         let after_comp_page = rendered(&model, 120, 24);
         assert!(after_comp_page.contains("pre-compaction anchor"));
         assert!(!after_comp_page.contains("earlier transcript cards are omitted"));
+
+        // 3. Disjoint reconnect gap (`prev` has seq 1..=12, incoming bounded tail starts at seq 50
+        //    with `has_more = true`) MUST NOT stitch non-adjacent history or hide the gap!
+        let mut disjoint_tail = snapshot(SessionLifecycle::Ready);
+        disjoint_tail.session_id = comp_sid;
+        disjoint_tail.transcript = TranscriptPage {
+            entries: vec![transcript_entry(
+                &ids,
+                50,
+                Some(comp_turn),
+                TranscriptKind::Assistant,
+                "post-reconnect tail card 50",
+                None,
+            )],
+            next_after: Some(50),
+            has_more: true,
+        };
+        let _ = reduce(&mut model, SessionUiInput::Snapshot(vec![disjoint_tail]));
+        let after_disjoint = rendered(&model, 120, 24);
+        assert!(after_disjoint.contains("post-reconnect tail card 50"));
+        assert!(
+            !after_disjoint.contains("pre-compaction anchor"),
+            "disjoint older prefix must not be stitched across a sequence gap"
+        );
+        assert!(
+            after_disjoint.contains("earlier transcript cards are omitted"),
+            "disjoint reconnect tail must preserve has_more omission banner"
+        );
+
+        // 4. `write_file` overwrite synthetic diff + non-conflicting scroll/pan keys (`PgUp/PgDn` + `Alt+Arrow`).
+        let mut ow_snap = snapshot(SessionLifecycle::WaitingPermission);
+        let ow_turn = TurnId::from_uuid(ids.next_uuid_v7());
+        ow_snap.active_turn_id = Some(ow_turn);
+        ow_snap.pending = Some(SessionPendingRequest::Permission {
+            turn_id: ow_turn,
+            request_id: "eff-ow-write".into(),
+            description: "Overwrite app.rs".into(),
+            expected_turn_revision: 3,
+        });
+        ow_snap.transcript = TranscriptPage {
+            entries: vec![
+                transcript_entry(
+                    &ids,
+                    1,
+                    Some(ow_turn),
+                    TranscriptKind::ToolCall,
+                    "Read app.rs",
+                    Some(serde_json::json!({
+                        "descriptor": {
+                            "effect_id": "eff-ow-read",
+                            "tool_call_id": "tc-r1",
+                            "name": "read_file",
+                            "input": { "path": "src/app.rs" }
+                        }
+                    })),
+                ),
+                transcript_entry(
+                    &ids,
+                    2,
+                    Some(ow_turn),
+                    TranscriptKind::ToolResult,
+                    "ok",
+                    Some(serde_json::json!({
+                        "effect_id": "eff-ow-read",
+                        "tool_call_id": "tc-r1",
+                        "name": "read_file",
+                        "output": {
+                            "content": "fn header() {}\nlet old_val = 1;\nfn footer() {}\n",
+                            "start_line": 1,
+                            "has_more": false
+                        }
+                    })),
+                ),
+                transcript_entry(
+                    &ids,
+                    3,
+                    Some(ow_turn),
+                    TranscriptKind::ToolCall,
+                    "Edit app.rs",
+                    Some(serde_json::json!({
+                        "descriptor": {
+                            "effect_id": "eff-ow-edit",
+                            "tool_call_id": "tc-e1",
+                            "name": "edit_file",
+                            "input": {
+                                "path": "src/app.rs",
+                                "before": "let old_val = 1;",
+                                "after": "let mid_val = 2;"
+                            }
+                        }
+                    })),
+                ),
+                transcript_entry(
+                    &ids,
+                    4,
+                    Some(ow_turn),
+                    TranscriptKind::ToolResult,
+                    "ok",
+                    Some(serde_json::json!({
+                        "effect_id": "eff-ow-edit",
+                        "tool_call_id": "tc-e1",
+                        "name": "edit_file",
+                        "output": { "size": 45 }
+                    })),
+                ),
+                transcript_entry(
+                    &ids,
+                    5,
+                    Some(ow_turn),
+                    TranscriptKind::ToolCall,
+                    "Overwrite app.rs",
+                    Some(serde_json::json!({
+                        "descriptor": {
+                            "effect_id": "eff-ow-write",
+                            "tool_call_id": "tc-w1",
+                            "name": "write_file",
+                            "input": {
+                                "path": "src/app.rs",
+                                "content": "fn header() {}\nlet final_val = 3;\nfn footer() {}\n",
+                                "create_intent": false
+                            }
+                        }
+                    })),
+                ),
+            ],
+            next_after: Some(5),
+            has_more: false,
+        };
+        let mut ow_model = SessionUiModel::default();
+        let _ = reduce(&mut ow_model, SessionUiInput::Snapshot(vec![ow_snap]));
+        reduce(&mut ow_model, SessionUiInput::FrameRendered);
+        let ow_diff =
+            pending_permission_synthetic_diff(&ow_model).expect("overwrite synthetic diff");
+        assert_eq!(ow_diff.status, Some(ViewerGitStatus::Modified));
+        assert_eq!(ow_diff.deleted, 1);
+        assert_eq!(ow_diff.added, 1);
+        assert!(ow_diff.lines.iter().any(|l| l.text == "-let mid_val = 2;"));
+        assert!(
+            ow_diff
+                .lines
+                .iter()
+                .any(|l| l.text == "+let final_val = 3;")
+        );
+
+        // `Alt+Down`, `PageDown`, `Alt+Up`, `PageUp`, `Alt+Right`, `Alt+Left` scroll/pan without touching `permission_focus`.
+        assert_eq!(ow_model.permission_focus, None);
+        reduce(&mut ow_model, key(KeyCode::Down, KeyModifiers::ALT));
+        assert!(ow_model.viewer_v_scroll > 0);
+        assert_eq!(ow_model.permission_focus, None);
+        reduce(&mut ow_model, key(KeyCode::Up, KeyModifiers::ALT));
+        reduce(&mut ow_model, key(KeyCode::PageDown, KeyModifiers::NONE));
+        reduce(&mut ow_model, key(KeyCode::PageUp, KeyModifiers::NONE));
+        reduce(&mut ow_model, key(KeyCode::Right, KeyModifiers::ALT));
+        assert_eq!(ow_model.viewer_h_scroll, 6);
+        reduce(&mut ow_model, key(KeyCode::Left, KeyModifiers::ALT));
+        assert_eq!(ow_model.viewer_h_scroll, 0);
+        assert_eq!(ow_model.permission_focus, None);
     }
 }

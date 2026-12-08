@@ -681,3 +681,184 @@ fn orphaned_jsonl_symlink_in_session_bucket_fails_closed() {
     assert_eq!(listed.status.code(), Some(70));
     assert_eq!(json(&listed)["error"]["code"], "internal");
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn unix_process_cancel_interrupts_directly_and_unreadable_file_cannot_bypass_verification() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Live `POST /cancel` on a started Unix `process` (`/bin/sleep 15`) transitions directly
+    //    to `interrupted` (no `reconciliation_required`) and accepts `/compact` while `Interrupted`.
+    let cancel_scen = Scenario::new();
+    std::fs::write(cancel_scen.root().join("seed.txt"), "seed\n").unwrap();
+    let cancel_provider = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "ls-pre",
+            "list_directory",
+            &serde_json::json!({ "path": "." }),
+        ),
+        ProviderReply::tool_call(
+            "slow-sleep",
+            "process",
+            &serde_json::json!({ "argv": ["/bin/sleep", "15"] }),
+        ),
+        ProviderReply::completion("Resumed cleanly after Unix process cancellation."),
+        ProviderReply::completion("COMPACT-ON-INTERRUPTED-SUMMARY"),
+    ]);
+    cancel_scen.write_config(cancel_provider.endpoint(), r#"["/bin/pwd"]"#);
+    let server = ServerChild::start(&cancel_scen);
+    let ws = server.create_workspace(&cancel_scen);
+    let binding = server_binding(&cancel_scen);
+    let (create_st, create_body) = server.request(
+        "POST",
+        &format!("/v1/workspaces/{ws}/sessions"),
+        Some(&serde_json::json!({
+            "session_id": "01900000-0000-7000-8000-00000000a800",
+            "command_id": "01900000-0000-7000-8000-00000000a801",
+            "prompt": "run slow command",
+            "binding": binding,
+            "permission_mode": "full_auto"
+        })),
+        &[("Idempotency-Key", "01900000-0000-7000-8000-00000000a801")],
+    );
+    assert_eq!(create_st, 202, "{create_body}");
+    let sid = create_body["session_id"].as_str().unwrap().to_string();
+
+    let mut started_revs = None;
+    for _ in 0..200 {
+        let snap = server.snapshot(&sid);
+        if snap["transcript"]["entries"]
+            .as_array()
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .filter(|e| e["kind"] == "system" && e["payload"]["status"] == "started")
+                    .count()
+                    >= 2
+            })
+        {
+            started_revs = Some((
+                snap["revision"].as_u64().unwrap(),
+                snap["turns"][0]["turn_revision"].as_u64().unwrap(),
+            ));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    started_revs.expect("sleep 15 never started");
+    let mut cancelled = false;
+    for _ in 0..50 {
+        let cur = server.snapshot(&sid);
+        let session_rev = cur["revision"].as_u64().unwrap();
+        let turn_rev = cur["turns"][0]["turn_revision"].as_u64().unwrap();
+        let (st, _) = server.request(
+            "POST",
+            &format!("/v1/sessions/{sid}/cancel"),
+            Some(&serde_json::json!({
+                "expected_session_revision": session_rev,
+                "expected_turn_revision": turn_rev
+            })),
+            &[],
+        );
+        if st == 200 {
+            cancelled = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(cancelled, "cancel never accepted");
+    for _ in 0..200 {
+        if server.snapshot(&sid)["lifecycle"].as_str() == Some("interrupted") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let int_snap = server.snapshot(&sid);
+    assert_eq!(int_snap["lifecycle"].as_str(), Some("interrupted"));
+    // Single-turn `/compact` while `Interrupted` (`boundary == None`): elides `ls-pre` while keeping `slow-sleep`!
+    let (cmp0_st, cmp0_body) = server.request(
+        "POST",
+        &format!("/v1/sessions/{sid}/compact"),
+        Some(&serde_json::json!({})),
+        &[],
+    );
+    assert_eq!(cmp0_st, 200, "{cmp0_body}");
+    assert!(cmp0_body["state"]["compacted"].is_object(), "{cmp0_body}");
+    let int_rev = server.snapshot(&sid)["revision"].as_u64().unwrap();
+
+    // Send follow-up turn directly on `interrupted` session, then interrupt a 2nd turn or compact!
+    let (fu_st, fu_body) = server.request(
+        "POST",
+        &format!("/v1/sessions/{sid}/follow-up"),
+        Some(&serde_json::json!({
+            "command_id": "01900000-0000-7000-8000-00000000a802",
+            "prompt": "continue after cancel",
+            "expected_session_revision": int_rev
+        })),
+        &[("Idempotency-Key", "01900000-0000-7000-8000-00000000a802")],
+    );
+    assert_eq!(fu_st, 202, "{fu_body}");
+    for _ in 0..200 {
+        if server.snapshot(&sid)["lifecycle"].as_str() == Some("ready") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(server.snapshot(&sid)["lifecycle"].as_str(), Some("ready"));
+    let (cmp1_st, cmp1_body) = server.request(
+        "POST",
+        &format!("/v1/sessions/{sid}/compact"),
+        Some(&serde_json::json!({})),
+        &[],
+    );
+    assert_eq!(cmp1_st, 200, "{cmp1_body}");
+    assert!(cmp1_body["state"]["compacted"].is_object(), "{cmp1_body}");
+    // Second `/compact` now has zero unelided tool results in Turn 1, so it runs Tier 2 summary!
+    let (cmp2_st, cmp2_body) = server.request(
+        "POST",
+        &format!("/v1/sessions/{sid}/compact"),
+        Some(&serde_json::json!({})),
+        &[],
+    );
+    assert_eq!(cmp2_st, 200, "{cmp2_body}");
+    // `cmp1` runs Tier 2 summary since `cmp0` already elided `[6, 10]`; `cmp2` proves idempotent no-op!
+    assert!(
+        cmp2_body["state"]["nothing_to_compact"].is_object(),
+        "{cmp2_body}"
+    );
+    cancel_provider.assert_consumed();
+
+    // 2. Mutating `process` creating an unreadable (`0o000`) file MUST NOT silently skip configured
+    //    verification (configured verification fails with `/usr/bin/false` — if unreadable files were
+    //    skipped from the manifest, completion would falsely think 0 files changed and succeed!).
+    let ver_scen = Scenario::new();
+    let ver_provider = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "mk-unreadable",
+            "process",
+            &serde_json::json!({
+                "shell": "printf 'mutated\\n' > locked_mut.txt && chmod 000 locked_mut.txt"
+            }),
+        ),
+        ProviderReply::completion("Attempted completion with unreadable mutated file."),
+    ]);
+    ver_scen.write_config(ver_provider.endpoint(), r#"["/usr/bin/false"]"#);
+    let ver_out = ver_scen.output(
+        &["--json", "run", "--auto", "create unreadable file"],
+        |cmd| {
+            cmd.env("TEST_OPENAI_KEY", "ver-secret");
+        },
+    );
+    let locked_path = ver_scen.root().join("locked_mut.txt");
+    let enforced = std::fs::File::open(&locked_path).is_err();
+    if locked_path.exists() {
+        let _ = std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o600));
+    }
+    if enforced {
+        assert!(
+            !ver_out.status.success(),
+            "unreadable mutated file must never bypass failing configured verification: {}",
+            String::from_utf8_lossy(&ver_out.stdout)
+        );
+    }
+}

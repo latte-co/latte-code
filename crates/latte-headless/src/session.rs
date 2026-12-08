@@ -517,7 +517,7 @@ struct HistorySegment {
     /// result folded into this segment, in card order. Elision planning
     /// consumes the sequences; projection replaces the matching `Tool`
     /// message with a deterministic skeleton.
-    tool_results: Vec<(u64, String)>,
+    tool_results: Vec<(u64, usize)>,
     /// `(message_index, round_id)` for each `Message::Assistant` in `messages`,
     /// kept updated as `Message::Tool` entries are inserted so reused
     /// `tool_call_id`s across distinct rounds in the same turn never collide.
@@ -730,10 +730,15 @@ impl HistorySegment {
                 *assistant_idx += 1;
             }
         }
+        for (_, msg_idx) in &mut self.tool_results {
+            if *msg_idx >= insert_idx {
+                *msg_idx += 1;
+            }
+        }
     }
 
-    fn push_tool_result(&mut self, sequence: u64, tool_call_id: &str) {
-        self.tool_results.push((sequence, tool_call_id.to_owned()));
+    fn push_tool_result(&mut self, sequence: u64, message_idx: usize) {
+        self.tool_results.push((sequence, message_idx));
     }
 
     fn push_text(&mut self, text: &str, sequence: u64) {
@@ -1570,6 +1575,7 @@ impl SessionRuntimeService {
     /// has been observed and its evidence has been fenced into the handoff.
     #[must_use]
     pub fn with_verification(mut self, plan: VerificationPlan) -> Self {
+        self.engine.enable_required_verification();
         self.verification = Some(plan);
         self
     }
@@ -2694,9 +2700,16 @@ impl SessionRuntimeService {
         else {
             return self.load_full(session_id);
         };
-        let done =
-            match Box::pin(self.run_provider_turn(running, messages, volatile, provider, lease))
-                .await
+        // Once `prepare_and_commit_input` succeeds, `ProvideInput` is durably
+        // committed and the turn is actively `Running`. Detach the resumed
+        // provider turn and queue drain onto a spawned task so an HTTP client
+        // timeout or TCP disconnect never aborts the in-flight continuation.
+        let service = self.clone();
+        tokio::spawn(async move {
+            let done = match Box::pin(
+                service.run_provider_turn(running, messages, volatile, provider, lease),
+            )
+            .await
             {
                 Ok(done) => done,
                 Err(error) => {
@@ -2704,7 +2717,14 @@ impl SessionRuntimeService {
                     return Err(error);
                 }
             };
-        Box::pin(self.drain_mailbox(done, runner)).await
+            Box::pin(service.drain_mailbox(done, runner)).await
+        })
+        .await
+        .map_err(|error| {
+            SessionRuntimeError::History(format!(
+                "input continuation worker terminated unexpectedly: {error}"
+            ))
+        })?
     }
 
     #[allow(clippy::too_many_lines, clippy::type_complexity)]
@@ -3755,48 +3775,28 @@ impl SessionRuntimeService {
                     thinking_blocks.clear();
                 }
             }
-            // Capture originals before mutating: (sequence, id, original).
-            let targets: Vec<(u64, String, String)> = segment
-                .tool_results
-                .iter()
-                .filter_map(|(seq, id)| {
-                    segment.messages.iter().find_map(|message| match message {
-                        Message::Tool {
-                            tool_call_id,
-                            content,
-                            ..
-                        } if tool_call_id == id => Some((*seq, id.clone(), content.clone())),
-                        _ => None,
-                    })
-                })
-                .collect();
-            for (seq, id, original) in &targets {
-                let mut name = None;
-                for message in &mut segment.messages {
-                    if let Message::Tool {
-                        tool_call_id,
-                        name: tool_name,
-                        content,
-                    } = message
-                        && tool_call_id == id
-                    {
-                        name.clone_from(tool_name);
-                        let payload = serde_json::from_str::<serde_json::Value>(original)
-                            .unwrap_or(serde_json::json!({}));
-                        let skeleton =
-                            Self::elided_tool_skeleton(name.as_deref(), original, &payload);
-                        *content = skeleton;
-                    }
+            for &(seq, msg_idx) in &segment.tool_results {
+                let Some(Message::Tool {
+                    name: tool_name,
+                    content,
+                    ..
+                }) = segment.messages.get_mut(msg_idx)
+                else {
+                    continue;
+                };
+                if content.starts_with("[elided tool result:") {
+                    continue;
                 }
-                let payload = serde_json::from_str::<serde_json::Value>(original)
+                let original = content.clone();
+                let payload = serde_json::from_str::<serde_json::Value>(&original)
                     .unwrap_or(serde_json::json!({}));
-                let skeleton = Self::elided_tool_skeleton(name.as_deref(), original, &payload);
+                let skeleton =
+                    Self::elided_tool_skeleton(tool_name.as_deref(), &original, &payload);
                 let original_line = format!("[tool]\n{original}\n");
                 let skeleton_line = format!("[tool]\n{skeleton}\n");
-                // All occurrences of one result body belong to this same
-                // recorded result in the bounded text; replace each.
-                segment.text = segment.text.replace(&original_line, &skeleton_line);
-                sequences.push(*seq);
+                *content = skeleton;
+                segment.text = segment.text.replacen(&original_line, &skeleton_line, 1);
+                sequences.push(seq);
             }
         }
         (next, sequences)
@@ -4107,59 +4107,30 @@ impl SessionRuntimeService {
         } else {
             latest_assistant_idx
         };
-        let older_ids: std::collections::HashSet<String> = open
-            .messages
-            .iter()
-            .take(scan_limit)
-            .filter_map(|msg| match msg {
-                Message::Tool { tool_call_id, .. } => Some(tool_call_id.clone()),
-                _ => None,
-            })
-            .collect();
-        if older_ids.is_empty() {
-            return (next, sequences);
-        }
-        let targets: Vec<(u64, String, String)> = open
-            .tool_results
-            .iter()
-            .filter(|(_, id)| older_ids.contains(id))
-            .filter_map(|(seq, id)| {
-                open.messages.iter().find_map(|msg| match msg {
-                    Message::Tool {
-                        tool_call_id,
-                        content,
-                        ..
-                    } if tool_call_id == id && !content.starts_with("[elided tool result:") => {
-                        Some((*seq, id.clone(), content.clone()))
-                    }
-                    _ => None,
-                })
-            })
-            .collect();
-        for (seq, id, original) in &targets {
-            let mut name = None;
-            for message in open.messages.iter_mut().take(scan_limit) {
-                if let Message::Tool {
-                    tool_call_id,
-                    name: tool_name,
-                    content,
-                } = message
-                    && tool_call_id == id
-                {
-                    name.clone_from(tool_name);
-                    let payload = serde_json::from_str::<serde_json::Value>(original)
-                        .unwrap_or(serde_json::json!({}));
-                    let skeleton = Self::elided_tool_skeleton(name.as_deref(), original, &payload);
-                    *content = skeleton;
-                }
+        for &(seq, msg_idx) in &open.tool_results {
+            if msg_idx >= scan_limit {
+                continue;
             }
-            let payload = serde_json::from_str::<serde_json::Value>(original)
+            let Some(Message::Tool {
+                name: tool_name,
+                content,
+                ..
+            }) = open.messages.get_mut(msg_idx)
+            else {
+                continue;
+            };
+            if content.starts_with("[elided tool result:") {
+                continue;
+            }
+            let original = content.clone();
+            let payload = serde_json::from_str::<serde_json::Value>(&original)
                 .unwrap_or(serde_json::json!({}));
-            let skeleton = Self::elided_tool_skeleton(name.as_deref(), original, &payload);
+            let skeleton = Self::elided_tool_skeleton(tool_name.as_deref(), &original, &payload);
             let original_line = format!("[tool]\n{original}\n");
             let skeleton_line = format!("[tool]\n{skeleton}\n");
-            open.text = open.text.replace(&original_line, &skeleton_line);
-            sequences.push(*seq);
+            *content = skeleton;
+            open.text = open.text.replacen(&original_line, &skeleton_line, 1);
+            sequences.push(seq);
         }
         (next, sequences)
     }
@@ -4365,7 +4336,7 @@ impl SessionRuntimeService {
         } else {
             segment.max_sequence.unwrap_or(entry.sequence)
         };
-        segment.push_tool_result(entry.sequence, tool_call_id);
+        segment.push_tool_result(entry.sequence, insert_idx);
         segment.push_text(&format!("[tool]\n{content}\n"), seq_for_bounds);
     }
 
@@ -13490,7 +13461,7 @@ mod tests {
                 ],
                 format!("[user]\nu-{seq}\n[assistant]\n\n[tool]\n{content}\n"),
             );
-            segment.push_tool_result(seq, id);
+            segment.push_tool_result(seq, 2);
             segment
         };
         let segments = vec![
@@ -13524,13 +13495,14 @@ mod tests {
             other => panic!("expected tool message, got {other:?}"),
         };
         assert!(error_skeleton.contains("status=error"));
-        // Idempotent: no resurrection of the original content.
-        let (twice, _) = SessionRuntimeService::elide_prefix(&once, 1);
+        // Idempotent: no resurrection of the original content and no corruption of `original_bytes`.
+        let (twice, twice_seqs) = SessionRuntimeService::elide_prefix(&once, 1);
+        assert!(twice_seqs.is_empty());
         let twice_skeleton = match &twice[0].messages[2] {
             Message::Tool { content, .. } => content.clone(),
             other => panic!("expected tool message, got {other:?}"),
         };
-        assert!(twice_skeleton.starts_with("[elided tool result:"));
+        assert_eq!(twice_skeleton, skeleton);
         assert!(!twice_skeleton.contains(&"z".repeat(40)));
     }
 
@@ -13700,7 +13672,7 @@ mod tests {
             .with_profile_catalog(eliding_catalog_with_trigger(100));
         let session_id = SessionId::from_uuid(Uuid::now_v7());
         let first = service
-            .start(session_id, "x".repeat(1_500), binding(), None)
+            .start(session_id, "x".repeat(1_000), binding(), None)
             .await
             .unwrap();
         let done = service
@@ -13713,6 +13685,11 @@ mod tests {
             requests.len(),
             4,
             "tool batch, turn 1 final, rejected turn 2 attempt, retried turn 2"
+        );
+        let rejected = serde_json::to_string(&requests[2]).unwrap();
+        assert!(
+            !rejected.contains("[elided tool result:"),
+            "request 2 must fit locally unelided so provider overflow triggers recovery"
         );
         let retried = serde_json::to_string(&requests[3]).unwrap();
         assert!(
@@ -13761,7 +13738,7 @@ mod tests {
             .with_profile_catalog(eliding_catalog_with_trigger(100));
         let session_id = SessionId::from_uuid(Uuid::now_v7());
         let first = service
-            .start(session_id, "x".repeat(1_500), binding(), None)
+            .start(session_id, "x".repeat(1_000), binding(), None)
             .await
             .unwrap();
         let done = service
@@ -14267,7 +14244,7 @@ mod tests {
             ],
             "[tool]\n".into(),
         );
-        old.push_tool_result(7, "c1");
+        old.push_tool_result(7, 1);
         // A newer plain-text segment so large that, even after the old result
         // is skeletonized, the mandatory core cannot keep every segment.
         let big = HistorySegment::new(
@@ -19698,5 +19675,200 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reused_tool_call_id_never_cross_elides_latest_round_and_post_commit_input_drop_continues()
+     {
+        use crate::provider::{
+            FinishReason, ProviderContext, ProviderFuture, ProviderRequest, ProviderUsage, ToolCall,
+        };
+
+        struct PostInputGateProvider {
+            call_no: std::sync::atomic::AtomicUsize,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl Provider for PostInputGateProvider {
+            fn complete(
+                &self,
+                _request: ProviderRequest,
+                _context: ProviderContext,
+            ) -> ProviderFuture<'_> {
+                let idx = self
+                    .call_no
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let entered = Arc::clone(&self.entered);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    if idx == 0 {
+                        Ok(ProviderResponse {
+                            message: None,
+                            tool_calls: Vec::new(),
+                            input_request: Some(crate::provider::InputRequest {
+                                id: "q1".into(),
+                                prompt: "answer?".into(),
+                                secret: false,
+                            }),
+                            usage: ProviderUsage::default(),
+                            finish_reason: None,
+                            provider_state: None,
+                        })
+                    } else {
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok(ProviderResponse {
+                            message: Some("resumed-after-drop".into()),
+                            tool_calls: Vec::new(),
+                            input_request: None,
+                            usage: ProviderUsage::default(),
+                            finish_reason: Some(FinishReason::Stop),
+                            provider_state: None,
+                        })
+                    }
+                })
+            }
+        }
+
+        // 1. Reused `tool_call_id` ("call_0") across Round 1 and Round 2 within one open turn:
+        //    `elide_open_turn_older_results(..., false)` must ONLY elide Round 1's sequence (10)
+        //    and leave Round 2's message & sequence (20) verbatim!
+        let mut seg = HistorySegment::new(
+            Some(1),
+            None,
+            vec![Message::User {
+                content: "inspect two files".into(),
+            }],
+            "[user]\ninspect two files\n".into(),
+        );
+        seg.push_assistant_message(
+            Message::Assistant {
+                content: None,
+                tool_calls: vec![ToolCall {
+                    id: "call_0".into(),
+                    name: "read_file".into(),
+                    input: serde_json::json!({"path":"a.txt"}),
+                }],
+                reasoning_content: None,
+                thinking_blocks: Vec::new(),
+            },
+            RoundId::from_u64(1),
+        );
+        let r1_body = serde_json::json!({"content":"ROUND_ONE_OLD_PAYLOAD"}).to_string();
+        seg.insert_tool_message(
+            2,
+            Message::Tool {
+                tool_call_id: "call_0".into(),
+                name: Some("read_file".into()),
+                content: r1_body.clone(),
+            },
+        );
+        seg.push_tool_result(10, 2);
+        seg.push_text(&format!("[tool]\n{r1_body}\n"), 10);
+
+        seg.push_assistant_message(
+            Message::Assistant {
+                content: None,
+                tool_calls: vec![ToolCall {
+                    id: "call_0".into(),
+                    name: "read_file".into(),
+                    input: serde_json::json!({"path":"b.txt"}),
+                }],
+                reasoning_content: None,
+                thinking_blocks: Vec::new(),
+            },
+            RoundId::from_u64(2),
+        );
+        let r2_body = serde_json::json!({"content":"ROUND_TWO_LATEST_PAYLOAD"}).to_string();
+        seg.insert_tool_message(
+            4,
+            Message::Tool {
+                tool_call_id: "call_0".into(),
+                name: Some("read_file".into()),
+                content: r2_body.clone(),
+            },
+        );
+        seg.push_tool_result(20, 4);
+        seg.push_text(&format!("[tool]\n{r2_body}\n"), 20);
+
+        let (elided_segs, seqs) =
+            SessionRuntimeService::elide_open_turn_older_results(&[seg], false);
+        assert_eq!(seqs, vec![10], "only Round 1 sequence must be recorded");
+        assert!(matches!(
+            &elided_segs[0].messages[2],
+            Message::Tool { content, .. } if content.starts_with("[elided tool result:")
+        ));
+        assert!(
+            matches!(
+                &elided_segs[0].messages[4],
+                Message::Tool { content, .. } if content.contains("ROUND_TWO_LATEST_PAYLOAD")
+            ),
+            "Round 2 reused tool_call_id must remain unelided"
+        );
+
+        // 2. Dropping the `provide_input` future AFTER `ProvideInput` commits must NOT abort the
+        //    in-flight resumed turn!
+        let dir = tempfile::tempdir().unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(dir.path())
+            .database_path(dir.path().join("state.db"))
+            .build()
+            .unwrap();
+        let entered_post_input = Arc::new(tokio::sync::Notify::new());
+        let release_post_input = Arc::new(tokio::sync::Notify::new());
+        let provider: Arc<dyn Provider> = Arc::new(PostInputGateProvider {
+            call_no: std::sync::atomic::AtomicUsize::new(0),
+            entered: Arc::clone(&entered_post_input),
+            release: Arc::clone(&release_post_input),
+        });
+        let svc = Arc::new(SessionRuntimeService::new(
+            engine.clone(),
+            dir.path(),
+            SessionHistoryPolicy::default(),
+            Arc::new(move |_| {
+                Ok(ResolvedProvider {
+                    provider: Arc::clone(&provider),
+                    binding: crate::registry::ProviderModelBinding::direct(&[]),
+                })
+            }),
+        ));
+        let sid = SessionId::from_uuid(Uuid::now_v7());
+        let parked = svc
+            .start(sid, "ask me".into(), binding(), None)
+            .await
+            .unwrap();
+        assert_eq!(parked.lifecycle, SessionLifecycle::WaitingInput);
+        let s_rev = parked.session_revision;
+        let t_rev = parked.turns[0].turn_revision;
+
+        let svc_input = Arc::clone(&svc);
+        let mut input_fut = Box::pin(async move {
+            svc_input
+                .provide_input(sid, s_rev, t_rev, "q1".into(), "42".into())
+                .await
+        });
+        tokio::select! {
+            () = entered_post_input.notified() => {}
+            early = &mut input_fut => panic!("provide_input returned before gate: {early:?}"),
+        }
+        // Drop the caller future AFTER ProvideInput committed (simulating HTTP client disconnect)!
+        drop(input_fut);
+        release_post_input.notify_one();
+
+        let mut finished = false;
+        for _ in 0..100 {
+            if engine.session_snapshot_tail_v2(sid, 50).unwrap().lifecycle
+                == SessionLifecycle::Ready
+            {
+                finished = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            finished,
+            "dropping provide_input after commit must not abort the resumed turn"
+        );
     }
 }

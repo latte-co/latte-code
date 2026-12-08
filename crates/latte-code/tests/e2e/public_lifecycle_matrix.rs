@@ -512,9 +512,26 @@ fn public_lease_takeover_recovers_unknown_and_final_tui_reconciles_it() {
     assert!(pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
     pty.write(format!("/resume {session_id}\r").as_bytes());
     assert!(pty.wait_for_output(b"Reconciliation", Duration::from_secs(5)));
-    pty.write(CTRL_R);
-    assert!(pty.wait_for_screen_text("Ctrl+A confirm failed", Duration::from_secs(5)));
-    pty.write(CTRL_A);
+    assert!(pty.wait_for_screen_text("Ctrl+R", Duration::from_secs(5)));
+    if let Some((r_row, r_col)) = pty.screen().find("Ctrl+R") {
+        pty.click(r_col + 1, r_row);
+        assert!(pty.wait_for_screen_text("Confirm failed", Duration::from_secs(5)));
+        if let Some((esc_row, esc_col)) = pty.screen().find("Esc") {
+            pty.click(esc_col + 1, esc_row);
+            let _ = pty.wait_for_screen(Duration::from_secs(3), |s| !s.contains("Confirm failed"));
+        }
+    }
+    if let Some((r_row, r_col)) = pty.screen().find("Ctrl+R") {
+        pty.click(r_col + 1, r_row);
+    } else {
+        pty.write(CTRL_R);
+    }
+    assert!(pty.wait_for_screen_text("Confirm failed", Duration::from_secs(5)));
+    if let Some((a_row, a_col)) = pty.screen().find("Ctrl+A") {
+        pty.click(a_col + 1, a_row);
+    } else {
+        pty.write(CTRL_A);
+    }
     assert!(
         wait_until(Duration::from_secs(5), || {
             projection
@@ -530,6 +547,18 @@ fn public_lease_takeover_recovers_unknown_and_final_tui_reconciles_it() {
         }),
         "final TUI did not reconcile public fixture: {}",
         String::from_utf8_lossy(&pty.output())
+    );
+    // Wait until the TUI processes the Reconciled snapshot and unlocks the Composer,
+    // then verify `/compact` executes on the Reconciled session without starting a new turn!
+    assert!(pty.wait_for_screen_text("Enter send", Duration::from_secs(5)));
+    pty.write(b"/compact\r");
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.contains("nothing to compact")
+                && !screen.contains("Compact requires an idle Ready session")
+        }),
+        "TUI blocked /compact on a Reconciled session:\n{}",
+        pty.screen().frame_dump()
     );
     pty.write(F10);
     assert!(pty.finish(Duration::from_secs(5)).0.success());

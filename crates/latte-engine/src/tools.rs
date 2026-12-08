@@ -276,11 +276,20 @@ impl Tool for Builtin {
                         .mutation(p, false)
                         .is_err_and(|error| matches!(error, PathError::Missing(_))),
                 };
+                let file_body: String = raw_string(input, "content")?.into();
+                if u64::try_from(file_body.len()).unwrap_or(u64::MAX)
+                    > crate::workspace::MAX_READ_FILE_BYTES
+                {
+                    return Err(ToolError::Input(format!(
+                        "file size ({} bytes) exceeds 16 MiB write_file limit",
+                        file_body.len()
+                    )));
+                }
                 (
                     display,
                     Action::Write {
                         path: context.workspace.mutation(p, create)?,
-                        content: raw_string(input, "content")?.into(),
+                        content: file_body,
                         create,
                     },
                 )
@@ -442,13 +451,22 @@ impl ToolRegistry {
         }
     }
     pub(crate) fn workspace_manifest(&self) -> Result<BTreeMap<String, String>, ToolError> {
-        Ok(self.workspace_manifest_bounded(None)?.unwrap_or_default())
+        self.workspace_manifest_scan(None, true)?
+            .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn workspace_manifest_bounded(
         &self,
         max_entries: Option<usize>,
+    ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
+        self.workspace_manifest_scan(max_entries, false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn workspace_manifest_scan(
+        &self,
+        max_entries: Option<usize>,
+        fail_on_unreadable: bool,
     ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
         const STREAM_HASH_CAP_BYTES: u64 = 16 * 1024 * 1024;
         let mut result = BTreeMap::new();
@@ -463,7 +481,21 @@ impl ToolRegistry {
         {
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(err) if err.io_error().is_some_and(is_skippable_manifest_io_error) => continue,
+                Err(err)
+                    if err
+                        .io_error()
+                        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    return Err(ToolError::WorkspaceUnstable(err.to_string()));
+                }
+                Err(err)
+                    if !fail_on_unreadable
+                        && err.io_error().is_some_and(|io_err| {
+                            io_err.kind() == std::io::ErrorKind::PermissionDenied
+                        }) =>
+                {
+                    continue;
+                }
                 Err(err) => return Err(ToolError::Io(std::io::Error::other(err))),
             };
             if self.is_database_artifact(entry.path()) {
@@ -474,12 +506,28 @@ impl ToolRegistry {
             if file_type.is_some_and(|kind| kind.is_symlink()) {
                 let before = match fs::symlink_metadata(entry.path()) {
                     Ok(meta) => meta,
-                    Err(err) if is_skippable_manifest_io_error(&err) => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(ToolError::WorkspaceUnstable(relative));
+                    }
+                    Err(err)
+                        if !fail_on_unreadable
+                            && err.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        continue;
+                    }
                     Err(err) => return Err(ToolError::Io(err)),
                 };
                 let raw_target = match fs::read_link(entry.path()) {
                     Ok(target) => target,
-                    Err(err) if is_skippable_manifest_io_error(&err) => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(ToolError::WorkspaceUnstable(relative));
+                    }
+                    Err(err)
+                        if !fail_on_unreadable
+                            && err.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        continue;
+                    }
                     Err(err) => return Err(ToolError::Io(err)),
                 };
                 let raw_target_components = Self::raw_target_components(&raw_target)?;
@@ -548,7 +596,15 @@ impl ToolRegistry {
             }
             let before = match fs::metadata(entry.path()) {
                 Ok(meta) => meta,
-                Err(err) if is_skippable_manifest_io_error(&err) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ToolError::WorkspaceUnstable(relative));
+                }
+                Err(err)
+                    if !fail_on_unreadable
+                        && err.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    continue;
+                }
                 Err(err) => return Err(ToolError::Io(err)),
             };
             let before_modified = before.modified()?;
@@ -567,13 +623,29 @@ impl ToolRegistry {
             } else {
                 let mut file = match fs::File::open(entry.path()) {
                     Ok(file) => file,
-                    Err(err) if is_skippable_manifest_io_error(&err) => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(ToolError::WorkspaceUnstable(relative));
+                    }
+                    Err(err)
+                        if !fail_on_unreadable
+                            && err.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        continue;
+                    }
                     Err(err) => return Err(ToolError::Io(err)),
                 };
                 let mut hasher = Sha256::new();
                 match std::io::copy(&mut file, &mut hasher) {
                     Ok(_) => {}
-                    Err(err) if is_skippable_manifest_io_error(&err) => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(ToolError::WorkspaceUnstable(relative));
+                    }
+                    Err(err)
+                        if !fail_on_unreadable
+                            && err.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        continue;
+                    }
                     Err(err) => return Err(ToolError::Io(err)),
                 }
                 format!("{:x}", hasher.finalize())
@@ -1254,9 +1326,17 @@ impl ToolRegistry {
                 Self::require_fresh(&prepared.target, &path, prepared.expected_hash.as_deref())?;
                 let content = fs::read_to_string(&path)?;
                 let next = apply_edit_span(&content, &before, &after, replace_all)?;
-                self.workspace
+                if u64::try_from(next.len()).unwrap_or(u64::MAX)
+                    > crate::workspace::MAX_READ_FILE_BYTES
+                {
+                    return Err(ToolError::Input(format!(
+                        "edited file size ({} bytes) exceeds 16 MiB edit_file limit",
+                        next.len()
+                    )));
+                }
+                let id = self
+                    .workspace
                     .atomic_replace(&prepared.target, next.as_bytes(), false)?;
-                let id = WorkspacePath::identity(&path)?;
                 self.record_snapshot(&prepared.snapshot_scope, &prepared.target, id.clone());
                 Ok(ToolOutput {
                     value: json!({"sha256":id.hash,"size":id.size}),
@@ -1287,9 +1367,17 @@ impl ToolRegistry {
                         prepared.expected_hash.as_deref(),
                     )?;
                 }
-                self.workspace
-                    .atomic_replace(&prepared.target, content.as_bytes(), create)?;
-                let id = WorkspacePath::identity(&path)?;
+                if u64::try_from(content.len()).unwrap_or(u64::MAX)
+                    > crate::workspace::MAX_READ_FILE_BYTES
+                {
+                    return Err(ToolError::Input(format!(
+                        "file size ({} bytes) exceeds 16 MiB write_file limit",
+                        content.len()
+                    )));
+                }
+                let id =
+                    self.workspace
+                        .atomic_replace(&prepared.target, content.as_bytes(), create)?;
                 self.record_snapshot(&prepared.snapshot_scope, &prepared.target, id.clone());
                 Ok(ToolOutput {
                     value: json!({"sha256":id.hash,"size":id.size}),
@@ -2805,25 +2893,38 @@ mod tests {
         fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o000)).unwrap();
 
         let registry = ToolRegistry::new(dir.path(), None, &[], None).unwrap();
-        let manifest = registry.workspace_manifest();
-        let bounded_exceeded = registry.workspace_manifest_bounded(Some(1));
-        let bounded_ok = registry.workspace_manifest_bounded(Some(8));
-        let restricted_enforced = fs::read_dir(&restricted_dir).is_err();
+        let strict_manifest = registry.workspace_manifest();
+        let bounded_incomplete = registry.workspace_manifest_bounded(Some(8));
+        let restricted_enforced =
+            fs::read_dir(&restricted_dir).is_err() || fs::File::open(&locked_file).is_err();
 
         fs::set_permissions(&restricted_dir, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o600)).unwrap();
 
-        let manifest = manifest.expect("unreadable entries must be skipped cleanly");
-        assert!(manifest.contains_key(r#"["ok.txt"]"#));
-        assert!(manifest.contains_key(r#"["link_ok"]"#));
-        assert!(!manifest.contains_key(r#"["worktrees","feat","skip.txt"]"#));
-        assert!(!manifest.contains_key(r#"[".worktrees","feat","skip.txt"]"#));
-        assert!(!manifest.contains_key(r#"[".Trash","trash.txt"]"#));
         if restricted_enforced {
-            assert!(!manifest.contains_key(r#"["restricted_tcc","inside.txt"]"#));
-            assert!(!manifest.contains_key(r#"["locked.txt"]"#));
+            assert!(
+                matches!(strict_manifest, Err(ToolError::Io(_))),
+                "strict workspace_manifest must fail closed on unreadable entries so configured verification cannot be skipped: {strict_manifest:?}"
+            );
+            let bounded_map = bounded_incomplete
+                .unwrap()
+                .expect("unverified best-effort bounded manifest skips TCC entries while keeping readable files");
+            assert!(bounded_map.contains_key(r#"["ok.txt"]"#));
+            assert!(bounded_map.contains_key(r#"["link_ok"]"#));
+            assert!(!bounded_map.contains_key(r#"["locked.txt"]"#));
         }
-        assert_eq!(bounded_exceeded.unwrap(), None);
-        assert!(bounded_ok.unwrap().is_some());
+        let clean_manifest = registry.workspace_manifest().unwrap();
+        assert!(clean_manifest.contains_key(r#"["ok.txt"]"#));
+        assert!(clean_manifest.contains_key(r#"["link_ok"]"#));
+        assert!(!clean_manifest.contains_key(r#"["worktrees","feat","skip.txt"]"#));
+        assert!(!clean_manifest.contains_key(r#"[".worktrees","feat","skip.txt"]"#));
+        assert!(!clean_manifest.contains_key(r#"[".Trash","trash.txt"]"#));
+        assert_eq!(registry.workspace_manifest_bounded(Some(1)).unwrap(), None);
+        assert!(
+            registry
+                .workspace_manifest_bounded(Some(8))
+                .unwrap()
+                .is_some()
+        );
     }
 }

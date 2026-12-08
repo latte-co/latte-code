@@ -203,7 +203,7 @@ impl WorkspacePath {
         input: &str,
         data: &[u8],
         create: bool,
-    ) -> Result<(), PathError> {
+    ) -> Result<FileIdentity, PathError> {
         self.validate_mutation_support()?;
         self.atomic_replace_with(input, data, create, || {})
     }
@@ -214,11 +214,18 @@ impl WorkspacePath {
         data: &[u8],
         create: bool,
         after_parent_open: impl FnOnce(),
-    ) -> Result<(), PathError> {
+    ) -> Result<FileIdentity, PathError> {
         use cap_std::{
             ambient_authority,
             fs::{Dir, OpenOptions},
         };
+        if u64::try_from(data.len()).unwrap_or(u64::MAX) > MAX_READ_FILE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("file size ({} bytes) exceeds 16 MiB limit", data.len()),
+            )
+            .into());
+        }
         let target = self.mutation(input, create)?;
         let relative = target
             .strip_prefix(&self.root)
@@ -274,7 +281,19 @@ impl WorkspacePath {
             let _ = parent.remove_file(&temp);
             return Err(error.into());
         }
-        Ok(())
+        let modified_ns = parent
+            .metadata(name)
+            .and_then(|meta| meta.modified())
+            .or_else(|_| file.metadata().and_then(|meta| meta.modified()))?
+            .into_std()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(std::io::Error::other)?
+            .as_nanos();
+        Ok(FileIdentity {
+            hash: format!("{:x}", Sha256::digest(data)),
+            size: u64::try_from(data.len()).unwrap_or(u64::MAX),
+            modified_ns,
+        })
     }
     #[cfg(not(any(unix, windows)))]
     pub(crate) fn atomic_replace(
@@ -282,7 +301,7 @@ impl WorkspacePath {
         _input: &str,
         _data: &[u8],
         _create: bool,
-    ) -> Result<(), PathError> {
+    ) -> Result<FileIdentity, PathError> {
         Err(PathError::UnsupportedSafePathOperation)
     }
 }

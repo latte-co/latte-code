@@ -2319,17 +2319,30 @@ fn vt100_safety_tray_keyboard_ime_arrows_and_mouse_clicks() {
     );
     assert!(scenario.root().join("arrow_approved.txt").exists());
 
-    // 4. Multi-tap Chinese IME fullwidth / bracketed-paste commit (`"ｎｎ"`) denies cleanly.
+    // 4. Bracketed clipboard paste (`"aa"`, `"ｙ\n"`, `"ｎｎ"`) MUST NOT approve, deny, or escalate
+    //    `PermissionMode` during `WaitingPermission`; direct fullwidth key input (`"ｎ"`) denies cleanly!
     pty.write(b"Write ime_denied\r");
     assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
         screen.contains("Permission required") && screen.contains("ime_denied.txt")
     }));
+    pty.paste_bracketed("aa");
+    pty.paste_bracketed("ｙ\n");
     pty.paste_bracketed("ｎｎ");
+    std::thread::sleep(Duration::from_millis(120));
+    let still_waiting = pty.screen().frame_dump();
+    assert!(
+        still_waiting.contains("Permission required")
+            && still_waiting.contains("[a] Auto-edit")
+            && !still_waiting.contains("Full-auto")
+            && !scenario.root().join("ime_denied.txt").exists(),
+        "bracketed paste must never approve or change PermissionMode:\n{still_waiting}"
+    );
+    pty.write("ｎ".as_bytes());
     assert!(
         pty.wait_for_screen(Duration::from_secs(5), |screen| {
             !screen.contains("Permission required") && screen.contains("Permission denied")
         }),
-        "IME bracketed-paste `ｎ` did not deny permission:\n{}",
+        "direct fullwidth key `ｎ` did not deny permission:\n{}",
         pty.screen().frame_dump()
     );
     assert!(!scenario.root().join("ime_denied.txt").exists());
@@ -2592,6 +2605,8 @@ fn vt100_thinking_blocks_and_bidirectional_tool_click_toggle() {
     for idx in 1..=18 {
         let piece = if idx == 1 {
             "检查磁盘空间配置，先读取 disk_report.txt。\\n".to_owned()
+        } else if idx == 2 {
+            "\\u001b[31m分析步骤 2\\u001b[0m \\u001b]0;ttl\\u0007\\u001b]8;;u\\u001b\\\\核对卷容量\\u001b]8;;\\u001b\\\\\\tok\\u001bM\\n".to_owned()
         } else {
             format!("分析步骤 {idx}：核对卷容量\\n")
         };
@@ -3254,4 +3269,536 @@ fn vt100_reconciled_session_unlocks_composer_and_upward_transcript_pagination_lo
     assert!(report.status.success());
     assert!(report.modes.restored, "{:?}", report.modes);
     seed_and_tui_provider.assert_consumed();
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() {
+    use std::os::unix::fs::PermissionsExt;
+    const CTRL_C: &[u8] = b"\x1b[99;5u";
+    const CTRL_Q: &[u8] = b"\x1b[113;5u";
+    const PAGE_DOWN: &[u8] = b"\x1b[6~";
+    const ALT_RIGHT: &[u8] = b"\x1b[1;3C";
+
+    let scenario = Scenario::new();
+    // Initialize a Git repo with an executable-candidate script (`run.sh`, mode 100644) and a multi-line `notes.txt`.
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(scenario.root())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let run_sh = scenario.root().join("run.sh");
+    std::fs::write(&run_sh, "#!/bin/sh\necho ok\n").unwrap();
+    std::fs::write(scenario.root().join("bin.dat"), b"\x00\xff\x00\xfe").unwrap();
+    let nested_dir = scenario
+        .root()
+        .join("packages/deeply/nested/module/subpath");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    std::fs::write(nested_dir.join("feature_widget.rs"), "pub fn item() {}\n").unwrap();
+    std::fs::write(
+        scenario.root().join("top_widget.rs"),
+        "pub fn item() {\n\tlet label = \"wide_tabbed_rust_line_for_horizontal_pan_1234567890_abcdefghijklmnopqrstuvwxyz\";\n}\n",
+    )
+    .unwrap();
+    let mut old_lines = vec![
+        "COMMON_HEADER_01".to_owned(),
+        "COMMON_HEADER_02".to_owned(),
+        "COMMON_HEADER_03".to_owned(),
+        "COMMON_HEADER_04".to_owned(),
+    ];
+    old_lines
+        .extend((1..=26).map(|i| format!("OLD_LINE_{i:02}_CONTENT_FOR_SCROLL_AND_PAN_PREVIEW")));
+    old_lines.extend([
+        "COMMON_FOOTER_01".to_owned(),
+        "COMMON_FOOTER_02".to_owned(),
+        "COMMON_FOOTER_03".to_owned(),
+        "COMMON_FOOTER_04".to_owned(),
+    ]);
+    let old_notes = format!("{}\n", old_lines.join("\n"));
+    std::fs::write(scenario.root().join("notes.txt"), &old_notes).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["add", "run.sh", "notes.txt"])
+            .current_dir(scenario.root())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "init"
+            ])
+            .current_dir(scenario.root())
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Apply a pure file-mode change (`100644 -> 100755`) with zero content changes!
+    std::fs::set_permissions(&run_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut new_lines = vec![
+        "COMMON_HEADER_01".to_owned(),
+        "COMMON_HEADER_02".to_owned(),
+        "COMMON_HEADER_03".to_owned(),
+        "COMMON_HEADER_04".to_owned(),
+    ];
+    new_lines
+        .extend((1..=26).map(|i| format!("NEW_LINE_{i:02}_REPLACED_CONTENT_FOR_OVERWRITE_DIFF")));
+    new_lines.extend([
+        "COMMON_FOOTER_01".to_owned(),
+        "COMMON_FOOTER_02".to_owned(),
+        "COMMON_FOOTER_03".to_owned(),
+        "COMMON_FOOTER_04".to_owned(),
+    ]);
+    let new_notes = format!("{}\n", new_lines.join("\n"));
+    let post_edit_notes = new_notes.replacen("COMMON_HEADER_02", "COMMON_HEADER_02_EDITED", 1);
+    let turn1_markdown = "Turn 1 overwrite completed.\tTabbed summary:\n\n| FeatureColumnHeader | VeryLongDescriptionCellThatWrapsAndEllipsizesAcrossMultipleLinesInNarrowColumn |\n| :--- | :---: |\n| **BoldItem** | `inline_code_token_with_extra_prose_that_forces_styled_span_ellipsis_clipping_past_max_lines_limit_1234567890_abcdefghijklmnopqrstuvwxyz` |\n\n```rust\n    let very_long_indented_code_card_line = \"forces_indent_preserving_word_wrap_inside_flush_code_card_1234567890_abcdefghijklmnopqrstuvwxyz_ABCDEFGHIJKLMNOPQRSTUVWXYZ\";\n\n```";
+    let provider = ScriptedProvider::start([
+        // Turn 0: proposes `write_file` overwrite on binary `bin.dat` (previous lines unavailable in preview -> denied via `n`!)
+        ProviderReply::tool_call(
+            "w-bin",
+            "write_file",
+            &serde_json::json!({
+                "path": "bin.dat",
+                "content": "text replacement\n",
+                "create_intent": false,
+                "precondition": "be76b468729ff90a72d56d46ba4bac8cb9164b010dff121a7665f92ddd56e247"
+            }),
+        ),
+        // Turn 1: reads `notes.txt`, overwrites `notes.txt`, edits 1 line, proposes identical overwrite, runs fast ANSI printf!
+        ProviderReply::tool_call(
+            "r-notes",
+            "read_file",
+            &serde_json::json!({ "path": "notes.txt" }),
+        ),
+        ProviderReply::tool_call(
+            "w-notes",
+            "write_file",
+            &serde_json::json!({
+                "path": "notes.txt",
+                "content": new_notes
+            }),
+        ),
+        ProviderReply::tool_call(
+            "e-notes",
+            "edit_file",
+            &serde_json::json!({
+                "path": "notes.txt",
+                "before": "COMMON_HEADER_02",
+                "after": "COMMON_HEADER_02_EDITED"
+            }),
+        ),
+        ProviderReply::tool_call(
+            "w-notes-identical",
+            "write_file",
+            &serde_json::json!({
+                "path": "notes.txt",
+                "content": post_edit_notes
+            }),
+        ),
+        ProviderReply::tool_call(
+            "p-ansi",
+            "process",
+            &serde_json::json!({
+                "argv": [
+                    "/bin/sh",
+                    "-c",
+                    "printf '\\033[31mANSI_OK\\033[0m \\033]0;ttl\\007\\033]8;;u\\033\\\\LNK\\033]8;;\\033\\\\\\tok\\033M\\n'; printf 'ERR_SNIPPET\\n' >&2; exit 2"
+                ]
+            }),
+        ),
+        ProviderReply::completion(turn1_markdown),
+        // Turn 2: sleeps 10s, interrupted via 1-key `Ctrl+C`!
+        ProviderReply::tool_call(
+            "s-int",
+            "process",
+            &serde_json::json!({ "argv": ["/bin/sleep", "10"] }),
+        ),
+        // `/compact` directly on the `Interrupted` session!
+        ProviderReply::completion("INTERRUPTED-SESSION-COMPACT-SUMMARY"),
+    ]);
+
+    std::fs::create_dir_all(scenario.home().join(".latte")).unwrap();
+    std::fs::write(
+        scenario.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"main/mock",providers:{{main:{{type:"openai-chat",models:["mock"],endpoint:{:?},api_key:{{source:"env",name:"TEST_OPENAI_KEY"}},streaming:false}}}}}}"#,
+            provider.endpoint()
+        ),
+    )
+    .unwrap();
+
+    let mut command = scenario.command(&["tui"]);
+    command.env("TEST_OPENAI_KEY", "tui-review-fixes-secret");
+    let mut pty = PtySession::spawn_with_size(command, 36, 136);
+    assert!(pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    assert!(pty.wait_for_screen_text("Describe an outcome", Duration::from_secs(5)));
+
+    // 1. Click `run.sh` in the right-hand `Changes` rail -> `DiffReader` MUST display `old mode 100644` & `new mode 100755`!
+    assert!(
+        pty.wait_for_screen_text("run.sh", Duration::from_secs(5)),
+        "mode-changed run.sh not listed in Changes rail:\n{}",
+        pty.screen().frame_dump()
+    );
+    let (sh_row, sh_col) = pty.screen().find("run.sh").expect("run.sh row");
+    pty.click(sh_col + 1, sh_row);
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.contains("old mode 100644") && screen.contains("new mode 100755")
+        }),
+        "Git mode-only diff was filtered out of DiffReader:\n{}",
+        pty.screen().frame_dump()
+    );
+    let (back_row, back_col) = pty.screen().find("‹ Changes").expect("‹ Changes");
+    pty.click(back_col + 1, back_row);
+    assert!(pty.wait_for_screen_text("run.sh", Duration::from_secs(5)));
+
+    // 1b. Turn 0: propose overwrite on binary `bin.dat` (no readable prior preview) -> shows explicit
+    //     `Overwriting existing file` banner, denied cleanly via `n`!
+    pty.write(b"try overwrite bin.dat\r");
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(8), |screen| {
+            screen.contains("Permission required") && screen.contains("Overwriting existing file")
+        }),
+        "binary overwrite banner did not render:\n{}",
+        pty.screen().frame_dump()
+    );
+    pty.write(b"n");
+    assert!(pty.wait_for_screen_text("Permission denied", Duration::from_secs(5)));
+
+    // 2. Submit Turn 1 -> `write_file` overwrite enters `WaitingPermission`:
+    //    Right pane MUST show `-OLD_LINE_01` (removed old lines!) + `PgUp/PgDn · Alt+↑/↓ scroll · Alt+←/→ pan`!
+    pty.write(b"overwrite notes.txt\r");
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(8), |screen| {
+            screen.contains("Permission required")
+                && screen.contains("-OLD_LINE_01")
+                && screen.contains("Alt+←/→ pan")
+        }),
+        "write_file overwrite approval preview did not display removed old lines and truthful scroll hint:\n{}",
+        pty.screen().frame_dump()
+    );
+
+    // 3. Press `PageDown` and `Alt+Right` during `WaitingPermission`:
+    //    scrolls down to `+NEW_LINE_` and pans without setting `permission_focus`, so `Enter` stays inert!
+    pty.write(PAGE_DOWN);
+    pty.write(PAGE_DOWN);
+    pty.write(ALT_RIGHT);
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.contains("NEW_LINE_") || screen.contains("LINE_2")
+        }),
+        "PageDown/Alt+Right did not scroll/pan proposed overwrite diff:\n{}",
+        pty.screen().frame_dump()
+    );
+    pty.write(b"\r");
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        pty.screen().contains("Permission required"),
+        "scrolling proposed diff must not select an approval option or allow Enter to approve:\n{}",
+        pty.screen().frame_dump()
+    );
+    // Exercise mouse wheel scroll over right-pane proposed diff + ultra-compact `< 4`-row SafetyTray (`7x80`).
+    pty.scroll_down(120, 10);
+    pty.scroll_up(120, 10);
+    pty.resize(7, 80);
+    assert!(pty.wait_for_screen_text("Permission required", Duration::from_secs(5)));
+    pty.resize(36, 136);
+    assert!(pty.wait_for_screen_text("Alt+←/→ pan", Duration::from_secs(5)));
+
+    pty.write(b"y");
+    // Approve `edit_file`, identical `write_file` overwrite (`No line changes`), and ANSI `/bin/printf`!
+    assert!(pty.wait_for_screen_text("COMMON_HEADER_02_EDITED", Duration::from_secs(5)));
+    pty.write(b"y");
+    assert!(pty.wait_for_screen_text("No line changes", Duration::from_secs(5)));
+    pty.write(b"y");
+    assert!(pty.wait_for_screen_text("[a] Full-auto", Duration::from_secs(5)));
+    pty.write(b"y");
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(8), |screen| {
+            screen.contains("Turn 1 overwrite completed.") && screen.contains("Ready for follow-up")
+        }),
+        "Turn 1 overwrite did not finish:\n{}",
+        pty.screen().frame_dump()
+    );
+
+    // 3b. Exercise right-pane wheel scroll, Check `LogReader` ANSI/OSC sanitization, keyboard nav (`Ctrl+]`),
+    //     Files tree expand + collapse, breadcrumb mouse hitboxes, Slash/Files float trays, and `/sessions <title>`!
+    pty.scroll_down(120, 6);
+    pty.scroll_up(120, 6);
+    let (sh_check_row, sh_check_col) = pty.screen().find("/bin/sh").expect("sh check row");
+    pty.click(sh_check_col + 1, sh_check_row);
+    assert!(pty.wait_for_screen_text("ANSI_OK", Duration::from_secs(5)));
+    pty.write(b"\x1djk"); // focus right pane LogReader and scroll down/up via `j`/`k`
+    pty.click(132, 35); // click `Esc rail` in bottom-right WhisperBar (focuses RightPane and closes LogReader)
+    assert!(pty.wait_for_screen_text("notes.txt", Duration::from_secs(5)));
+
+    pty.write(b"2"); // Files tab (RightPane already focused by click!)
+    assert!(pty.wait_for_screen_text("packages", Duration::from_secs(5)));
+    pty.scroll_down(120, 6);
+    pty.scroll_up(120, 6);
+    // Navigate to `packages` directory, expand it down to `feature_widget.rs`, pan horizontally, then collapse!
+    for _ in 0..5 {
+        pty.write(b"k");
+    }
+    for _ in 0..5 {
+        if pty.screen().contains("▸ packages") || pty.screen().contains("▾ packages") {
+            break;
+        }
+        pty.write(b"j");
+    }
+    let (pkg_row, pkg_col) = pty.screen().find("packages").expect("packages dir");
+    pty.click(pkg_col + 1, pkg_row);
+    assert!(pty.wait_for_screen_text("deeply", Duration::from_secs(5)));
+    pty.write(b"h"); // collapse `packages` directory in-place!
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |s| !s.contains("deeply")));
+    pty.write(b"@\x1d"); // cite `@packages/` directory directly from Files rail, then return focus to RightPane
+    assert!(pty.wait_for_screen_text("top_widget.rs", Duration::from_secs(5)));
+    let (tw_row, tw_col) = pty
+        .screen()
+        .find("top_widget.rs")
+        .expect("top_widget.rs in Files rail");
+    pty.click(tw_col + 1, tw_row);
+    assert!(pty.wait_for_screen_text("pub fn item", Duration::from_secs(5)));
+    pty.write(b"llh"); // pan horizontally across tabbed highlighted spans, then close back to Files rail
+    pty.write(b"1"); // Changes tab
+    pty.write(b"kkkkk\r"); // move up to first changed file and open in DiffReader
+    assert!(pty.wait_for_screen_text("d/p mode", Duration::from_secs(5)));
+    pty.write(b"j");
+    pty.write(b"k");
+    pty.write(PAGE_DOWN);
+    pty.write(b"\x1b[5~"); // PageUp
+    pty.write(b"\x1b[1;2B\x1b[1;2A"); // Shift+Down, Shift+Up range selection
+    pty.scroll_down(120, 10);
+    pty.scroll_up(120, 10);
+    pty.write(b"J");
+    pty.write(b"K");
+    pty.write(b"l"); // pan right (`col +6`)
+    pty.write(b"\x1b[D"); // Left arrow pan back
+    pty.write(b"p"); // switch to Source preview (`CodeReader`)
+    pty.write(b"d"); // switch back to Diff (`DiffReader`)
+    if let Some((f_row, f_col)) = pty.screen().find("File") {
+        pty.click(f_col + 1, f_row); // click segmented `File` toggle
+    }
+    if let Some((d_row, d_col)) = pty.screen().find("Diff") {
+        pty.click(d_col + 1, d_row); // click segmented `Diff` toggle
+    }
+    if let Some((cite_row, cite_col)) = pty.screen().find("@ cite") {
+        pty.click(cite_col + 1, cite_row); // click bottom WhisperBar `@ cite`
+        pty.write(b"\x1d"); // return focus to right pane
+    }
+    pty.write(b"]"); // step next changed file
+    pty.write(b"["); // step prev changed file
+    pty.write(b"z"); // toggle Pinned 50%
+    pty.write(b"?"); // open Shortcuts FloatTray
+    assert!(pty.wait_for_screen_text("Shortcuts", Duration::from_secs(5)));
+    let (shortcuts_row, shortcuts_col) = pty.screen().find("Shortcuts").expect("Shortcuts tray");
+    pty.click(shortcuts_col + 1, shortcuts_row); // click inside Shortcuts tray dismisses it
+    pty.write(b"\x1d"); // ensure right pane focus before `@` citation
+    pty.write(b"@"); // cite active file:line into Composer (returns focus to Composer)
+    // Click `»` in row 0 to hide right pane, clear any `@` draft, then click `^B Pane` in row 0 to re-open!
+    pty.click(134, 0);
+    assert!(pty.wait_for_screen_text("^B Pane", Duration::from_secs(5)));
+    pty.write(b"\x15");
+    let (pane_row, pane_col) = pty.screen().find("^B Pane").expect("^B Pane button");
+    pty.click(pane_col + 1, pane_row);
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |s| !s.contains("^B Pane")));
+    pty.write(b"\x1d"); // Ctrl+] back to right pane
+    pty.write(b"z"); // unpin back to Elastic
+    pty.write(b"h"); // close reader back to rail
+    pty.write(b"\t"); // cycle tab
+    pty.write(b"1"); // Changes tab
+    pty.write(b"i"); // return focus to Composer
+
+    // Exercise Slash (`/`), Files (`@`), `/sessions <title>`, CommandPalette (`Ctrl+P`), and SessionPicker (`Ctrl+S`)!
+    pty.write(b"\x15/"); // clear Composer and open Slash `Suggestions` FloatTray
+    assert!(pty.wait_for_screen_text("Suggestions", Duration::from_secs(5)));
+    pty.scroll_down(20, 28);
+    pty.scroll_up(20, 28);
+    pty.click(10, 2); // click outside dismisses Slash Suggestions
+    pty.write(b"\x15@"); // clear Composer and open `@` Files mention FloatTray
+    assert!(pty.wait_for_screen_text("Tab drill/complete", Duration::from_secs(5)));
+    pty.write(b"\x1b[B\x1b[A\x1b"); // Down, Up, Esc dismisses file mention FloatTray
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |s| {
+        !s.contains("Tab drill/complete")
+    }));
+    pty.write(b"\x15@");
+    assert!(pty.wait_for_screen_text("Tab drill/complete", Duration::from_secs(5)));
+    pty.click(12, 28); // click first candidate row inside left-pane `@` Files FloatTray
+    pty.click(10, 33); // ensure Composer focus
+    pty.write(b"\x15/compact extra\r");
+    assert!(pty.wait_for_screen_text("does not accept arguments", Duration::from_secs(5)));
+    pty.write(b"\x15/rename\r");
+    assert!(pty.wait_for_screen_text("requires an argument", Duration::from_secs(5)));
+    pty.write(b"\x15/model\r");
+    assert!(pty.wait_for_screen_text("Models", Duration::from_secs(5)));
+    pty.scroll_down(20, 28);
+    pty.scroll_up(20, 28);
+    pty.write(b"m\x7f\r"); // type filter, backspace, Enter on already-selected model
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |s| !s.contains("Models")));
+    pty.write(b"\x15/sessions missing-probe\r");
+    assert!(pty.wait_for_screen_text("Sessions", Duration::from_secs(5)));
+    pty.click(10, 2);
+    pty.click(10, 2);
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |s| !s.contains("Sessions")));
+    pty.write(b"\x15/rename exact-title-probe\r");
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |s| !s.contains("/rename")));
+
+    // Exercise CommandPalette (`Ctrl+P`) and SessionPicker (`Ctrl+S`) filter + click-outside dismissal!
+    pty.write(CTRL_P);
+    assert!(pty.wait_for_screen_text("Commands", Duration::from_secs(5)));
+    pty.write(b"/m\x7f");
+    pty.click(10, 2); // click above float tray dismisses it
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |s| !s.contains("Commands")));
+    pty.write(b"\x13"); // Ctrl+S SessionPicker
+    assert!(pty.wait_for_screen_text("Sessions", Duration::from_secs(5)));
+    pty.write(b"jk/om\x7f");
+    pty.click(10, 2); // first click outside clears `"o"` filter
+    pty.click(10, 2); // second click outside closes SessionPicker
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |s| !s.contains("Sessions")));
+    pty.write(b"\x15"); // Ctrl+U clear cited draft
+
+    // 4. Turn 2: start ANSI+sleep command, approve with `y`, wait until `Running command…` is active,
+    //    interrupt with 1-key `Ctrl+C` -> `Interrupted`, open Check in `LogReader`, then run `/compact`!
+    pty.write(b"run sleep then interrupt\r");
+    assert!(pty.wait_for_screen_text("Permission required", Duration::from_secs(5)));
+    pty.write(b"y");
+    assert!(pty.wait_for_screen_text("Running command…", Duration::from_secs(5)));
+    pty.write(CTRL_C);
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(8), |screen| {
+            screen.contains("Interrupted") && screen.contains("Enter send")
+        }),
+        "1-key Ctrl+C did not enter Interrupted:\n{}",
+        pty.screen().frame_dump()
+    );
+    if let Some((chk_row, chk_col)) = pty.screen().find("/bin/sh") {
+        pty.click(chk_col + 1, chk_row);
+        let _ = pty.wait_for_screen_text("ANSI_LOG", Duration::from_secs(3));
+        pty.click(10, 33);
+    }
+    // First `/compact` while `Interrupted` runs Tier 1 elision on Turn 1's tool outputs;
+    // second `/compact` while still `Interrupted` runs Tier 2 summarization!
+    pty.write(b"/compact\r");
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(8), |screen| {
+            (screen.contains("compacted history") || screen.contains("Elided"))
+                && !screen.contains("Compact requires an idle Ready session")
+        }),
+        "TUI blocked Tier-1 /compact on an idle Interrupted session:\n{}",
+        pty.screen().frame_dump()
+    );
+    pty.write(b"/compact\r");
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(8), |screen| {
+            screen.contains("INTERRUPTED-SESSION-COMPACT-SUMMARY") || screen.contains("Compacted ·")
+        }),
+        "TUI Tier-2 /compact summary did not complete on Interrupted session:\n{}",
+        pty.screen().frame_dump()
+    );
+
+    pty.write(CTRL_Q);
+    let report = pty.finish_report(Duration::from_secs(5));
+    assert!(report.status.success());
+    assert!(report.modes.restored, "{:?}", report.modes);
+    provider.assert_consumed();
+
+    // 5. Exercise `NO_COLOR=1` (`ColorMode::None`), cross-platform native clipboard stub
+    //    (`pbcopy` / `wl-copy`) drag-copy, and `LATTE_TUI_MOUSE_CAPTURE=0` opt-out!
+    let mock_bin = scenario.home().join("mock-clip-bin");
+    std::fs::create_dir_all(&mock_bin).unwrap();
+    let clip_sink = scenario.home().join("copied.txt");
+    for tool_name in ["pbcopy", "wl-copy"] {
+        let script = mock_bin.join(tool_name);
+        std::fs::write(&script, format!("#!/bin/sh\ncat > {clip_sink:?}\nexit 0\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path_env = format!(
+        "{}:{}",
+        mock_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut nc_cmd = scenario.command(&["tui"]);
+    nc_cmd.env("TEST_OPENAI_KEY", "tui-review-fixes-secret");
+    nc_cmd.env("NO_COLOR", "1");
+    nc_cmd.env("LATTE_CLIPBOARD", "native");
+    nc_cmd.env("PATH", &path_env);
+    let mut nc_pty = PtySession::spawn_with_size(nc_cmd, 30, 120);
+    assert!(nc_pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    assert!(nc_pty.wait_for_screen_text("run.sh", Duration::from_secs(5)));
+    let (nocolor_row, nocolor_col) = nc_pty.screen().find("run.sh").expect("run.sh in NO_COLOR");
+    nc_pty.click(nocolor_col + 1, nocolor_row);
+    assert!(nc_pty.wait_for_screen_text("old mode 100644", Duration::from_secs(5)));
+    let (m_row, m_col) = nc_pty
+        .screen()
+        .find("old mode 100644")
+        .expect("old mode row");
+    nc_pty.drag(m_col, m_row, m_col + 8, m_row);
+    assert!(
+        nc_pty.wait_for_screen_text("Copied", Duration::from_secs(5)),
+        "drag selection did not copy via native clipboard stub:\n{}",
+        nc_pty.screen().frame_dump()
+    );
+    assert!(
+        !std::fs::read_to_string(&clip_sink)
+            .unwrap_or_default()
+            .is_empty()
+    );
+    nc_pty.write(CTRL_Q);
+    let nc_rep = nc_pty.finish_report(Duration::from_secs(5));
+    assert!(nc_rep.status.success());
+
+    // Also exercise `/resume <exact-title>` + default `Auto` clipboard mode (`native` + `OSC 52` dual delivery)!
+    let mut auto_cmd = scenario.command(&["tui"]);
+    auto_cmd.env("TEST_OPENAI_KEY", "tui-review-fixes-secret");
+    auto_cmd.env("PATH", &path_env);
+    let mut auto_pty = PtySession::spawn_with_size(auto_cmd, 28, 120);
+    assert!(auto_pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    assert!(auto_pty.wait_for_screen_text("Describe an outcome", Duration::from_secs(5)));
+    auto_pty.write(b"/resume exact-title-probe\r");
+    assert!(auto_pty.wait_for_screen_text(
+        "INTERRUPTED-SESSION-COMPACT-SUMMARY",
+        Duration::from_secs(5)
+    ));
+    let (tip_row, tip_col) = auto_pty
+        .screen()
+        .find("INTERRUPTED-SESSION-COMPACT-SUMMARY")
+        .expect("resumed transcript line");
+    auto_pty.drag(tip_col, tip_row, tip_col + 7, tip_row);
+    assert!(auto_pty.wait_for_screen_text("Copied", Duration::from_secs(5)));
+    auto_pty.write(CTRL_Q);
+    assert!(
+        auto_pty
+            .finish_report(Duration::from_secs(5))
+            .status
+            .success()
+    );
+
+    let empty_ws = scenario.home().join("empty-ws");
+    std::fs::create_dir_all(&empty_ws).unwrap();
+    let mut opt_out_cmd = scenario.command(&["tui"]);
+    opt_out_cmd.current_dir(&empty_ws);
+    opt_out_cmd.env("TEST_OPENAI_KEY", "tui-review-fixes-secret");
+    opt_out_cmd.env("LATTE_TUI_MOUSE_CAPTURE", "0");
+    opt_out_cmd.env("LATTE_CLIPBOARD", "osc52");
+    opt_out_cmd.env("LATTE_THEME", "light");
+    let mut opt_pty = PtySession::spawn_with_size(opt_out_cmd, 24, 120);
+    assert!(opt_pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    assert!(opt_pty.wait_for_screen_text("Describe an outcome", Duration::from_secs(5)));
+    opt_pty.write(b"\x1d2"); // focus right pane + Files tab on empty workspace
+    assert!(opt_pty.wait_for_screen_text("Workspace is empty", Duration::from_secs(5)));
+    opt_pty.write(CTRL_Q);
+    let opt_rep = opt_pty.finish_report(Duration::from_secs(5));
+    assert!(opt_rep.status.success());
 }

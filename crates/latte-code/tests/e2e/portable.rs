@@ -19741,24 +19741,37 @@ fn final_binary_persisted_file_snapshots_422_overflow_token_calibration_and_reco
     //    and fail-closed stale disk rejection when externally modified between processes!
     let snap_scen = Scenario::new();
     std::fs::write(snap_scen.root().join("config.toml"), "port = 8080\n").unwrap();
+    std::fs::write(snap_scen.root().join("other.toml"), "mode = \"dev\"\n").unwrap();
     let snap_provider = ScriptedProvider::start([
-        // Process 1: reads `config.toml`
+        // Process 1: reads `config.toml` and `other.toml` across rounds/turns reusing the SAME
+        // `tool_call_id` (`"shared-call-0"`) to verify scoped transcript snapshot recovery!
         ProviderReply::tool_call(
-            "read-cfg",
+            "shared-call-0",
             "read_file",
             &serde_json::json!({ "path": "config.toml" }),
         ),
-        ProviderReply::completion("Read config.toml in Process 1."),
-        // Process 2 (after full exit + config upgraded from explicit 60s to implicit 120s default!):
-        // edits `config.toml` WITHOUT calling `read_file` again -> succeeds via persisted snapshot!
         ProviderReply::tool_call(
-            "edit-cfg-1",
+            "shared-call-0",
+            "read_file",
+            &serde_json::json!({ "path": "other.toml" }),
+        ),
+        ProviderReply::completion("Read config.toml and other.toml in Process 1."),
+        // Process 2 (after full exit + config upgraded from explicit 60s to implicit 120s default!):
+        // edits `config.toml` WITHOUT calling `read_file` again (reusing `"shared-call-0"`!)
+        // and reads `other.toml` again with `"shared-call-0"` -> succeeds via persisted snapshot!
+        ProviderReply::tool_call(
+            "shared-call-0",
             "edit_file",
             &serde_json::json!({
                 "path": "config.toml",
                 "before": "port = 8080",
                 "after": "port = 9090"
             }),
+        ),
+        ProviderReply::tool_call(
+            "shared-call-0",
+            "read_file",
+            &serde_json::json!({ "path": "other.toml" }),
         ),
         ProviderReply::completion("Edited config.toml in Process 2 without re-reading."),
         // Process 2b (after `session_file_snapshots` SQLite table is wiped!):
@@ -19819,8 +19832,7 @@ fn final_binary_persisted_file_snapshots_422_overflow_token_calibration_and_reco
                         endpoint: {snap_ep:?},
                         api_key: {{ source: "env", name: "TEST_OPENAI_KEY" }}
                     }}
-                }},
-                verification: {{ argv: ["/usr/bin/true"] }}
+                }}
             }}"#
         ),
     )
@@ -19852,8 +19864,7 @@ fn final_binary_persisted_file_snapshots_422_overflow_token_calibration_and_reco
                         endpoint: {snap_ep:?},
                         api_key: {{ source: "env", name: "TEST_OPENAI_KEY" }}
                     }}
-                }},
-                verification: {{ argv: ["/usr/bin/true"] }}
+                }}
             }}"#
         ),
     )
@@ -19935,7 +19946,7 @@ fn final_binary_persisted_file_snapshots_422_overflow_token_calibration_and_reco
         "port = 6060\n"
     );
     let p3_reqs = snap_provider.requests();
-    let stale_tool_wire = serde_json::to_string(&p3_reqs[7].body).unwrap();
+    let stale_tool_wire = serde_json::to_string(&p3_reqs[9].body).unwrap();
     assert!(
         stale_tool_wire.contains("file changed since read"),
         "expected stale disk guard before re-read: {stale_tool_wire}"
@@ -20214,16 +20225,47 @@ fn final_binary_persisted_file_snapshots_422_overflow_token_calibration_and_reco
         "tool-free fallback summarizer call must omit tool schemas completely"
     );
 
-    // 3. Server direct `cancel` on started `process` (`interrupted` with 0 reconcile ceremony!)
-    //    + short-session `/compact` below `retain_ratio` + `/model` switch + `/follow-up`
-    //    + crash/uncertain `reconcile` continuation + `/transcript?before=...` reverse paging!
+    // 3. Cross-platform >16 MiB `edit_file` pre-write rejection (file never written, session never
+    //    forced into `reconciliation_required`!), post-commit `/input` TCP disconnect continuation,
+    //    short-session `/compact` below `retain_ratio`, `/model` switch, and `/transcript?before=...`!
+    let seed16_initial = "M\n".repeat(40_000);
+    std::fs::write(ovf_scen.root().join("seed16.txt"), &seed16_initial).unwrap();
+    let post_input_gate = crate::support::ReplyGate::new();
+    let expand_450 = "Z".repeat(450);
     let rec_provider = ScriptedProvider::start([
+        // Turn 1: reads `seed16.txt` (limit 5 keeps tool output tiny while recording fresh snapshot),
+        // reads `blob.txt`, tries >16 MiB `edit_file` (40,000 * 450 = 18 MB > 16 MiB) -> certified error -> parks on `input_request`!
         ProviderReply::tool_call(
-            "slow-du",
-            "process",
-            &serde_json::json!({ "argv": ["/bin/sleep", "15"] }),
+            "r-seed16",
+            "read_file",
+            &serde_json::json!({ "path": "seed16.txt", "limit": 5 }),
         ),
-        ProviderReply::completion("Cancelled process session resumed directly on alt model."),
+        ProviderReply::tool_call(
+            "r-blob-elide",
+            "read_file",
+            &serde_json::json!({ "path": "blob.txt" }),
+        ),
+        ProviderReply::tool_call(
+            "e-over16m",
+            "edit_file",
+            &serde_json::json!({
+                "path": "seed16.txt",
+                "before": "M",
+                "after": expand_450,
+                "replace_all": true
+            }),
+        ),
+        ProviderReply::input_request(
+            "ask-continue",
+            "Proceed after oversized edit rejection?",
+            false,
+        ),
+        // Resumed post-input completion (gated so TCP client disconnects AFTER ProvideInput commits!):
+        ProviderReply::completion("Post-input turn completed despite client TCP disconnect.")
+            .gated(&post_input_gate),
+        // Turn 2 on switched `alt` model:
+        ProviderReply::completion("Follow-up completed on alt model."),
+        // Short-session `/compact` Tier 2 summary:
         ProviderReply::completion("SHORT-SESSION-FORCED-COMPACT-SUMMARY"),
     ]);
     let rec_ep = rec_provider.endpoint();
@@ -20237,6 +20279,7 @@ fn final_binary_persisted_file_snapshots_422_overflow_token_calibration_and_reco
                     main: {{
                         type: "openai-chat",
                         streaming: false,
+                        compatibility_input_request: true,
                         endpoint: {rec_ep:?},
                         api_key: {{ source: "env", name: "TEST_OPENAI_KEY" }},
                         models: {{
@@ -20290,7 +20333,7 @@ fn final_binary_persisted_file_snapshots_422_overflow_token_calibration_and_reco
         Some(&serde_json::json!({
             "session_id": rec_sid,
             "command_id": rec_create_cmd,
-            "prompt": "run slow du",
+            "prompt": "test oversized edit and post-input disconnect",
             "binding": rec_mock,
             "permission_mode": "full_auto"
         })),
@@ -20298,59 +20341,53 @@ fn final_binary_persisted_file_snapshots_422_overflow_token_calibration_and_reco
     );
     assert_eq!(rec_c_st, 202);
 
-    // Wait until `sleep 15` has `"status": "started"`, then cancel -> `reconciliation_required`!
-    let mut started_revs = None;
-    for _ in 0..200 {
-        let (st, b) = rec_server.request(
-            "GET",
-            &format!("/v1/sessions/{rec_sid}"),
-            Some(&rec_server.token),
-            None,
-            &[],
-        );
-        if st == 200
-            && b["snapshot"]["transcript"]["entries"]
-                .as_array()
-                .is_some_and(|entries| {
-                    entries
-                        .iter()
-                        .any(|e| e["kind"] == "system" && e["payload"]["status"] == "started")
-                })
-        {
-            let s_rev = b["snapshot"]["revision"].as_u64().unwrap();
-            let t_rev = b["snapshot"]["turns"][0]["turn_revision"].as_u64().unwrap();
-            started_revs = Some((s_rev, t_rev));
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let (s_rev, t_rev) = started_revs.expect("sleep 15 never reached started state");
-    let mut cancelled_ok = false;
-    for _ in 0..50 {
-        let (can_st, _) = rec_server.request(
-            "POST",
-            &format!("/v1/sessions/{rec_sid}/cancel"),
-            Some(&rec_server.token),
-            Some(&serde_json::json!({
-                "expected_session_revision": s_rev,
-                "expected_turn_revision": t_rev
-            })),
-            &[],
-        );
-        if can_st == 200 {
-            cancelled_ok = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(
-        cancelled_ok,
-        "cancel never accepted against active started tool"
+    let parked_input = wait_session_lifecycle(&rec_server, rec_sid, "waiting_input");
+    assert_eq!(
+        std::fs::read_to_string(ovf_scen.root().join("seed16.txt")).unwrap(),
+        seed16_initial,
+        "oversized edit_file must not mutate disk before failing"
     );
-    let rec_interrupted = wait_session_lifecycle(&rec_server, rec_sid, "interrupted");
-    let ack_rev = rec_interrupted["snapshot"]["revision"].as_u64().unwrap();
+    let parked_sess_rev = parked_input["snapshot"]["revision"].as_u64().unwrap();
+    let parked_turn_rev = parked_input["snapshot"]["turns"][0]["turn_revision"]
+        .as_u64()
+        .unwrap();
 
-    // Switch model AND send follow-up directly on the `interrupted` session (no reconcile step needed)!
+    // Send `POST /v1/sessions/{rec_sid}/input` over a raw TCP socket, wait until the post-commit
+    // provider call #5 arrives (proving `ProvideInput` committed!), then drop the TCP connection!
+    {
+        use std::io::Write;
+        let addr = format!("127.0.0.1:{}", rec_server.port);
+        let body_bytes = serde_json::to_vec(&serde_json::json!({
+            "request_id": "ask-continue",
+            "value": "yes proceed",
+            "expected_session_revision": parked_sess_rev,
+            "expected_turn_revision": parked_turn_rev
+        }))
+        .unwrap();
+        let mut sock = std::net::TcpStream::connect(&addr).unwrap();
+        let req_head = format!(
+            "POST /v1/sessions/{rec_sid}/input HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            rec_server.token,
+            body_bytes.len()
+        );
+        sock.write_all(req_head.as_bytes()).unwrap();
+        sock.write_all(&body_bytes).unwrap();
+        sock.flush().unwrap();
+        assert!(
+            rec_provider.wait_for_calls(5, std::time::Duration::from_secs(10)),
+            "post-input provider request never started"
+        );
+        let _ = sock.shutdown(std::net::Shutdown::Both);
+        drop(sock);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    post_input_gate.release();
+
+    // Despite the client TCP disconnect after `/input` committed, the resumed turn completes to `ready`!
+    let after_disc = wait_session_lifecycle(&rec_server, rec_sid, "ready");
+    let ack_rev = after_disc["snapshot"]["revision"].as_u64().unwrap();
+
+    // Switch model AND send Turn 2 follow-up!
     let (sw_st, sw_body) = rec_server.request(
         "POST",
         &format!("/v1/sessions/{rec_sid}/model"),
@@ -20361,7 +20398,7 @@ fn final_binary_persisted_file_snapshots_422_overflow_token_calibration_and_reco
         })),
         &[],
     );
-    assert_eq!(sw_st, 200, "model switch after cancel failed: {sw_body}");
+    assert_eq!(sw_st, 200, "model switch failed: {sw_body}");
     let switched_rev = sw_body["snapshot"]["revision"].as_u64().unwrap();
 
     let f3_cmd = "01900000-0000-7000-8000-000000009f33";
@@ -20371,17 +20408,16 @@ fn final_binary_persisted_file_snapshots_422_overflow_token_calibration_and_reco
         Some(&rec_server.token),
         Some(&serde_json::json!({
             "command_id": f3_cmd,
-            "prompt": "发生了什么错误？",
+            "prompt": "summarize outcome",
             "expected_session_revision": switched_rev
         })),
         &[("Idempotency-Key", f3_cmd)],
     );
-    assert_eq!(f3_st, 202, "follow-up after cancel failed: {f3_body}");
+    assert_eq!(f3_st, 202, "follow-up failed: {f3_body}");
     let rec_done = wait_session_lifecycle(&rec_server, rec_sid, "ready");
     assert_eq!(rec_done["snapshot"]["binding"]["model"], "alt");
 
-    // Verify manual `/compact` on this short 2-turn session (`< 2KB` on `alt` `16,000`-token / 64KB window!)
-    // compacts instead of refusing with `nothing_to_compress`!
+    // Verify manual `/compact` on this short 2-turn session compacts both Tier 1 (`elided`) and Tier 2 (`summarized`)!
     let (sc1_st, sc1_body) = rec_server.request(
         "POST",
         &format!("/v1/sessions/{rec_sid}/compact"),

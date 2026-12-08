@@ -339,13 +339,9 @@ fn is_noisy_git_diff_header(
         || trimmed.starts_with("index ")
         || trimmed.starts_with("--- ")
         || trimmed.starts_with("+++ ")
-        || trimmed.starts_with("old mode ")
-        || trimmed.starts_with("new mode ")
-        || trimmed.starts_with("new file mode ")
-        || trimmed.starts_with("deleted file mode ")
+        || trimmed == "new file mode 100644"
+        || trimmed == "deleted file mode 100644"
         || trimmed.starts_with("similarity index ")
-        || trimmed.starts_with("rename from ")
-        || trimmed.starts_with("rename to ")
 }
 
 fn map_diff(snap: FileDiffSnapshot) -> ViewerFileDiff {
@@ -812,6 +808,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn map_diff_strips_noisy_plumbing_headers_while_preserving_dual_sections() {
         // Plumbing headers (`diff --git`, `index`, `---`, `+++`, solitary `── WORKTREE ──`) are stripped,
         // while dual `── STAGED ──` + `── WORKTREE ──` section headers remain intact.
@@ -894,9 +891,40 @@ mod tests {
                 "@@ -1 +1 @@",
                 "+staged",
                 "── WORKTREE ──",
+                "old mode 100644",
+                "new mode 100755",
+                "rename from a.rs",
+                "rename to b.rs",
                 "@@ -2 +2 @@",
                 "+worktree",
             ]
         );
+
+        // Mode-only change (`chmod +x` with zero content hunks) preserves `old mode` / `new mode`.
+        let mode_only = map_diff(FileDiffSnapshot {
+            path: PathBuf::from("scripts/run.sh"),
+            status: Some(FileStatus {
+                index: ' ',
+                worktree: 'M',
+            }),
+            lines: vec![
+                "── WORKTREE ──".into(),
+                "diff --git a/scripts/run.sh b/scripts/run.sh".into(),
+                "old mode 100644".into(),
+                "new mode 100755".into(),
+            ],
+            annotations: vec![
+                latte_lens::diff::DiffLineAnnotation {
+                    kind: DiffLineKind::Metadata,
+                    old_line: None,
+                    new_line: None,
+                };
+                4
+            ],
+            added: 0,
+            deleted: 0,
+        });
+        let mode_texts: Vec<&str> = mode_only.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(mode_texts, vec!["old mode 100644", "new mode 100755"]);
     }
 }

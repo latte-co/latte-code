@@ -496,14 +496,41 @@ impl DurableSnapshotStore {
         ws.display(raw).ok()
     }
 
+    fn round_key_from_value(value: Option<&serde_json::Value>) -> Option<String> {
+        match value? {
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    fn round_key_from_effect_id(raw_effect_id: Option<&str>) -> Option<String> {
+        let parsed = latte_core::EffectId::new(raw_effect_id?)
+            .ok()?
+            .parse_session()?;
+        match parsed {
+            latte_core::SessionEffectKind::ToolCall { round_id, .. } => Some(round_id.to_string()),
+            latte_core::SessionEffectKind::Verification { .. } => None,
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
     fn collect_tool_call_targets(
         &self,
         entries: &[latte_core::TranscriptEntry],
-    ) -> std::collections::HashMap<String, String> {
-        let mut call_targets = std::collections::HashMap::<String, String>::new();
+    ) -> (
+        std::collections::HashMap<String, String>,
+        std::collections::HashMap<(Option<TurnId>, Option<String>, String), String>,
+    ) {
+        let mut by_effect_id = std::collections::HashMap::<String, String>::new();
+        let mut by_scoped_call =
+            std::collections::HashMap::<(Option<TurnId>, Option<String>, String), String>::new();
         for entry in entries {
             match entry.kind {
                 TranscriptKind::Assistant => {
+                    let round_key = Self::round_key_from_value(
+                        entry.payload.as_ref().and_then(|p| p.get("round_id")),
+                    );
                     if let Some(calls) = entry
                         .payload
                         .as_ref()
@@ -533,7 +560,13 @@ impl DurableSnapshotStore {
                                 .and_then(serde_json::Value::as_str)
                                 && let Some(norm) = self.normalize_rel(raw_p)
                             {
-                                call_targets.insert(id.to_owned(), norm);
+                                by_scoped_call.insert(
+                                    (entry.turn_id, round_key.clone(), id.to_owned()),
+                                    norm.clone(),
+                                );
+                                by_scoped_call
+                                    .entry((entry.turn_id, None, id.to_owned()))
+                                    .or_insert(norm);
                             }
                         }
                     }
@@ -550,13 +583,20 @@ impl DurableSnapshotStore {
                             .and_then(serde_json::Value::as_str)
                         && let Some(norm) = self.normalize_rel(raw_p)
                     {
-                        call_targets.insert(id.to_owned(), norm);
+                        let raw_eff = desc.get("effect_id").and_then(serde_json::Value::as_str);
+                        if let Some(eff_id) = raw_eff {
+                            by_effect_id.insert(eff_id.to_owned(), norm.clone());
+                        }
+                        let round_key = Self::round_key_from_effect_id(raw_eff);
+                        by_scoped_call
+                            .insert((entry.turn_id, round_key, id.to_owned()), norm.clone());
+                        by_scoped_call.insert((entry.turn_id, None, id.to_owned()), norm);
                     }
                 }
                 _ => {}
             }
         }
-        call_targets
+        (by_effect_id, by_scoped_call)
     }
 
     fn recover_from_transcript(
@@ -578,7 +618,7 @@ impl DurableSnapshotStore {
         } else {
             self.storage.conversation_outbox_entries(session_id).ok()?
         };
-        let call_targets = self.collect_tool_call_targets(&entries);
+        let (by_effect_id, by_scoped_call) = self.collect_tool_call_targets(&entries);
         for entry in entries.iter().rev() {
             if entry.kind != TranscriptKind::ToolResult {
                 continue;
@@ -586,13 +626,21 @@ impl DurableSnapshotStore {
             let Some(payload) = entry.payload.as_ref() else {
                 continue;
             };
-            let Some(call_id) = payload
-                .get("tool_call_id")
-                .and_then(serde_json::Value::as_str)
-            else {
-                continue;
-            };
-            if call_targets.get(call_id).map(String::as_str) != Some(target_path) {
+            let raw_eff = payload.get("effect_id").and_then(serde_json::Value::as_str);
+            let resolved_target = raw_eff
+                .and_then(|eff| by_effect_id.get(eff))
+                .or_else(|| {
+                    let call_id = payload
+                        .get("tool_call_id")
+                        .and_then(serde_json::Value::as_str)?;
+                    let round_key = Self::round_key_from_value(payload.get("round_id"))
+                        .or_else(|| Self::round_key_from_effect_id(raw_eff));
+                    by_scoped_call
+                        .get(&(entry.turn_id, round_key, call_id.to_owned()))
+                        .or_else(|| by_scoped_call.get(&(entry.turn_id, None, call_id.to_owned())))
+                })
+                .map(String::as_str);
+            if resolved_target != Some(target_path) {
                 continue;
             }
             let Some(raw_content) = payload
@@ -809,7 +857,9 @@ impl EngineBuilder {
             conversation_root,
             conversation_store,
             default_permission_mode: self.permission_mode,
-            require_verification: self.require_verification,
+            require_verification: Arc::new(std::sync::atomic::AtomicBool::new(
+                self.require_verification,
+            )),
             #[cfg(test)]
             completion_hook: Arc::new(std::sync::Mutex::new(None)),
         };
@@ -920,7 +970,7 @@ pub struct EngineHandle {
     conversation_root: Option<PathBuf>,
     conversation_store: Option<Arc<conversation::ConversationStore>>,
     default_permission_mode: latte_core::PermissionMode,
-    require_verification: bool,
+    require_verification: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     completion_hook: CompletionHook,
 }
@@ -987,6 +1037,14 @@ impl EngineHandle {
     #[must_use]
     pub fn requires_verification(&self) -> bool {
         self.require_verification
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Promotes this engine handle to enforce complete fail-closed workspace
+    /// scans and post-mutation verification evidence.
+    pub fn enable_required_verification(&self) {
+        self.require_verification
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     fn reconcile_startup_conversations(&self) -> Result<(), StorageError> {
@@ -2387,7 +2445,7 @@ impl EngineHandle {
         lease: &Lease,
         now_ms: u64,
     ) -> Result<SessionCommitResponse, StorageError> {
-        if self.require_verification
+        if self.requires_verification()
             && matches!(&request.update, CommitSessionTurnUpdate::Complete { .. })
         {
             // When verification is configured, `VerificationNotRequired`
@@ -2479,13 +2537,20 @@ impl EngineHandle {
             }
         }
         match baseline_state {
-            storage::TurnBaselineState::Skipped => return Ok(changed.into_iter().collect()),
+            storage::TurnBaselineState::Skipped => {
+                if self.requires_verification() && mutating_process_ran {
+                    return Err(StorageError::InvalidData(
+                        "incomplete turn baseline prevents verifying process mutations".into(),
+                    ));
+                }
+                return Ok(changed.into_iter().collect());
+            }
             storage::TurnBaselineState::Uncaptured if !mutating_process_ran => {
                 return Ok(changed.into_iter().collect());
             }
             storage::TurnBaselineState::Captured | storage::TurnBaselineState::Uncaptured => {}
         }
-        let current = if self.require_verification {
+        let current = if self.requires_verification() {
             self.workspace_manifest()
                 .map_err(|error| StorageError::InvalidData(error.to_string()))?
         } else {
@@ -2507,7 +2572,7 @@ impl EngineHandle {
 
     fn capture_lazy_turn_baseline(&self, turn_id: TurnId) -> Result<(), StorageError> {
         const MAX_LAZY_BASELINE_ENTRIES: usize = 4_096;
-        if self.require_verification {
+        if self.requires_verification() {
             let manifest = self
                 .workspace_manifest()
                 .map_err(|error| StorageError::InvalidData(error.to_string()))?;
@@ -9112,7 +9177,7 @@ mod tool_effect_tests {
                     .snapshot;
             }
 
-            // Start a shell effect, mark it Unknown, then ReconcileUnknownEffect.
+            // Start a cross-platform write_file effect, mark it Unknown, then ReconcileUnknownEffect.
             let unk_eff: latte_core::EffectId = "eff-unk-1".parse().unwrap();
             let SessionEffectPrepareOutcome::Prepared(prep_unk) = engine
                 .prepare_or_reject_session_effect(
@@ -9126,8 +9191,12 @@ mod tool_effect_tests {
                         authority: EffectAuthority {
                             effect_id: unk_eff.clone(),
                             tool_call_id: "call-unk-1".into(),
-                            name: "process".into(),
-                            input: json!({"argv": ["/bin/echo", "hi"]}),
+                            name: "write_file".into(),
+                            input: json!({
+                                "path": "reconcile-probe.txt",
+                                "content": "probe\n",
+                                "create_intent": true
+                            }),
                             attempt: 1,
                         },
                     },
@@ -9136,7 +9205,7 @@ mod tool_effect_tests {
                 )
                 .unwrap()
             else {
-                panic!("expected Prepared process");
+                panic!("expected Prepared write_file");
             };
             let started_unk = engine
                 .start_session_effect(
@@ -9309,7 +9378,7 @@ mod tool_effect_tests {
             .execute_started_session_effect(&started_edit_1, &lease2, &CancellationToken::new())
             .await
             .unwrap();
-        let _after_edit_1 = engine2
+        let after_edit_1 = engine2
             .observe_session_effect(
                 &started_edit_1,
                 "obs:edit-1".into(),
@@ -9324,6 +9393,143 @@ mod tool_effect_tests {
             std::fs::read_to_string(root.path().join("target.txt")).unwrap(),
             "alpha = 2\nbeta = 2\n"
         );
+
+        // Reuse the SAME `tool_call_id` ("call-edit-1") on a different file ("other.txt") AND
+        // verify an `edit_file` crossing 16 MiB fails BEFORE touching disk (never Uncertain!).
+        std::fs::write(
+            root.path().join("other.txt"),
+            format!("{}\n", "M\n".repeat(18)),
+        )
+        .unwrap();
+        let read_other_eff: latte_core::EffectId = "eff-read-other".parse().unwrap();
+        let SessionEffectPrepareOutcome::Prepared(prep_ro) = engine2
+            .prepare_or_reject_session_effect(
+                SessionEffectRequest {
+                    session_id: sid,
+                    turn_id: tid_2,
+                    expected_session_revision: after_edit_1.session_revision,
+                    expected_turn_revision: after_edit_1.turns.last().unwrap().turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    source_key: "prep:ro".into(),
+                    authority: EffectAuthority {
+                        effect_id: read_other_eff.clone(),
+                        tool_call_id: "call-edit-1".into(),
+                        name: "read_file".into(),
+                        input: json!({ "path": "other.txt" }),
+                        attempt: 1,
+                    },
+                },
+                &lease2,
+                36,
+            )
+            .unwrap()
+        else {
+            panic!("expected Prepared read_file");
+        };
+        let started_ro = engine2
+            .start_session_effect(
+                SessionEffectStartRequest {
+                    session_id: sid,
+                    turn_id: tid_2,
+                    expected_session_revision: prep_ro.snapshot.session_revision,
+                    expected_turn_revision: prep_ro.snapshot.turns.last().unwrap().turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    source_key: "start:ro".into(),
+                    effect_id: read_other_eff,
+                },
+                prep_ro.operation_digest.clone(),
+                &lease2,
+                37,
+            )
+            .unwrap();
+        let val_ro = engine2
+            .execute_started_session_effect(&started_ro, &lease2, &CancellationToken::new())
+            .await
+            .unwrap();
+        let after_ro = engine2
+            .observe_session_effect(
+                &started_ro,
+                "obs:ro".into(),
+                latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                val_ro,
+                &lease2,
+                38,
+            )
+            .unwrap()
+            .snapshot;
+
+        // `edit_file` expanding `other.txt` across 16 MiB must return ObservedValue(success = false),
+        // NOT Err(Uncertain), and leave `other.txt` completely unchanged on disk!
+        let big_chunk = "X".repeat(1_048_576);
+        let over_eff: latte_core::EffectId = "eff-over-16m".parse().unwrap();
+        let SessionEffectPrepareOutcome::Prepared(prep_over) = engine2
+            .prepare_or_reject_session_effect(
+                SessionEffectRequest {
+                    session_id: sid,
+                    turn_id: tid_2,
+                    expected_session_revision: after_ro.session_revision,
+                    expected_turn_revision: after_ro.turns.last().unwrap().turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    source_key: "prep:over".into(),
+                    authority: EffectAuthority {
+                        effect_id: over_eff.clone(),
+                        tool_call_id: "call-over".into(),
+                        name: "edit_file".into(),
+                        input: json!({
+                            "path": "other.txt",
+                            "before": "M",
+                            "after": big_chunk,
+                            "replace_all": true
+                        }),
+                        attempt: 1,
+                    },
+                },
+                &lease2,
+                39,
+            )
+            .unwrap()
+        else {
+            panic!("expected Prepared edit_file");
+        };
+        let started_over = engine2
+            .start_session_effect(
+                SessionEffectStartRequest {
+                    session_id: sid,
+                    turn_id: tid_2,
+                    expected_session_revision: prep_over.snapshot.session_revision,
+                    expected_turn_revision: prep_over.snapshot.turns.last().unwrap().turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    source_key: "start:over".into(),
+                    effect_id: over_eff,
+                },
+                prep_over.operation_digest.clone(),
+                &lease2,
+                39,
+            )
+            .unwrap();
+        let val_over = engine2
+            .execute_started_session_effect(&started_over, &lease2, &CancellationToken::new())
+            .await
+            .expect("oversized edit_file must fail cleanly before disk write, never Uncertain");
+        assert!(!val_over.success);
+        assert!(val_over.result.contains("exceeds 16 MiB"));
+        assert_eq!(
+            std::fs::metadata(root.path().join("other.txt"))
+                .unwrap()
+                .len(),
+            37,
+            "other.txt must remain untouched on disk when edit_file exceeds 16 MiB"
+        );
+        let _ = engine2
+            .observe_session_effect(
+                &started_over,
+                "obs:over".into(),
+                latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                val_over,
+                &lease2,
+                39,
+            )
+            .unwrap();
         engine2.release_lease(&lease2).unwrap();
         drop(engine2);
 
