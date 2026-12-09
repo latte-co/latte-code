@@ -4634,6 +4634,7 @@ impl Storage {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_turn_baseline_skipped(&self, turn_id: TurnId) -> Result<(), StorageError> {
         let conn = self.connection.lock().expect("storage mutex poisoned");
         conn.execute(

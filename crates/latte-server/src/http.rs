@@ -1137,11 +1137,15 @@ async fn cancel_session(
     let session_id = parse_session_id(&id)?;
     let workspace = lookup_workspace(&state, session_id).await?;
 
-    match workspace.runtime.cancel_durable(
-        session_id,
-        req.expected_session_revision,
-        req.expected_turn_revision,
-    ) {
+    match workspace
+        .runtime
+        .cancel_durable_async(
+            session_id,
+            req.expected_session_revision,
+            req.expected_turn_revision,
+        )
+        .await
+    {
         Ok(snapshot) => Ok(Json(SessionResponse { snapshot })),
         Err(error) => {
             // On a fence/state rejection, surface the current revision so the

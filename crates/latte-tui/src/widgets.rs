@@ -85,6 +85,9 @@ pub struct ViewerFilePreview {
     /// Exact raw UTF-8 file text when `!truncated && unsupported_reason.is_none()`,
     /// used to distinguish byte-identical overwrites from trailing-newline or CRLF changes.
     pub raw_text: Option<String>,
+    /// Exact lowercase hexadecimal SHA-256 digest of `raw_text` bytes from the same
+    /// bounded regular-file read when `!truncated && unsupported_reason.is_none()`.
+    pub raw_sha256: Option<String>,
 }
 
 /// Line-count statistics projected from `latte-lens` (`git diff --numstat`).
@@ -1551,6 +1554,7 @@ mod tests {
                 show_line_numbers: true,
                 unsupported_reason: None,
                 raw_text: None,
+                raw_sha256: None,
             },
         }));
         assert!(proj.active_preview.is_none());
@@ -1564,6 +1568,7 @@ mod tests {
                 show_line_numbers: true,
                 unsupported_reason: None,
                 raw_text: None,
+                raw_sha256: None,
             },
         }));
         assert_eq!(

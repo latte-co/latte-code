@@ -8,7 +8,8 @@
 //! I/O on the render thread.
 
 use std::{
-    path::{Path, PathBuf},
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -23,7 +24,10 @@ use latte_lens::{
         FileDiffSnapshot, FilePreviewSnapshot, GitChangesSnapshot, HeadlessWorkspace,
         WorkspaceTreeSnapshot,
     },
-    preview::HighlightKind,
+    preview::{
+        DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, HighlightKind, HighlightSpan, PreviewKind,
+        PreviewProvider, PreviewRequest, TextPreviewProvider,
+    },
     tree::FileEntry,
 };
 use latte_tui::widgets::{
@@ -41,7 +45,6 @@ const VIEWER_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// per-channel latest-request coalescing.
 #[derive(Clone, Debug)]
 pub struct LensWorker {
-    root: PathBuf,
     workspace: Arc<HeadlessWorkspace>,
     latest_refresh: Arc<AtomicU64>,
     latest_preview: Arc<AtomicU64>,
@@ -53,8 +56,7 @@ impl LensWorker {
     #[must_use]
     pub fn new(root: PathBuf) -> Self {
         Self {
-            workspace: Arc::new(HeadlessWorkspace::new(root.clone())),
-            root,
+            workspace: Arc::new(HeadlessWorkspace::new(root)),
             latest_refresh: Arc::new(AtomicU64::new(0)),
             latest_preview: Arc::new(AtomicU64::new(0)),
             latest_diff: Arc::new(AtomicU64::new(0)),
@@ -208,27 +210,95 @@ impl LensWorker {
         }
     }
 
-    /// Loads a bounded, syntax-highlighted preview for one relative file path.
+    /// Loads a bounded, syntax-highlighted preview for one relative file path
+    /// from a single protected `PreviewRequest::open_regular` read.
     #[must_use]
     pub fn load_preview(&self, request_id: u64, path: &str) -> WorkspaceViewerUpdate {
-        match self.workspace.load_preview(Path::new(path)) {
-            Ok(snap) => {
-                let raw_text = (!snap.truncated && snap.unsupported_reason.is_none())
-                    .then(|| {
-                        let target = self.root.join(&snap.path);
-                        std::fs::symlink_metadata(&target)
-                            .ok()
-                            .filter(|meta| {
-                                meta.file_type().is_file() && meta.len() <= 2 * 1024 * 1024
-                            })
-                            .and_then(|_| std::fs::read_to_string(&target).ok())
-                    })
-                    .flatten();
-                WorkspaceViewerUpdate::FilePreview {
-                    request_id,
-                    preview: map_preview(snap, raw_text),
-                }
+        let rel_path = Path::new(path);
+        if rel_path.as_os_str().is_empty()
+            || rel_path
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            return self.load_non_regular_preview(request_id, rel_path);
+        }
+        let absolute_path = self.workspace.root().join(rel_path);
+        let request = PreviewRequest::new(&absolute_path, rel_path)
+            .within_root(self.workspace.root())
+            .with_limits(DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES);
+        let file = match request.open_regular() {
+            Ok(Some(file)) => file,
+            Ok(None) => return self.load_non_regular_preview(request_id, rel_path),
+            Err(error) => {
+                return WorkspaceViewerUpdate::Error {
+                    scope: ViewerErrorScope::Preview { request_id },
+                    message: error.to_string(),
+                };
             }
+        };
+        let read_limit = (DEFAULT_MAX_BYTES as u64).saturating_add(1);
+        let mut bytes = Vec::new();
+        if let Err(error) = file.take(read_limit).read_to_end(&mut bytes) {
+            return WorkspaceViewerUpdate::Error {
+                scope: ViewerErrorScope::Preview { request_id },
+                message: format!("cannot read preview file {}: {error}", rel_path.display()),
+            };
+        }
+        if bytes.contains(&0) {
+            return WorkspaceViewerUpdate::FilePreview {
+                request_id,
+                preview: unsupported_file_preview(rel_path),
+            };
+        }
+        let truncated_by_bytes = bytes.len() > DEFAULT_MAX_BYTES;
+        bytes.truncate(DEFAULT_MAX_BYTES);
+        let Some(raw_slice) = utf8_prefix(&bytes, truncated_by_bytes) else {
+            return WorkspaceViewerUpdate::FilePreview {
+                request_id,
+                preview: unsupported_file_preview(rel_path),
+            };
+        };
+        let display_text = raw_slice.strip_prefix('\u{feff}').unwrap_or(raw_slice);
+        let mut source_lines = display_text.lines();
+        let lines: Vec<String> = source_lines
+            .by_ref()
+            .take(DEFAULT_MAX_LINES)
+            .map(ToOwned::to_owned)
+            .collect();
+        let truncated = truncated_by_bytes || source_lines.next().is_some();
+        let (raw_text, raw_sha256) = if truncated {
+            (None, None)
+        } else {
+            (
+                Some(raw_slice.to_owned()),
+                Some(latte_engine::sha256_hex(raw_slice.as_bytes())),
+            )
+        };
+        let highlights = highlight_single_read_buffer(rel_path, display_text, lines.len());
+        WorkspaceViewerUpdate::FilePreview {
+            request_id,
+            preview: map_preview(
+                FilePreviewSnapshot {
+                    path: rel_path.to_path_buf(),
+                    lines,
+                    highlights,
+                    truncated,
+                    show_line_numbers: true,
+                    kind: PreviewKind::Text,
+                    unsupported_reason: None,
+                },
+                raw_text,
+                raw_sha256,
+            ),
+        }
+    }
+
+    fn load_non_regular_preview(&self, request_id: u64, rel_path: &Path) -> WorkspaceViewerUpdate {
+        match self.workspace.load_preview(rel_path) {
+            Ok(snap) => WorkspaceViewerUpdate::FilePreview {
+                request_id,
+                preview: map_preview(snap, None, None),
+            },
             Err(error) => WorkspaceViewerUpdate::Error {
                 scope: ViewerErrorScope::Preview { request_id },
                 message: error.to_string(),
@@ -313,7 +383,89 @@ fn map_tree_entry(
     }
 }
 
-fn map_preview(snap: FilePreviewSnapshot, raw_text: Option<String>) -> ViewerFilePreview {
+struct ScratchHighlightFile {
+    path: PathBuf,
+}
+
+impl ScratchHighlightFile {
+    fn create(bytes: &[u8]) -> Option<Self> {
+        let path = std::env::temp_dir().join(format!("latte-preview-{}.tmp", uuid::Uuid::now_v7()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path).ok()?;
+        let guard = Self { path };
+        file.write_all(bytes).ok()?;
+        Some(guard)
+    }
+}
+
+impl Drop for ScratchHighlightFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn utf8_prefix(bytes: &[u8], truncated_by_bytes: bool) -> Option<&str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(err) if truncated_by_bytes && err.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..err.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+fn highlight_single_read_buffer(
+    rel_path: &Path,
+    display_text: &str,
+    line_count: usize,
+) -> Vec<Vec<HighlightSpan>> {
+    const MAX_HIGHLIGHT_LINE_BYTES: usize = 16 * 1024;
+    if line_count == 0
+        || display_text
+            .lines()
+            .take(line_count)
+            .any(|line| line.len() > MAX_HIGHLIGHT_LINE_BYTES)
+    {
+        return vec![Vec::new(); line_count];
+    }
+    let Some(scratch) = ScratchHighlightFile::create(display_text.as_bytes()) else {
+        return vec![Vec::new(); line_count];
+    };
+    let req = PreviewRequest::new(&scratch.path, rel_path)
+        .with_limits(DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES);
+    TextPreviewProvider
+        .preview(&req)
+        .ok()
+        .flatten()
+        .map(|content| content.highlights)
+        .filter(|highlights| highlights.len() == line_count)
+        .unwrap_or_else(|| vec![Vec::new(); line_count])
+}
+
+fn unsupported_file_preview(rel_path: &Path) -> ViewerFilePreview {
+    ViewerFilePreview {
+        path: display_rel_path(rel_path),
+        lines: Vec::new(),
+        highlights: Vec::new(),
+        truncated: false,
+        show_line_numbers: false,
+        unsupported_reason: Some("Preview unavailable for this file type.".into()),
+        raw_text: None,
+        raw_sha256: None,
+    }
+}
+
+fn map_preview(
+    snap: FilePreviewSnapshot,
+    raw_text: Option<String>,
+    raw_sha256: Option<String>,
+) -> ViewerFilePreview {
     let highlights = snap
         .highlights
         .into_iter()
@@ -336,6 +488,7 @@ fn map_preview(snap: FilePreviewSnapshot, raw_text: Option<String>) -> ViewerFil
         show_line_numbers: snap.show_line_numbers,
         unsupported_reason: snap.unsupported_reason,
         raw_text,
+        raw_sha256,
     }
 }
 
@@ -942,5 +1095,134 @@ mod tests {
         });
         let mode_texts: Vec<&str> = mode_only.lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(mode_texts, vec!["old mode 100644", "new mode 100755"]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn load_preview_uses_single_protected_read_for_crlf_bom_symlinks_and_truncation() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::write(outside.path().join("secret.txt"), "OUTSIDE_SECRET\r\n").unwrap();
+        fs::write(
+            dir.path().join("crlf.rs"),
+            b"pub fn crlf() {}\r\n// end\r\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("bom.rs"),
+            "\u{feff}pub const BOM: u8 = 7;\n".as_bytes(),
+        )
+        .unwrap();
+        fs::write(dir.path().join("empty.txt"), b"").unwrap();
+        fs::write(dir.path().join("binary.dat"), b"head\x00tail").unwrap();
+        fs::write(dir.path().join("bad_utf8.dat"), b"\xff\xfe\xfd").unwrap();
+
+        let mut trunc_bytes = vec![b'a'; DEFAULT_MAX_BYTES - 1];
+        // Split a 2-byte UTF-8 sequence (`é` = `0xC3 0xA9`) across the 256 KiB cut boundary!
+        trunc_bytes.extend_from_slice(&[0xC3, 0xA9, b'\n']);
+        fs::write(dir.path().join("trunc_utf8.txt"), &trunc_bytes).unwrap();
+
+        let worker = LensWorker::new(dir.path().to_path_buf());
+
+        // 1. CRLF regular file preserves exact `\r\n` bytes and SHA-256 while splitting display lines.
+        let WorkspaceViewerUpdate::FilePreview { preview: crlf, .. } =
+            worker.load_preview(10, "crlf.rs")
+        else {
+            panic!("expected CRLF FilePreview");
+        };
+        assert_eq!(crlf.lines, vec!["pub fn crlf() {}", "// end"]);
+        assert!(!crlf.highlights.is_empty());
+        assert_eq!(
+            crlf.raw_text.as_deref(),
+            Some("pub fn crlf() {}\r\n// end\r\n")
+        );
+        assert_eq!(
+            crlf.raw_sha256,
+            Some(latte_engine::sha256_hex(b"pub fn crlf() {}\r\n// end\r\n"))
+        );
+
+        // 2. UTF-8 BOM regular file strips BOM from display lines while keeping exact BOM in raw_text/raw_sha256.
+        let WorkspaceViewerUpdate::FilePreview { preview: bom, .. } =
+            worker.load_preview(11, "bom.rs")
+        else {
+            panic!("expected BOM FilePreview");
+        };
+        assert_eq!(bom.lines, vec!["pub const BOM: u8 = 7;"]);
+        assert_eq!(
+            bom.raw_text.as_deref(),
+            Some("\u{feff}pub const BOM: u8 = 7;\n")
+        );
+        assert_eq!(
+            bom.raw_sha256,
+            Some(latte_engine::sha256_hex(
+                "\u{feff}pub const BOM: u8 = 7;\n".as_bytes()
+            ))
+        );
+
+        // 3. Empty file returns `Some("")` + empty SHA-256 without creating scratch highlight files.
+        let WorkspaceViewerUpdate::FilePreview { preview: empty, .. } =
+            worker.load_preview(12, "empty.txt")
+        else {
+            panic!("expected empty FilePreview");
+        };
+        assert!(empty.lines.is_empty());
+        assert_eq!(empty.raw_text.as_deref(), Some(""));
+        assert_eq!(empty.raw_sha256, Some(latte_engine::sha256_hex(b"")));
+
+        // 4. Binary (NUL) and malformed UTF-8 files decline cleanly with `raw_text = None`.
+        for (req_id, bad) in [(13, "binary.dat"), (14, "bad_utf8.dat")] {
+            let WorkspaceViewerUpdate::FilePreview { preview: bin_p, .. } =
+                worker.load_preview(req_id, bad)
+            else {
+                panic!("expected unsupported FilePreview for {bad}");
+            };
+            assert!(bin_p.unsupported_reason.is_some());
+            assert!(bin_p.raw_text.is_none());
+            assert!(bin_p.raw_sha256.is_none());
+        }
+
+        // 5. Byte-truncated UTF-8 boundary cut marks `truncated = true` and suppresses `raw_text`/`raw_sha256`.
+        let WorkspaceViewerUpdate::FilePreview { preview: trunc, .. } =
+            worker.load_preview(15, "trunc_utf8.txt")
+        else {
+            panic!("expected truncated FilePreview");
+        };
+        assert!(trunc.truncated);
+        assert!(trunc.unsupported_reason.is_none());
+        assert!(trunc.raw_text.is_none());
+        assert!(trunc.raw_sha256.is_none());
+
+        // 6. Symlinks and symlinked parent directories never expose target raw_text or raw_sha256!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(
+                outside.path().join("secret.txt"),
+                dir.path().join("escape_link.txt"),
+            )
+            .unwrap();
+            symlink(dir.path().join("crlf.rs"), dir.path().join("in_link.rs")).unwrap();
+            symlink(outside.path(), dir.path().join("linked_dir")).unwrap();
+
+            for (req_id, link_path) in [
+                (16, "escape_link.txt"),
+                (17, "in_link.rs"),
+                (18, "linked_dir/secret.txt"),
+            ] {
+                let WorkspaceViewerUpdate::FilePreview { preview: lp, .. } =
+                    worker.load_preview(req_id, link_path)
+                else {
+                    panic!("expected FilePreview for {link_path}");
+                };
+                assert!(
+                    lp.raw_text.is_none() && lp.raw_sha256.is_none(),
+                    "symlink path {link_path} must never populate raw_text/raw_sha256: {lp:?}"
+                );
+                assert!(
+                    !lp.lines.iter().any(|l| l.contains("OUTSIDE_SECRET")),
+                    "symlink path {link_path} must never read target contents: {lp:?}"
+                );
+            }
+        }
     }
 }

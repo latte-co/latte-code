@@ -7222,6 +7222,14 @@ fn normalize_synthetic_diff_rel_path(raw: &str) -> String {
 struct PriorFileContent {
     lines: Vec<String>,
     exact_text: Option<String>,
+    exact_sha256: Option<String>,
+    exact_bytes: Option<u64>,
+}
+
+impl PriorFileContent {
+    fn has_exact_identity(&self) -> bool {
+        self.exact_sha256.is_some() || self.exact_text.is_some()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -7261,7 +7269,7 @@ fn inspect_prior_file_in_transcript(
         HashMap::new();
     let mut call_queues: HashMap<(Option<TurnId>, String), VecDeque<TranscriptCallRecord>> =
         HashMap::new();
-    let mut current: Option<String> = None;
+    let mut current: Option<PriorFileContent> = None;
     let mut last_mutation_seq: Option<u64> = None;
 
     for entry in &session.transcript.entries {
@@ -7414,7 +7422,21 @@ fn inspect_prior_file_in_transcript(
                             && let Some(text) =
                                 out.get("content").and_then(serde_json::Value::as_str)
                         {
-                            current = Some(text.to_owned());
+                            let exact_sha256 = out
+                                .get("sha256")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned);
+                            let exact_bytes = out.get("size").and_then(serde_json::Value::as_u64);
+                            let exact_text = ((exact_sha256.is_none() && exact_bytes.is_none())
+                                || (exact_bytes == Some(text.len() as u64)
+                                    && !text.contains("[REDACTED]")))
+                            .then(|| text.to_owned());
+                            current = Some(PriorFileContent {
+                                lines: text.lines().map(str::to_owned).collect(),
+                                exact_text,
+                                exact_sha256,
+                                exact_bytes,
+                            });
                         }
                     }
                     "write_file" => {
@@ -7423,11 +7445,32 @@ fn inspect_prior_file_in_transcript(
                             .input
                             .get("content")
                             .and_then(serde_json::Value::as_str)
-                            .map(str::to_owned);
+                            .map(|text| {
+                                let exact_sha256 = record
+                                    .input
+                                    .get("content_sha256")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned);
+                                let exact_bytes = record
+                                    .input
+                                    .get("content_bytes")
+                                    .and_then(serde_json::Value::as_u64);
+                                let exact_text = ((exact_sha256.is_none()
+                                    && exact_bytes.is_none())
+                                    || (exact_bytes == Some(text.len() as u64)
+                                        && !text.contains("[REDACTED]")))
+                                .then(|| text.to_owned());
+                                PriorFileContent {
+                                    lines: text.lines().map(str::to_owned).collect(),
+                                    exact_text,
+                                    exact_sha256,
+                                    exact_bytes,
+                                }
+                            });
                     }
                     "edit_file" => {
                         last_mutation_seq = Some(entry.sequence);
-                        let Some(prev) = current.as_mut() else {
+                        let Some(prev) = current.as_ref() else {
                             continue;
                         };
                         let before = record
@@ -7454,7 +7497,11 @@ fn inspect_prior_file_in_transcript(
                             current = None;
                             continue;
                         }
-                        let exact_count = prev.match_indices(before).count();
+                        let reconstructed = prev
+                            .exact_text
+                            .clone()
+                            .unwrap_or_else(|| prev.lines.join("\n"));
+                        let exact_count = reconstructed.match_indices(before).count();
                         let count = if replace_all {
                             exact_count
                         } else {
@@ -7465,7 +7512,7 @@ fn inspect_prior_file_in_transcript(
                             continue;
                         }
                         let removed = count.saturating_mul(before.len());
-                        let next_len = prev
+                        let next_len = reconstructed
                             .len()
                             .saturating_sub(removed)
                             .checked_add(count.saturating_mul(after.len()));
@@ -7475,11 +7522,17 @@ fn inspect_prior_file_in_transcript(
                             current = None;
                             continue;
                         }
-                        *prev = if replace_all {
-                            prev.replace(before, after)
+                        let updated = if replace_all {
+                            reconstructed.replace(before, after)
                         } else {
-                            prev.replacen(before, after, 1)
+                            reconstructed.replacen(before, after, 1)
                         };
+                        current = Some(PriorFileContent {
+                            lines: updated.lines().map(str::to_owned).collect(),
+                            exact_text: None,
+                            exact_sha256: None,
+                            exact_bytes: None,
+                        });
                     }
                     _ => {}
                 }
@@ -7488,10 +7541,7 @@ fn inspect_prior_file_in_transcript(
         }
     }
     TranscriptPriorState {
-        content: current.map(|text| PriorFileContent {
-            lines: text.lines().map(str::to_owned).collect(),
-            exact_text: Some(text),
-        }),
+        content: current,
         last_mutation_seq,
     }
 }
@@ -7565,16 +7615,52 @@ fn pending_write_overwrite_needing_preview(model: &SessionUiModel) -> Option<Str
     if !is_overwrite {
         return None;
     }
-    let already_have_preview = model
-        .viewer
-        .active_preview
+    let already_have_preview = model.viewer.active_preview.as_ref().is_some_and(|p| {
+        normalize_synthetic_diff_rel_path(&p.path) == norm
+            && (p.truncated
+                || p.unsupported_reason.is_some()
+                || p.raw_sha256.is_some()
+                || p.raw_text.is_some())
+    }) && model
+        .preview_is_fresh_after_mutation(session.session_id, prior.last_mutation_seq);
+    let have_certified_prior = prior
+        .content
         .as_ref()
-        .is_some_and(|p| normalize_synthetic_diff_rel_path(&p.path) == norm)
-        && model.preview_is_fresh_after_mutation(session.session_id, prior.last_mutation_seq);
-    if already_have_preview || prior.content.is_some() {
+        .is_some_and(PriorFileContent::has_exact_identity);
+    if already_have_preview || have_certified_prior {
         return None;
     }
     Some(norm)
+}
+
+fn classify_zero_line_diff_overwrite(
+    prior: &PriorFileContent,
+    content: &str,
+    prop_sha: Option<&str>,
+    prop_bytes: Option<u64>,
+) -> Option<bool> {
+    if let (Some(prior_sha), Some(p_sha)) = (prior.exact_sha256.as_deref(), prop_sha) {
+        let len_matches = prior
+            .exact_bytes
+            .zip(prop_bytes)
+            .is_none_or(|(a, b)| a == b);
+        return Some(prior_sha == p_sha && len_matches);
+    }
+    if let (Some(prior_len), Some(p_len)) = (prior.exact_bytes, prop_bytes)
+        && prior_len != p_len
+    {
+        return Some(false);
+    }
+    let content_is_exact = match prop_bytes {
+        Some(p_len) => p_len == content.len() as u64 && !content.contains("[REDACTED]"),
+        None => prop_sha.is_none(),
+    };
+    if let Some(raw) = prior.exact_text.as_deref()
+        && content_is_exact
+    {
+        return Some(raw == content);
+    }
+    None
 }
 
 #[allow(clippy::too_many_lines)]
@@ -7646,6 +7732,8 @@ fn pending_permission_synthetic_diff(model: &SessionUiModel) -> Option<ViewerFil
                 .map(|preview| PriorFileContent {
                     lines: preview.lines.clone(),
                     exact_text: preview.raw_text.clone(),
+                    exact_sha256: preview.raw_sha256.clone(),
+                    exact_bytes: preview.raw_text.as_ref().map(|s| s.len() as u64),
                 })
                 .or(prior.content);
             let is_overwrite = input
@@ -7675,7 +7763,7 @@ fn pending_permission_synthetic_diff(model: &SessionUiModel) -> Option<ViewerFil
                     });
                 }
             } else if let Some(prior) = old_content {
-                let old_rows = prior.lines;
+                let old_rows = &prior.lines;
                 let mut prefix = 0usize;
                 while prefix < old_rows.len()
                     && prefix < new_rows.len()
@@ -7696,18 +7784,23 @@ fn pending_permission_synthetic_diff(model: &SessionUiModel) -> Option<ViewerFil
                 deleted = old_mid_end.saturating_sub(prefix);
                 added = new_mid_end.saturating_sub(prefix);
                 if deleted == 0 && added == 0 {
-                    let byte_identical = match prior.exact_text.as_deref() {
-                        Some(raw) => raw == content,
+                    let prop_sha = input
+                        .get("content_sha256")
+                        .and_then(serde_json::Value::as_str);
+                    let prop_bytes = input
+                        .get("content_bytes")
+                        .and_then(serde_json::Value::as_u64);
+                    let banner = match classify_zero_line_diff_overwrite(
+                        &prior, content, prop_sha, prop_bytes,
+                    ) {
+                        Some(true) => "── No line changes (identical content overwrite) ──",
+                        Some(false) => "── Line endings or trailing newline changed ──",
                         None => {
-                            (content.is_empty() || !old_rows.is_empty()) && !content.contains('\r')
+                            "── No visible line-text changes (exact line endings unavailable) ──"
                         }
                     };
                     lines.push(ViewerDiffLine {
-                        text: if byte_identical {
-                            "── No line changes (identical content overwrite) ──".into()
-                        } else {
-                            "── Line endings or trailing newline changed ──".into()
-                        },
+                        text: banner.into(),
                         kind: ViewerDiffLineKind::Metadata,
                         old_line: None,
                         new_line: None,
@@ -20022,6 +20115,7 @@ mod tests {
                     show_line_numbers: true,
                     unsupported_reason: None,
                     raw_text: None,
+                    raw_sha256: None,
                 },
             })),
         );
@@ -20555,6 +20649,7 @@ mod tests {
                     show_line_numbers: true,
                     unsupported_reason: None,
                     raw_text: None,
+                    raw_sha256: None,
                 },
             })),
         );
@@ -22439,6 +22534,7 @@ mod tests {
                     show_line_numbers: true,
                     unsupported_reason: None,
                     raw_text: None,
+                    raw_sha256: None,
                 },
             })),
         );
@@ -22605,6 +22701,7 @@ mod tests {
                     show_line_numbers: true,
                     unsupported_reason: None,
                     raw_text: Some("STALE_DISK\n".into()),
+                    raw_sha256: None,
                 },
             })),
         );
@@ -22657,5 +22754,331 @@ mod tests {
             "newer write_file transcript result must supersede stale active_preview: {:?}",
             post_write_diff.lines
         );
+
+        // 5. Redacted `\r`-stripped `EffectView` payloads (`LF -> CRLF`, `CRLF -> LF`, `CRLF == CRLF`)
+        //    and uncertified `raw_text: None` previews must NEVER misreport changes as identical!
+        let sha_lf = "sha256-lf-4-bytes";
+        let sha_crlf = "sha256-crlf-6-bytes";
+        let crlf_req = dup_model.begin_viewer_preview();
+        let _ = reduce(
+            &mut dup_model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::FilePreview {
+                request_id: crlf_req,
+                preview: crate::widgets::ViewerFilePreview {
+                    path: "crlf.txt".into(),
+                    lines: vec!["a".into(), "b".into()],
+                    highlights: Vec::new(),
+                    truncated: false,
+                    show_line_numbers: true,
+                    unsupported_reason: None,
+                    raw_text: Some("a\nb\n".into()),
+                    raw_sha256: Some(sha_lf.into()),
+                },
+            })),
+        );
+        let mut crlf_snap = dup_model.sessions[0].clone();
+        crlf_snap.pending = Some(SessionPendingRequest::Permission {
+            request_id: "eff-lf-to-crlf".into(),
+            turn_id,
+            expected_turn_revision: 5,
+            description: "Convert crlf.txt to CRLF".into(),
+        });
+        // Note: `redact_session_value` strips `\r`, so `content` arrives as `"a\nb\n"`, while
+        // `content_bytes` is `6` and `content_sha256` is `sha_crlf`!
+        crlf_snap.transcript.entries.push(transcript_entry(
+            &ids,
+            8,
+            Some(turn_id),
+            TranscriptKind::ToolCall,
+            "Write crlf.txt with CRLF",
+            Some(serde_json::json!({
+                "descriptor": {
+                    "effect_id": "eff-lf-to-crlf",
+                    "tool_call_id": "tc-crlf",
+                    "name": "write_file",
+                    "input": {
+                        "path": "crlf.txt",
+                        "content": "a\nb\n",
+                        "content_bytes": 6,
+                        "content_sha256": sha_crlf,
+                        "create_intent": false
+                    }
+                }
+            })),
+        ));
+        let _ = reduce(&mut dup_model, SessionUiInput::Snapshot(vec![crlf_snap]));
+        let lf_to_crlf_diff = pending_permission_synthetic_diff(&dup_model).expect("lf->crlf diff");
+        assert!(
+            lf_to_crlf_diff
+                .lines
+                .iter()
+                .any(|l| l.text.contains("Line endings or trailing newline changed")),
+            "LF -> CRLF with redacted transcript payload must show line-ending change: {:?}",
+            lf_to_crlf_diff.lines
+        );
+
+        // Byte-identical CRLF -> CRLF (`sha_crlf == sha_crlf`, `6 == 6`) still reports identical!
+        let same_crlf_req = dup_model.begin_viewer_preview();
+        let _ = reduce(
+            &mut dup_model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::FilePreview {
+                request_id: same_crlf_req,
+                preview: crate::widgets::ViewerFilePreview {
+                    path: "crlf.txt".into(),
+                    lines: vec!["a".into(), "b".into()],
+                    highlights: Vec::new(),
+                    truncated: false,
+                    show_line_numbers: true,
+                    unsupported_reason: None,
+                    raw_text: Some("a\r\nb\r\n".into()),
+                    raw_sha256: Some(sha_crlf.into()),
+                },
+            })),
+        );
+        let same_crlf_diff =
+            pending_permission_synthetic_diff(&dup_model).expect("crlf==crlf diff");
+        assert!(
+            same_crlf_diff
+                .lines
+                .iter()
+                .any(|l| l.text.contains("identical content overwrite")),
+            "byte-identical CRLF overwrite must report identical: {:?}",
+            same_crlf_diff.lines
+        );
+
+        // Uncertified preview (`raw_text: None, raw_sha256: None`) must NEVER claim identical!
+        let uncert_req = dup_model.begin_viewer_preview();
+        let _ = reduce(
+            &mut dup_model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::FilePreview {
+                request_id: uncert_req,
+                preview: crate::widgets::ViewerFilePreview {
+                    path: "crlf.txt".into(),
+                    lines: vec!["a".into(), "b".into()],
+                    highlights: Vec::new(),
+                    truncated: false,
+                    show_line_numbers: true,
+                    unsupported_reason: None,
+                    raw_text: None,
+                    raw_sha256: None,
+                },
+            })),
+        );
+        let uncert_diff = pending_permission_synthetic_diff(&dup_model).expect("uncert diff");
+        assert!(
+            !uncert_diff
+                .lines
+                .iter()
+                .any(|l| l.text.contains("identical content overwrite")),
+            "uncertified preview must never claim identical content overwrite: {:?}",
+            uncert_diff.lines
+        );
+        assert_eq!(
+            pending_write_overwrite_needing_preview(&dup_model).as_deref(),
+            Some("crlf.txt")
+        );
+
+        // 6. Cover `TranscriptKind::Assistant` `tool_calls` queue + `edit_file` reconstruction
+        //    in `inspect_prior_file_in_transcript`, multiline Down-arrow cursor navigation, and
+        //    reader breadcrumb `prev`/`next`/`segmented` mouse hitboxes!
+        let asst_snap = SessionSnapshot {
+            pending: Some(SessionPendingRequest::Permission {
+                request_id: "eff-post-edit".into(),
+                turn_id,
+                expected_turn_revision: 6,
+                description: "Overwrite edit_target.txt".into(),
+            }),
+            transcript: TranscriptPage {
+                entries: vec![
+                    transcript_entry(
+                        &ids,
+                        1,
+                        Some(turn_id),
+                        TranscriptKind::Assistant,
+                        "Reading and editing edit_target.txt",
+                        Some(serde_json::json!({
+                            "tool_calls": [
+                                {
+                                    "id": "asst-r1",
+                                    "name": "Read",
+                                    "input": { "file_path": "edit_target.txt" }
+                                },
+                                {
+                                    "id": "asst-e1",
+                                    "name": "Edit",
+                                    "input": {
+                                        "file_path": "edit_target.txt",
+                                        "old_string": "ALPHA",
+                                        "new_string": "OMEGA",
+                                        "replace_all": true
+                                    }
+                                }
+                            ]
+                        })),
+                    ),
+                    transcript_entry(
+                        &ids,
+                        2,
+                        Some(turn_id),
+                        TranscriptKind::ToolResult,
+                        "read ok",
+                        Some(serde_json::json!({
+                            "tool_call_id": "asst-r1",
+                            "output": {
+                                "content": "ALPHA_1\nALPHA_2\nKEEP_3\n",
+                                "start_line": 1,
+                                "end_line": 3,
+                                "total_lines": 3,
+                                "has_more": false
+                            }
+                        })),
+                    ),
+                    transcript_entry(
+                        &ids,
+                        3,
+                        Some(turn_id),
+                        TranscriptKind::ToolResult,
+                        "edit ok",
+                        Some(serde_json::json!({
+                            "tool_call_id": "asst-e1",
+                            "output": { "applied": 2 }
+                        })),
+                    ),
+                    transcript_entry(
+                        &ids,
+                        4,
+                        Some(turn_id),
+                        TranscriptKind::ToolCall,
+                        "Overwrite edit_target.txt",
+                        Some(serde_json::json!({
+                            "descriptor": {
+                                "effect_id": "eff-post-edit",
+                                "tool_call_id": "tc-post-edit",
+                                "name": "write_file",
+                                "input": {
+                                    "path": "edit_target.txt",
+                                    "content": "OMEGA_1\nREPLACED_2\nKEEP_3\n",
+                                    "create_intent": false
+                                }
+                            }
+                        })),
+                    ),
+                ],
+                next_after: Some(4),
+                has_more: false,
+            },
+            ..dup_model.sessions[0].clone()
+        };
+        let mut asst_model = SessionUiModel::default();
+        let _ = reduce(&mut asst_model, SessionUiInput::Snapshot(vec![asst_snap]));
+        let asst_diff = pending_permission_synthetic_diff(&asst_model).expect("post-edit diff");
+        assert!(asst_diff.lines.iter().any(|l| l.text == "-OMEGA_2"));
+        assert!(asst_diff.lines.iter().any(|l| l.text == "+REPLACED_2"));
+
+        // Multiline composer Up/Down cursor navigation across lines.
+        let multi = "first_line\nsecond_line\nthird";
+        let mut tail = multi.len() - 4; // col 4 on line 1
+        assert!(move_cursor_vertical(multi, &mut tail, 1));
+        assert!(move_cursor_vertical(multi, &mut tail, -1));
+
+        // Reader breadcrumb mouse clicks on `prev` (`‹`), `next` (`›`), and `segmented` (`Diff`/`File`).
+        let mut crumb_model = SessionUiModel::default();
+        let refresh_req = crumb_model.viewer.begin_refresh();
+        let _ = reduce(
+            &mut crumb_model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::Snapshot {
+                request_id: refresh_req,
+                tree: vec![
+                    crate::widgets::ViewerTreeEntry {
+                        path: "a.rs".into(),
+                        name: "a.rs".into(),
+                        depth: 0,
+                        is_dir: false,
+                        is_expanded: false,
+                        status: Some(ViewerGitStatus::Modified),
+                    },
+                    crate::widgets::ViewerTreeEntry {
+                        path: "b.rs".into(),
+                        name: "b.rs".into(),
+                        depth: 0,
+                        is_dir: false,
+                        is_expanded: false,
+                        status: Some(ViewerGitStatus::Modified),
+                    },
+                ],
+                tree_truncated: false,
+                is_git_repo: true,
+                branch: Some("main".into()),
+                git_changes: vec![
+                    crate::widgets::ViewerGitChange {
+                        path: "a.rs".into(),
+                        original_path: None,
+                        status: ViewerGitStatus::Modified,
+                        diff_stat: None,
+                    },
+                    crate::widgets::ViewerGitChange {
+                        path: "b.rs".into(),
+                        original_path: None,
+                        status: ViewerGitStatus::Modified,
+                        diff_stat: None,
+                    },
+                ],
+                git_error: None,
+            })),
+        );
+        let _ = reduce(&mut crumb_model, SessionUiInput::Resize(140, 32));
+        let _ = open_file_in_diff(&mut crumb_model, "a.rs".into());
+        let c_layout = viewport_layout(
+            Rect::new(0, 0, 140, 32),
+            visual_state(&crumb_model),
+            &crumb_model,
+        );
+        let left_click = |column: u16, row: u16| {
+            SessionUiInput::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let reader_ref = crumb_model.viewer_reader.clone().expect("reader");
+        let hits = right_reader_breadcrumb_hitboxes(&crumb_model, &reader_ref, c_layout.right_pane);
+        if let Some(next_r) = hits.next {
+            let next_acts = reduce(
+                &mut crumb_model,
+                left_click(next_r.x, c_layout.right_pane.y),
+            );
+            assert!(!next_acts.is_empty());
+        }
+        let reader_ref2 = crumb_model.viewer_reader.clone().expect("reader2");
+        let hits2 =
+            right_reader_breadcrumb_hitboxes(&crumb_model, &reader_ref2, c_layout.right_pane);
+        if let Some(prev_r) = hits2.prev {
+            let prev_acts = reduce(
+                &mut crumb_model,
+                left_click(prev_r.x, c_layout.right_pane.y),
+            );
+            assert!(!prev_acts.is_empty());
+        }
+        if hits2.segmented.items.len() >= 2 {
+            let file_seg = hits2.segmented.items[1];
+            let seg_acts = reduce(
+                &mut crumb_model,
+                left_click(file_seg.x, c_layout.right_pane.y),
+            );
+            assert!(matches!(
+                seg_acts.as_slice(),
+                [SessionUiAction::ViewerLoadPreview { .. }]
+            ));
+            let diff_seg = hits2.segmented.items[0];
+            let seg_acts_back = reduce(
+                &mut crumb_model,
+                left_click(diff_seg.x, c_layout.right_pane.y),
+            );
+            assert!(matches!(
+                seg_acts_back.as_slice(),
+                [SessionUiAction::ViewerLoadDiff { .. }]
+            ));
+        }
     }
 }

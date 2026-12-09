@@ -3330,6 +3330,11 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
     ]);
     let old_notes = format!("{}\n", old_lines.join("\n"));
     std::fs::write(scenario.root().join("notes.txt"), &old_notes).unwrap();
+    std::fs::write(
+        scenario.root().join("crlf_only.txt"),
+        "CRLF_ROW_1\nCRLF_ROW_2\n",
+    )
+    .unwrap();
     assert!(
         std::process::Command::new("git")
             .args(["add", "run.sh", "notes.txt"])
@@ -3421,6 +3426,19 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
             &serde_json::json!({
                 "path": "cold_overwrite.txt",
                 "content": "COLD_HEADER\nCOLD_NEW_BODY"
+            }),
+        ),
+        ProviderReply::tool_call(
+            "r-crlf-partial",
+            "read_file",
+            &serde_json::json!({ "path": "crlf_only.txt", "limit": 1 }),
+        ),
+        ProviderReply::tool_call(
+            "w-cold-crlf",
+            "write_file",
+            &serde_json::json!({
+                "path": "crlf_only.txt",
+                "content": "CRLF_ROW_1\r\nCRLF_ROW_2\r\n"
             }),
         ),
         ProviderReply::tool_call(
@@ -3576,6 +3594,17 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
     assert!(
         pty.wait_for_screen(Duration::from_secs(8), |screen| {
             screen.contains("Permission required")
+                && screen.contains("crlf_only.txt")
+                && screen.contains("Line endings or trailing newline changed")
+                && !screen.contains("identical content overwrite")
+        }),
+        "LF -> CRLF overwrite falsely claimed identical content overwrite:\n{}",
+        pty.screen().frame_dump()
+    );
+    pty.write(b"y");
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(8), |screen| {
+            screen.contains("Permission required")
                 && screen.contains("-OLD_LINE_01")
                 && screen.contains("Alt+←/→ pan")
         }),
@@ -3645,6 +3674,10 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
         }),
         "Turn 1 overwrite did not finish:\n{}",
         pty.screen().frame_dump()
+    );
+    assert_eq!(
+        std::fs::read(scenario.root().join("crlf_only.txt")).unwrap(),
+        b"CRLF_ROW_1\r\nCRLF_ROW_2\r\n"
     );
 
     // 3b. Exercise right-pane wheel scroll, Check `LogReader` ANSI/OSC sanitization, keyboard nav (`Ctrl+]`),

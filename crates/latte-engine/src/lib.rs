@@ -37,13 +37,19 @@ pub use storage::{
 pub use storage::{legacy_create_command_digest, legacy_follow_up_command_digest};
 use tokio::sync::Semaphore;
 use tokio::sync::broadcast;
+/// Returns the lowercase hexadecimal SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 fn manifest_map_digest(
     manifest: &std::collections::BTreeMap<String, String>,
 ) -> Result<String, StorageError> {
-    use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(manifest)
         .map_err(|error| StorageError::InvalidData(error.to_string()))?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    Ok(sha256_hex(&bytes))
 }
 
 fn workspace_catalog_identity(
@@ -397,11 +403,21 @@ impl EffectView {
         let redacted_id = latte_core::redact_session_text(authority.effect_id.as_str());
         let effect_id =
             latte_core::EffectId::new(redacted_id).unwrap_or_else(|_| authority.effect_id.clone());
+        let mut input = latte_core::redact_session_value(authority.input.clone());
+        if authority.name == "write_file"
+            && let Some(raw_content) = authority.input.get("content").and_then(Value::as_str)
+            && let Some(obj) = input.as_object_mut()
+        {
+            obj.entry("content_bytes")
+                .or_insert_with(|| Value::from(raw_content.len() as u64));
+            obj.entry("content_sha256")
+                .or_insert_with(|| Value::String(sha256_hex(raw_content.as_bytes())));
+        }
         Self {
             effect_id,
             tool_call_id: latte_core::redact_session_text(&authority.tool_call_id),
             name: latte_core::redact_session_text(&authority.name),
-            input: latte_core::redact_session_value(authority.input.clone()),
+            input,
             attempt: authority.attempt,
         }
     }
@@ -2513,7 +2529,6 @@ impl EngineHandle {
     /// turns diff against the lazy pre-process baseline.
     pub fn session_turn_changed_files(&self, turn_id: TurnId) -> Result<Vec<String>, StorageError> {
         const MAX_LAZY_POST_ENTRIES: usize = 16_384;
-        const MAX_METADATA_POST_ENTRIES: usize = 100_000;
         let (baseline_state, file_mutations, mutating_process_ran) =
             self.storage.session_turn_mutation_summary(turn_id)?;
         let mut changed = BTreeSet::new();
@@ -2526,9 +2541,9 @@ impl EngineHandle {
         }
         let current = match baseline_state {
             storage::TurnBaselineState::Skipped => {
-                if self.requires_verification() && mutating_process_ran {
+                if mutating_process_ran {
                     return Err(StorageError::InvalidData(
-                        "incomplete turn baseline prevents verifying process mutations".into(),
+                        "incomplete turn baseline prevents computing process mutations".into(),
                     ));
                 }
                 return Ok(changed.into_iter().collect());
@@ -2536,31 +2551,24 @@ impl EngineHandle {
             storage::TurnBaselineState::Uncaptured if !mutating_process_ran => {
                 return Ok(changed.into_iter().collect());
             }
-            storage::TurnBaselineState::CapturedMetadata => {
-                let Some(manifest) = self
-                    .tools
-                    .workspace_metadata_manifest_bounded(Some(MAX_METADATA_POST_ENTRIES))
-                    .ok()
-                    .flatten()
-                else {
-                    return Ok(changed.into_iter().collect());
-                };
-                manifest
-            }
+            storage::TurnBaselineState::CapturedMetadata => self
+                .tools
+                .workspace_metadata_manifest()
+                .map_err(|error| StorageError::InvalidData(error.to_string()))?,
             storage::TurnBaselineState::Captured | storage::TurnBaselineState::Uncaptured => {
                 if self.requires_verification() {
                     self.workspace_manifest()
                         .map_err(|error| StorageError::InvalidData(error.to_string()))?
-                } else {
-                    let Some(manifest) = self
-                        .tools
-                        .workspace_manifest_bounded(Some(MAX_LAZY_POST_ENTRIES))
-                        .ok()
-                        .flatten()
-                    else {
-                        return Ok(changed.into_iter().collect());
-                    };
+                } else if let Some(manifest) = self
+                    .tools
+                    .workspace_manifest_bounded(Some(MAX_LAZY_POST_ENTRIES))
+                    .map_err(|error| StorageError::InvalidData(error.to_string()))?
+                {
                     manifest
+                } else {
+                    self.tools
+                        .workspace_manifest_lenient()
+                        .map_err(|error| StorageError::InvalidData(error.to_string()))?
                 }
             }
         };
@@ -2572,28 +2580,25 @@ impl EngineHandle {
 
     fn capture_lazy_turn_baseline(&self, turn_id: TurnId) -> Result<(), StorageError> {
         const MAX_LAZY_BASELINE_ENTRIES: usize = 4_096;
-        const MAX_METADATA_BASELINE_ENTRIES: usize = 50_000;
         if self.requires_verification() {
             let manifest = self
                 .workspace_manifest()
                 .map_err(|error| StorageError::InvalidData(error.to_string()))?;
             return self.storage.store_lazy_turn_baseline(turn_id, &manifest);
         }
-        if let Ok(Some(manifest)) = self
+        if let Some(manifest) = self
             .tools
             .workspace_manifest_bounded(Some(MAX_LAZY_BASELINE_ENTRIES))
+            .map_err(|error| StorageError::InvalidData(error.to_string()))?
         {
             return self.storage.store_lazy_turn_baseline(turn_id, &manifest);
         }
-        if let Ok(Some(manifest)) = self
+        let manifest = self
             .tools
-            .workspace_metadata_manifest_bounded(Some(MAX_METADATA_BASELINE_ENTRIES))
-        {
-            return self
-                .storage
-                .store_lazy_turn_baseline_with_mode(turn_id, &manifest, 3);
-        }
-        self.storage.mark_turn_baseline_skipped(turn_id)
+            .workspace_metadata_manifest()
+            .map_err(|error| StorageError::InvalidData(error.to_string()))?;
+        self.storage
+            .store_lazy_turn_baseline_with_mode(turn_id, &manifest, 3)
     }
     /// Persists the actual configured verification result under the linked
     /// child's current fenced revision/effect epoch.  This is deliberately
@@ -9941,47 +9946,59 @@ mod tool_effect_tests {
             .unwrap()
             .snapshot;
         let proc_eff: latte_core::EffectId = "eff-large-proc".parse().unwrap();
-        let SessionEffectPrepareOutcome::Prepared(prep_proc) = large_engine
-            .prepare_or_reject_session_effect(
-                SessionEffectRequest {
-                    session_id: large_session,
-                    turn_id: large_turn,
-                    expected_session_revision: large_running.session_revision,
-                    expected_turn_revision: large_running.turns[0].turn_revision,
-                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                    source_key: "large:prep-proc".into(),
-                    authority: EffectAuthority {
-                        effect_id: proc_eff.clone(),
-                        tool_call_id: "call-large-proc".into(),
-                        name: "process".into(),
-                        input: json!({ "shell": "echo mutate > shell_out.txt" }),
-                        attempt: 1,
-                    },
-                },
-                &large_lease,
-                3,
-            )
-            .unwrap()
-        else {
-            panic!("expected Prepared process in FullAuto");
+        let proc_req = SessionEffectRequest {
+            session_id: large_session,
+            turn_id: large_turn,
+            expected_session_revision: large_running.session_revision,
+            expected_turn_revision: large_running.turns[0].turn_revision,
+            command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+            source_key: "large:prep-proc".into(),
+            authority: EffectAuthority {
+                effect_id: proc_eff.clone(),
+                tool_call_id: "call-large-proc".into(),
+                name: "process".into(),
+                input: json!({ "shell": "echo mutate > shell_out.txt" }),
+                attempt: 1,
+            },
         };
-        let _started_proc = large_engine
-            .start_session_effect(
-                SessionEffectStartRequest {
-                    session_id: large_session,
-                    turn_id: large_turn,
-                    expected_session_revision: prep_proc.snapshot.session_revision,
-                    expected_turn_revision: prep_proc.snapshot.turns[0].turn_revision,
-                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
-                    source_key: "large:start-proc".into(),
-                    effect_id: proc_eff,
-                },
-                prep_proc.operation_digest,
-                &large_lease,
-                4,
-            )
-            .unwrap();
-        // `start_session_effect` triggered `capture_lazy_turn_baseline` on the 4,200-file workspace!
+        #[cfg(unix)]
+        {
+            let SessionEffectPrepareOutcome::Prepared(prep_proc) = large_engine
+                .prepare_or_reject_session_effect(proc_req, &large_lease, 3)
+                .unwrap()
+            else {
+                panic!("expected Prepared process in FullAuto on Unix");
+            };
+            let _started_proc = large_engine
+                .start_session_effect(
+                    SessionEffectStartRequest {
+                        session_id: large_session,
+                        turn_id: large_turn,
+                        expected_session_revision: prep_proc.snapshot.session_revision,
+                        expected_turn_revision: prep_proc.snapshot.turns[0].turn_revision,
+                        command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                        source_key: "large:start-proc".into(),
+                        effect_id: proc_eff,
+                    },
+                    prep_proc.operation_digest,
+                    &large_lease,
+                    4,
+                )
+                .unwrap();
+        }
+        #[cfg(windows)]
+        {
+            assert!(
+                matches!(
+                    large_engine
+                        .prepare_or_reject_session_effect(proc_req, &large_lease, 3)
+                        .unwrap(),
+                    SessionEffectPrepareOutcome::Rejected(_)
+                ),
+                "Windows process execution must remain fail-closed before Prepared"
+            );
+            large_engine.capture_lazy_turn_baseline(large_turn).unwrap();
+        }
         std::fs::write(
             large_dir.path().join("pkg_00/f_005.txt"),
             "mutated_by_shell\n",
@@ -9994,6 +10011,116 @@ mod tool_effect_tests {
             vec!["pkg_00/f_005.txt".to_owned(), "shell_out.txt".to_owned()],
             "large unverified workspace (>4,096 files) must not return an empty changed-file list"
         );
+
+        // 3. `EffectView::from_authority` preserves exact pre-redaction `content_bytes` and
+        //    `content_sha256` for `write_file` even when `redact_session_value` strips `\r`!
+        let crlf_auth = EffectAuthority {
+            effect_id: "eff-crlf-view".parse().unwrap(),
+            tool_call_id: "call-crlf-view".into(),
+            name: "write_file".into(),
+            input: json!({
+                "path": "crlf.txt",
+                "content": "alpha\r\nbeta\r\n"
+            }),
+            attempt: 1,
+        };
+        let crlf_view = EffectView::from_authority(&crlf_auth);
+        assert_eq!(crlf_view.input["content"], json!("alpha\nbeta\n"));
+        assert_eq!(crlf_view.input["content_bytes"], json!(13));
+        assert_eq!(
+            crlf_view.input["content_sha256"],
+            json!(sha256_hex(b"alpha\r\nbeta\r\n"))
+        );
+
+        // 4. `TurnBaselineState::Skipped` with a mutating `process` fails closed even in an
+        //    unverified repository instead of fabricating an empty `files_changed` handoff!
+        #[cfg(unix)]
+        {
+            let skip_session = SessionId::from_uuid(ids.next_uuid_v7());
+            let skip_turn = TurnId::from_uuid(ids.next_uuid_v7());
+            let skip_lease = large_engine
+                .acquire_session_lease(skip_session, 10, 60_000)
+                .unwrap();
+            let skip_init = large_engine
+                .create_session_v2(
+                    skip_session,
+                    skip_turn,
+                    test_session_binding(),
+                    "skipped baseline fail-closed check",
+                    10,
+                )
+                .unwrap();
+            let skip_running = large_engine
+                .commit_session_turn_update(
+                    SessionCommitRequest {
+                        session_id: skip_session,
+                        turn_id: skip_turn,
+                        expected_session_revision: skip_init.session_revision,
+                        expected_turn_revision: skip_init.turns[0].turn_revision,
+                        command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                        request_id: None,
+                        effect_id: None,
+                        update: CommitSessionTurnUpdate::Start {
+                            source_key: "skip:start".into(),
+                        },
+                    },
+                    &skip_lease,
+                    11,
+                )
+                .unwrap()
+                .snapshot;
+            large_engine
+                .storage
+                .mark_turn_baseline_skipped(skip_turn)
+                .unwrap();
+            let skip_eff: latte_core::EffectId = "eff-skip-proc".parse().unwrap();
+            let SessionEffectPrepareOutcome::Prepared(skip_prep) = large_engine
+                .prepare_or_reject_session_effect(
+                    SessionEffectRequest {
+                        session_id: skip_session,
+                        turn_id: skip_turn,
+                        expected_session_revision: skip_running.session_revision,
+                        expected_turn_revision: skip_running.turns[0].turn_revision,
+                        command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                        source_key: "skip:prep-proc".into(),
+                        authority: EffectAuthority {
+                            effect_id: skip_eff.clone(),
+                            tool_call_id: "call-skip-proc".into(),
+                            name: "process".into(),
+                            input: json!({ "shell": "echo x > y.txt" }),
+                            attempt: 1,
+                        },
+                    },
+                    &skip_lease,
+                    12,
+                )
+                .unwrap()
+            else {
+                panic!("expected Prepared process on Unix");
+            };
+            let _ = large_engine
+                .start_session_effect(
+                    SessionEffectStartRequest {
+                        session_id: skip_session,
+                        turn_id: skip_turn,
+                        expected_session_revision: skip_prep.snapshot.session_revision,
+                        expected_turn_revision: skip_prep.snapshot.turns[0].turn_revision,
+                        command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                        source_key: "skip:start-proc".into(),
+                        effect_id: skip_eff,
+                    },
+                    skip_prep.operation_digest,
+                    &skip_lease,
+                    13,
+                )
+                .unwrap();
+            assert!(
+                large_engine.session_turn_changed_files(skip_turn).is_err(),
+                "Skipped baseline after mutating process must fail closed instead of returning empty changed list"
+            );
+            large_engine.release_lease(&skip_lease).unwrap();
+        }
+
         large_engine.release_lease(&large_lease).unwrap();
     }
 }

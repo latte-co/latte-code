@@ -3141,6 +3141,74 @@ impl SessionRuntimeService {
         expected_session_revision: u64,
         expected_turn_revision: u64,
     ) -> Result<SessionSnapshot, SessionRuntimeError> {
+        let (snapshot, turn_id, turn_revision) = self.validate_cancel_fence(
+            session_id,
+            expected_session_revision,
+            expected_turn_revision,
+        )?;
+        if let Some(signalled) = self.try_signal_active_cancellation(session_id) {
+            return signalled;
+        }
+        let lease = self.acquire_parked(session_id)?;
+        self.commit_parked_cancel(
+            session_id,
+            turn_id,
+            snapshot.session_revision,
+            turn_revision,
+            lease,
+        )
+    }
+
+    /// Async counterpart to [`Self::cancel_durable`] for Tokio server handlers.
+    /// Yields back to the Tokio executor with `tokio::time::sleep` while a
+    /// `Running` turn settles between steps or a parked turn unwinds its lease,
+    /// so single-worker runtimes never starve the task registering its
+    /// `ActiveCancellationGuard`.
+    pub async fn cancel_durable_async(
+        &self,
+        session_id: SessionId,
+        expected_session_revision: u64,
+        expected_turn_revision: u64,
+    ) -> Result<SessionSnapshot, SessionRuntimeError> {
+        let (mut current_snapshot, turn_id, mut current_turn_revision) = self
+            .validate_cancel_fence(
+                session_id,
+                expected_session_revision,
+                expected_turn_revision,
+            )?;
+        let settle_deadline = Instant::now() + Duration::from_millis(Self::PARKED_LEASE_SETTLE_MS);
+        loop {
+            if let Some(signalled) = self.try_signal_active_cancellation(session_id) {
+                return signalled;
+            }
+            if current_snapshot.lifecycle != SessionLifecycle::Running
+                || Instant::now() >= settle_deadline
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(RESIDUE_SETTLE_INTERVAL_MS)).await;
+            current_snapshot = self.load_full(session_id)?;
+            if current_snapshot.active_turn_id != Some(turn_id) {
+                return Err(SessionRuntimeError::InvalidState);
+            }
+            current_turn_revision = active_turn_revision(&current_snapshot)?;
+        }
+        let lease = self.acquire_parked_async(session_id).await?;
+        self.commit_parked_cancel(
+            session_id,
+            turn_id,
+            current_snapshot.session_revision,
+            current_turn_revision,
+            lease,
+        )
+    }
+
+    fn validate_cancel_fence(
+        &self,
+        session_id: SessionId,
+        expected_session_revision: u64,
+        expected_turn_revision: u64,
+    ) -> Result<(SessionSnapshot, TurnId, u64), SessionRuntimeError> {
         let snapshot = self.load_full(session_id)?;
         let turn_id = snapshot
             .active_turn_id
@@ -3151,61 +3219,44 @@ impl SessionRuntimeService {
             .find(|turn| turn.turn_id == turn_id)
             .ok_or(SessionRuntimeError::InvalidState)?
             .turn_revision;
-        // Fence the caller's expectation against the authoritative snapshot
-        // before signalling or committing any cancellation.
         if snapshot.session_revision != expected_session_revision
             || turn_revision != expected_turn_revision
         {
             return Err(SessionRuntimeError::InvalidState);
         }
-        // Hold the active-map lock across the fence recheck and signal so no
-        // concurrent state advance can slip between validation and
-        // cancellation. If the turn is durably `Running` during a brief
-        // inter-step transition (before the next effect/provider guard
-        // registers), poll up to the bounded settle budget instead of failing
-        // with `EngineUnavailable`.
-        let mut current_snapshot = snapshot;
-        let mut current_turn_revision = turn_revision;
-        let settle_deadline = Instant::now() + Duration::from_millis(Self::PARKED_LEASE_SETTLE_MS);
-        loop {
-            {
-                let active = self.active.lock().expect("active mutex poisoned");
-                if let Some(token) = active.get(&session_id) {
-                    token.cancel();
-                    drop(active);
-                    return self.load_full(session_id);
-                }
-            }
-            if current_snapshot.lifecycle != SessionLifecycle::Running
-                || Instant::now() >= settle_deadline
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(RESIDUE_SETTLE_INTERVAL_MS));
-            current_snapshot = self.load_full(session_id)?;
-            if current_snapshot.active_turn_id != Some(turn_id) {
-                return Err(SessionRuntimeError::InvalidState);
-            }
-            current_turn_revision = active_turn_revision(&current_snapshot)?;
-        }
-        let lease = self.acquire_parked(session_id)?;
+        Ok((snapshot, turn_id, turn_revision))
+    }
+
+    fn try_signal_active_cancellation(
+        &self,
+        session_id: SessionId,
+    ) -> Option<Result<SessionSnapshot, SessionRuntimeError>> {
+        let active = self.active.lock().expect("active mutex poisoned");
+        let token = active.get(&session_id)?.clone();
+        token.cancel();
+        drop(active);
+        Some(self.load_full(session_id))
+    }
+
+    fn commit_parked_cancel(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        session_revision: u64,
+        turn_revision: u64,
+        lease: SessionLeaseGuard,
+    ) -> Result<SessionSnapshot, SessionRuntimeError> {
         let snapshot = self.commit(
             session_id,
             turn_id,
-            current_snapshot.session_revision,
-            current_turn_revision,
+            session_revision,
+            turn_revision,
             CommitSessionTurnUpdate::Interrupt {
                 source_key: format!("{turn_id}:cancel"),
                 reconciliation_effect_id: None,
             },
             &lease,
         )?;
-        // The cancelled turn can no longer execute prompts queued while it
-        // was parked or running — and this path bypasses drain, so the
-        // intake is taken out here with the same durable audit trace the
-        // terminal drain leaves (issue #22). The interrupt commit released
-        // the cancellation lease, so drop its inert guard first and let the
-        // audit acquire a fresh lease of its own.
         drop(lease);
         Ok(self.audit_terminal_discard(&snapshot, {
             let mut mailboxes = self.mailboxes.lock().expect("mailbox mutex poisoned");
@@ -11859,7 +11910,7 @@ mod tests {
         assert!(matches!(err, SessionRuntimeError::InvalidState));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn cancel_durable_signals_token_registered_during_running_transition() {
         let root = tempfile::tempdir().unwrap();
         let engine = EngineBuilder::new()
@@ -11876,28 +11927,32 @@ mod tests {
             .acquire_session_lease(session_id, now_ms(), 60_000)
             .unwrap();
         let active_clone = Arc::clone(&service.active);
-        let reg_thread = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(15));
+        // Spawn on the SAME single-worker Tokio runtime: if `cancel_durable_async`
+        // blocked the worker thread with `std::thread::sleep`, this task could never
+        // run to register its `ActiveCancellationGuard`.
+        let reg_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
             let (_guard, token) =
                 ActiveCancellationGuard::register(&active_clone, session_id, None);
             let deadline = Instant::now() + Duration::from_secs(2);
             while !token.is_cancelled() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
             assert!(
                 token.is_cancelled(),
-                "expected cancel_durable to cancel token"
+                "expected cancel_durable_async to yield and cancel token on single-worker runtime"
             );
         });
         let cancelled = service
-            .cancel_durable(
+            .cancel_durable_async(
                 session_id,
                 running.session_revision,
                 test_turn_revision(&running),
             )
+            .await
             .unwrap();
         assert_eq!(cancelled.session_id, session_id);
-        reg_thread.join().unwrap();
+        reg_task.await.unwrap();
     }
 
     #[tokio::test]

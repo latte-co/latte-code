@@ -452,7 +452,13 @@ impl ToolRegistry {
     }
     pub(crate) fn workspace_manifest(&self) -> Result<BTreeMap<String, String>, ToolError> {
         const FULL_STREAM_HASH_CAP_BYTES: u64 = 16 * 1024 * 1024;
-        self.workspace_manifest_scan(None, true, FULL_STREAM_HASH_CAP_BYTES)?
+        self.workspace_manifest_scan(None, true, FULL_STREAM_HASH_CAP_BYTES, false)?
+            .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))
+    }
+
+    pub(crate) fn workspace_manifest_lenient(&self) -> Result<BTreeMap<String, String>, ToolError> {
+        const FULL_STREAM_HASH_CAP_BYTES: u64 = 16 * 1024 * 1024;
+        self.workspace_manifest_scan(None, false, FULL_STREAM_HASH_CAP_BYTES, false)?
             .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))
     }
 
@@ -461,15 +467,14 @@ impl ToolRegistry {
         max_entries: Option<usize>,
     ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
         const FULL_STREAM_HASH_CAP_BYTES: u64 = 16 * 1024 * 1024;
-        self.workspace_manifest_scan(max_entries, false, FULL_STREAM_HASH_CAP_BYTES)
+        self.workspace_manifest_scan(max_entries, false, FULL_STREAM_HASH_CAP_BYTES, false)
     }
 
-    pub(crate) fn workspace_metadata_manifest_bounded(
+    pub(crate) fn workspace_metadata_manifest(
         &self,
-        max_entries: Option<usize>,
-    ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
-        const SMALL_FILE_HASH_CAP_BYTES: u64 = 4 * 1024;
-        self.workspace_manifest_scan(max_entries, false, SMALL_FILE_HASH_CAP_BYTES)
+    ) -> Result<BTreeMap<String, String>, ToolError> {
+        self.workspace_manifest_scan(None, false, 0, true)?
+            .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete metadata manifest")))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -478,6 +483,7 @@ impl ToolRegistry {
         max_entries: Option<usize>,
         fail_on_unreadable: bool,
         stream_hash_cap_bytes: u64,
+        metadata_only: bool,
     ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
         let mut result = BTreeMap::new();
         for entry in WalkBuilder::new(self.workspace.root())
@@ -621,14 +627,15 @@ impl ToolRegistry {
             if max_entries.is_some_and(|limit| result.len() >= limit) {
                 return Ok(None);
             }
-            let file_hash = if before.len() > stream_hash_cap_bytes {
+            let file_hash = if metadata_only || before.len() > stream_hash_cap_bytes {
                 let modified_ns = before_modified
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_err(std::io::Error::other)?
                     .as_nanos();
+                let tag = if metadata_only { "meta" } else { "oversized" };
                 format!(
                     "{:x}",
-                    Sha256::digest(format!("oversized:{}:{modified_ns}", before.len()).as_bytes())
+                    Sha256::digest(format!("{tag}:{}:{modified_ns}", before.len()).as_bytes())
                 )
             } else {
                 let mut file = match fs::File::open(entry.path()) {
