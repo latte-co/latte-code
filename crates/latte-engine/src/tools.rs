@@ -451,7 +451,8 @@ impl ToolRegistry {
         }
     }
     pub(crate) fn workspace_manifest(&self) -> Result<BTreeMap<String, String>, ToolError> {
-        self.workspace_manifest_scan(None, true)?
+        const FULL_STREAM_HASH_CAP_BYTES: u64 = 16 * 1024 * 1024;
+        self.workspace_manifest_scan(None, true, FULL_STREAM_HASH_CAP_BYTES)?
             .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))
     }
 
@@ -459,7 +460,16 @@ impl ToolRegistry {
         &self,
         max_entries: Option<usize>,
     ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
-        self.workspace_manifest_scan(max_entries, false)
+        const FULL_STREAM_HASH_CAP_BYTES: u64 = 16 * 1024 * 1024;
+        self.workspace_manifest_scan(max_entries, false, FULL_STREAM_HASH_CAP_BYTES)
+    }
+
+    pub(crate) fn workspace_metadata_manifest_bounded(
+        &self,
+        max_entries: Option<usize>,
+    ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
+        const SMALL_FILE_HASH_CAP_BYTES: u64 = 4 * 1024;
+        self.workspace_manifest_scan(max_entries, false, SMALL_FILE_HASH_CAP_BYTES)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -467,8 +477,8 @@ impl ToolRegistry {
         &self,
         max_entries: Option<usize>,
         fail_on_unreadable: bool,
+        stream_hash_cap_bytes: u64,
     ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
-        const STREAM_HASH_CAP_BYTES: u64 = 16 * 1024 * 1024;
         let mut result = BTreeMap::new();
         for entry in WalkBuilder::new(self.workspace.root())
             .hidden(false)
@@ -611,7 +621,7 @@ impl ToolRegistry {
             if max_entries.is_some_and(|limit| result.len() >= limit) {
                 return Ok(None);
             }
-            let file_hash = if before.len() > STREAM_HASH_CAP_BYTES {
+            let file_hash = if before.len() > stream_hash_cap_bytes {
                 let modified_ns = before_modified
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_err(std::io::Error::other)?
@@ -1527,11 +1537,49 @@ fn split_line_spans(text: &str) -> Vec<LineSpan<'_>> {
     spans
 }
 
-fn adapt_line_endings(after: &str, use_crlf: bool) -> String {
+fn max_edit_bytes_usize() -> usize {
+    usize::try_from(crate::workspace::MAX_READ_FILE_BYTES).unwrap_or(usize::MAX)
+}
+
+fn checked_edited_len(
+    base_len: usize,
+    removed_bytes: usize,
+    added_bytes: usize,
+) -> Result<usize, ToolError> {
+    let final_len = base_len
+        .checked_sub(removed_bytes)
+        .and_then(|rem| rem.checked_add(added_bytes))
+        .ok_or_else(|| {
+            ToolError::Input("edited file size exceeds 16 MiB edit_file limit".into())
+        })?;
+    if u64::try_from(final_len).unwrap_or(u64::MAX) > crate::workspace::MAX_READ_FILE_BYTES {
+        return Err(ToolError::Input(format!(
+            "edited file size ({final_len} bytes) exceeds 16 MiB edit_file limit"
+        )));
+    }
+    Ok(final_len)
+}
+
+fn adapt_line_endings(after: &str, use_crlf: bool) -> Result<String, ToolError> {
     if use_crlf && !after.contains("\r\n") && after.contains('\n') {
-        after.replace('\n', "\r\n")
+        let extra = after.bytes().filter(|b| *b == b'\n').count();
+        let target_len = after.len().checked_add(extra).ok_or_else(|| {
+            ToolError::Input("edited file size exceeds 16 MiB edit_file limit".into())
+        })?;
+        if target_len > max_edit_bytes_usize() {
+            return Err(ToolError::Input(format!(
+                "edited file size ({target_len} bytes) exceeds 16 MiB edit_file limit"
+            )));
+        }
+        Ok(after.replace('\n', "\r\n"))
     } else {
-        after.to_owned()
+        if after.len() > max_edit_bytes_usize() {
+            return Err(ToolError::Input(format!(
+                "edited file size ({} bytes) exceeds 16 MiB edit_file limit",
+                after.len()
+            )));
+        }
+        Ok(after.to_owned())
     }
 }
 
@@ -1571,7 +1619,7 @@ fn min_space_indent<'a>(lines: impl Iterator<Item = &'a str>) -> Option<(usize, 
     (non_empty > 0).then_some((min_indent, non_empty))
 }
 
-fn shift_space_indent(text: &str, delta: isize, use_crlf: bool) -> String {
+fn shift_space_indent(text: &str, delta: isize, use_crlf: bool) -> Result<String, ToolError> {
     let newline = if use_crlf { "\r\n" } else { "\n" };
     let trailing_newline = text.ends_with('\n');
     let raw_lines: Vec<&str> = text
@@ -1583,26 +1631,61 @@ fn shift_space_indent(text: &str, delta: isize, use_crlf: bool) -> String {
     } else {
         &raw_lines[..]
     };
-    let mut shifted = Vec::with_capacity(slice.len());
+    let cap = max_edit_bytes_usize();
+    let mut total_len = if trailing_newline { newline.len() } else { 0 };
+    if slice.len() > 1 {
+        total_len = total_len
+            .checked_add((slice.len() - 1).saturating_mul(newline.len()))
+            .ok_or_else(|| {
+                ToolError::Input("edited file size exceeds 16 MiB edit_file limit".into())
+            })?;
+    }
     for line in slice {
         if line.trim().is_empty() {
-            shifted.push(String::new());
+            continue;
+        }
+        let line_len = if delta >= 0 {
+            line.len()
+                .checked_add(delta.unsigned_abs())
+                .ok_or_else(|| {
+                    ToolError::Input("edited file size exceeds 16 MiB edit_file limit".into())
+                })?
+        } else {
+            let leading = line.bytes().take_while(|b| *b == b' ').count();
+            line.len() - leading.min(delta.unsigned_abs())
+        };
+        total_len = total_len.checked_add(line_len).ok_or_else(|| {
+            ToolError::Input("edited file size exceeds 16 MiB edit_file limit".into())
+        })?;
+        if total_len > cap {
+            return Err(ToolError::Input(format!(
+                "edited file size ({total_len} bytes) exceeds 16 MiB edit_file limit"
+            )));
+        }
+    }
+    let mut joined = String::with_capacity(total_len);
+    for (idx, line) in slice.iter().enumerate() {
+        if idx > 0 {
+            joined.push_str(newline);
+        }
+        if line.trim().is_empty() {
             continue;
         }
         if delta >= 0 {
-            let pad = " ".repeat(delta.unsigned_abs());
-            shifted.push(format!("{pad}{line}"));
+            for _ in 0..delta.unsigned_abs() {
+                joined.push(' ');
+            }
+            joined.push_str(line);
         } else {
             let drop_spaces = delta.unsigned_abs();
             let leading = line.bytes().take_while(|b| *b == b' ').count();
-            shifted.push(line[leading.min(drop_spaces)..].to_owned());
+            joined.push_str(&line[leading.min(drop_spaces)..]);
         }
     }
-    let mut joined = shifted.join(newline);
     if trailing_newline {
         joined.push_str(newline);
     }
-    joined
+    Ok(joined)
 }
 
 #[derive(Clone, Copy)]
@@ -1629,14 +1712,21 @@ fn apply_edit_span(
 ) -> Result<String, ToolError> {
     let exact_count = content.match_indices(before).count();
     if exact_count == 1 {
+        let _ = checked_edited_len(content.len(), before.len(), after.len())?;
         return Ok(content.replacen(before, after, 1));
     }
     if exact_count > 1 {
-        return if replace_all {
-            Ok(content.replace(before, after))
-        } else {
-            Err(ToolError::MatchCount(exact_count))
-        };
+        if !replace_all {
+            return Err(ToolError::MatchCount(exact_count));
+        }
+        let removed = exact_count.checked_mul(before.len()).ok_or_else(|| {
+            ToolError::Input("edited file size exceeds 16 MiB edit_file limit".into())
+        })?;
+        let added = exact_count.checked_mul(after.len()).ok_or_else(|| {
+            ToolError::Input("edited file size exceeds 16 MiB edit_file limit".into())
+        })?;
+        let _ = checked_edited_len(content.len(), removed, added)?;
+        return Ok(content.replace(before, after));
     }
 
     let use_crlf = content.contains("\r\n");
@@ -1772,15 +1862,18 @@ fn apply_edit_span(
             .expect("checked non-empty candidates");
         let replacement: std::borrow::Cow<'_, str> = match kind {
             FuzzyReplacement::AdaptedAfter => {
-                std::borrow::Cow::Owned(adapt_line_endings(after, use_crlf))
+                std::borrow::Cow::Owned(adapt_line_endings(after, use_crlf)?)
             }
             FuzzyReplacement::RawAfter => std::borrow::Cow::Borrowed(after),
             FuzzyReplacement::Shifted { delta } => {
-                std::borrow::Cow::Owned(shift_space_indent(after, delta, use_crlf))
+                std::borrow::Cow::Owned(shift_space_indent(after, delta, use_crlf)?)
             }
         };
-        let mut out = content.to_owned();
-        out.replace_range(start..end, &replacement);
+        let final_len = checked_edited_len(content.len(), end - start, replacement.len())?;
+        let mut out = String::with_capacity(final_len);
+        out.push_str(&content[..start]);
+        out.push_str(&replacement);
+        out.push_str(&content[end..]);
         return Ok(out);
     }
 
@@ -1796,18 +1889,41 @@ fn apply_edit_span(
     {
         return Err(ToolError::MatchCount(candidates.len()));
     }
-    let mut adapted_after: Option<String> = None;
-    let mut out = content.to_owned();
-    for ((start, end), kind) in candidates.into_iter().rev() {
+    let needs_adapted = candidates
+        .values()
+        .any(|kind| matches!(kind, FuzzyReplacement::AdaptedAfter));
+    let adapted_after = if needs_adapted {
+        Some(adapt_line_endings(after, use_crlf)?)
+    } else {
+        None
+    };
+    let mut removed_total = 0usize;
+    let mut added_total = 0usize;
+    for ((start, end), kind) in &candidates {
+        removed_total = removed_total.saturating_add(end - start);
+        let repl_len = match kind {
+            FuzzyReplacement::AdaptedAfter => adapted_after.as_ref().map_or(0, String::len),
+            FuzzyReplacement::RawAfter => after.len(),
+            FuzzyReplacement::Shifted { .. } => unreachable!("stage 3 runs only when !replace_all"),
+        };
+        added_total = added_total.checked_add(repl_len).ok_or_else(|| {
+            ToolError::Input("edited file size exceeds 16 MiB edit_file limit".into())
+        })?;
+    }
+    let final_len = checked_edited_len(content.len(), removed_total, added_total)?;
+    let mut out = String::with_capacity(final_len);
+    let mut cursor = 0usize;
+    for ((start, end), kind) in candidates {
+        out.push_str(&content[cursor..start]);
         let replacement = match kind {
-            FuzzyReplacement::AdaptedAfter => adapted_after
-                .get_or_insert_with(|| adapt_line_endings(after, use_crlf))
-                .as_str(),
+            FuzzyReplacement::AdaptedAfter => adapted_after.as_deref().unwrap_or(after),
             FuzzyReplacement::RawAfter => after,
             FuzzyReplacement::Shifted { .. } => unreachable!("stage 3 runs only when !replace_all"),
         };
-        out.replace_range(start..end, replacement);
+        out.push_str(replacement);
+        cursor = end;
     }
+    out.push_str(&content[cursor..]);
     Ok(out)
 }
 
@@ -2925,6 +3041,69 @@ mod tests {
                 .workspace_manifest_bounded(Some(8))
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn apply_edit_span_rejects_oversized_expansions_before_allocating() {
+        // 1. Exact `replace_all` with 60,000 matches * 1 MiB = ~60 GiB virtual expansion:
+        //    must fail via checked arithmetic in O(1) without attempting a 60 GiB allocation!
+        let many_matches = "a\n".repeat(60_000);
+        let one_mib = "X".repeat(1024 * 1024);
+        let exact_err = apply_edit_span(&many_matches, "a", &one_mib, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            exact_err.contains("exceeds 16 MiB edit_file limit"),
+            "{exact_err}"
+        );
+
+        // 2. Single exact replacement crossing 16 MiB:
+        let eight_mib = "B".repeat(9 * 1024 * 1024);
+        let base_single = format!("needle\n{eight_mib}");
+        let single_err = apply_edit_span(&base_single, "needle", &eight_mib, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            single_err.contains("exceeds 16 MiB edit_file limit"),
+            "{single_err}"
+        );
+
+        // 3. Fuzzy Stage 1 (CRLF line-ending adaptation) `replace_all` crossing 16 MiB before allocation:
+        let crlf_content = "target_line   \r\n".repeat(2_000);
+        let ten_kb_lf = "line_a\nline_b\n".repeat(750);
+        let fuzzy1_err = apply_edit_span(&crlf_content, "target_line\n", &ten_kb_lf, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            fuzzy1_err.contains("exceeds 16 MiB edit_file limit"),
+            "{fuzzy1_err}"
+        );
+
+        // 4. Fuzzy Stage 2 (curly-quote normalization) `replace_all` crossing 16 MiB before allocation:
+        let curly_content = "say \u{201C}hi\u{201D}\n".repeat(20_000);
+        let fuzzy2_err = apply_edit_span(&curly_content, "say \"hi\"", &one_mib, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            fuzzy2_err.contains("exceeds 16 MiB edit_file limit"),
+            "{fuzzy2_err}"
+        );
+
+        // 5. Fuzzy Stage 3 (uniform space-indentation shift) crossing 16 MiB before allocation:
+        let indented = "    fn demo() {\n        body();\n    }\n";
+        let sixteen_mib_lines = "x = 1;\n".repeat(2_500_000);
+        let fuzzy3_err = apply_edit_span(
+            indented,
+            "fn demo() {\n    body();\n}\n",
+            &sixteen_mib_lines,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            fuzzy3_err.contains("exceeds 16 MiB edit_file limit"),
+            "{fuzzy3_err}"
         );
     }
 }

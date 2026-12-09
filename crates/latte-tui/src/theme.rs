@@ -209,6 +209,7 @@ impl Theme {
     }
 
     /// Canonical Light `TrueColor` theme (`DESIGN.md` §1.1–1.3).
+    #[cfg(test)]
     #[must_use]
     pub const fn light_truecolor() -> Self {
         Self::new(Polarity::Light, ColorMode::TrueColor)

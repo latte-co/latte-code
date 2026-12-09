@@ -110,6 +110,7 @@ pub struct Kbd<'a> {
 }
 
 impl Kbd<'_> {
+    #[cfg(test)]
     #[must_use]
     pub fn spans(&self, theme: &Theme, bg: Color) -> Vec<Span<'static>> {
         vec![
@@ -306,6 +307,7 @@ pub enum StatusSignal<'a> {
 }
 
 impl StatusSignal<'_> {
+    #[cfg(test)]
     #[must_use]
     pub fn spans(&self, theme: &Theme, bg: Color) -> Vec<Span<'static>> {
         self.spans_animated(0, theme, bg)

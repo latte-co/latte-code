@@ -861,4 +861,259 @@ fn unix_process_cancel_interrupts_directly_and_unreadable_file_cannot_bypass_ver
             String::from_utf8_lossy(&ver_out.stdout)
         );
     }
+
+    // 3. Large unverified workspace (> 4,096 files): a mutating `process` turn must NOT hand off
+    //    an empty `files_changed` list (`CapturedMetadata` baseline captures up to 50,000 entries).
+    let large_scen = Scenario::new();
+    for bucket in 0..42_u32 {
+        let dir = large_scen.root().join(format!("mod_{bucket:02}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for idx in 0..100_u32 {
+            std::fs::write(dir.join(format!("item_{idx:03}.txt")), "seed\n").unwrap();
+        }
+    }
+    let large_provider = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "large-proc",
+            "process",
+            &serde_json::json!({
+                "shell": "printf 'mutated\\n' > mod_00/item_001.txt && printf 'new\\n' > large_shell_new.txt"
+            }),
+        ),
+        ProviderReply::completion("Completed shell mutation in >4,096-file unverified repo."),
+    ]);
+    std::fs::create_dir_all(large_scen.home().join(".latte")).unwrap();
+    std::fs::write(
+        large_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"main/mock",providers:{{main:{{type:"openai-chat",models:["mock"],endpoint:{:?},api_key:{{source:"env",name:"TEST_OPENAI_KEY"}},streaming:false}}}}}}"#,
+            large_provider.endpoint()
+        ),
+    )
+    .unwrap();
+    let large_out = large_scen.output(
+        &["--json", "run", "--auto", "mutate large unverified repo"],
+        |cmd| {
+            cmd.env("TEST_OPENAI_KEY", "large-secret");
+        },
+    );
+    assert!(
+        large_out.status.success(),
+        "large unverified run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&large_out.stdout),
+        String::from_utf8_lossy(&large_out.stderr)
+    );
+    let large_env: serde_json::Value = serde_json::from_slice(&large_out.stdout).unwrap();
+    let completion_entry = large_env["data"]["session"]["transcript"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "completion")
+        .expect("completion entry in large repo");
+    let files_changed: Vec<&str> = completion_entry["payload"]["handoff"]["files_changed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert_eq!(
+        files_changed,
+        vec!["large_shell_new.txt", "mod_00/item_001.txt"],
+        "large unverified repo (>4,096 files) handed off incomplete files_changed: {completion_entry}"
+    );
+    large_provider.assert_consumed();
+
+    // 4. Headerless durable SQLite idempotency replay, mismatch rejection, and queued-mailbox
+    //    cancel discard across `create_session`, `follow_up`, and `queue_follow_up`.
+    let dedup_scen = Scenario::new();
+    let dedup_provider = ScriptedProvider::start([
+        ProviderReply::completion("durable alpha ready"),
+        write_file_reply("ask-w-1"),
+    ]);
+    std::fs::create_dir_all(dedup_scen.home().join(".latte")).unwrap();
+    std::fs::write(
+        dedup_scen.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"main/mock",providers:{{main:{{type:"openai-chat",models:["mock"],endpoint:{:?},api_key:{{source:"env",name:"TEST_OPENAI_KEY"}},streaming:false}}}}}}"#,
+            dedup_provider.endpoint()
+        ),
+    )
+    .unwrap();
+    let server = ServerChild::start(&dedup_scen);
+    let (ws_status, ws_body) = server.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&serde_json::json!({ "path": dedup_scen.root() })),
+        &[],
+    );
+    assert!(matches!(ws_status, 200 | 201), "{ws_status}: {ws_body}");
+    let ws_id = ws_body["workspace_id"].as_str().unwrap();
+    let (_, bind_body) = server.request(
+        "GET",
+        &format!("/v1/workspaces/{ws_id}/bindings"),
+        None,
+        &[],
+    );
+    let binding = bind_body["bindings"][0]["binding"].clone();
+
+    let create_cid = "01900000-0000-7000-8000-000000000701";
+    let sid = "01900000-0000-7000-8000-000000000702";
+    let create_body = serde_json::json!({
+        "session_id": sid,
+        "command_id": create_cid,
+        "prompt": "durable alpha",
+        "binding": binding,
+    });
+    let (c1_status, c1_body) = server.request(
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/sessions"),
+        Some(&create_body),
+        &[("Idempotency-Key", create_cid)],
+    );
+    assert_eq!(c1_status, 202, "{c1_body}");
+    let ready_rev = {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let (_, snap) = server.request("GET", &format!("/v1/sessions/{sid}"), None, &[]);
+            if snap["snapshot"]["lifecycle"] == "ready" {
+                break snap["snapshot"]["revision"].as_u64().unwrap();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "session did not become ready: {snap}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    };
+
+    let follow_cid = "01900000-0000-7000-8000-000000000703";
+    let follow_body = serde_json::json!({
+        "command_id": follow_cid,
+        "expected_session_revision": ready_rev,
+        "prompt": "pause on input",
+    });
+    let (follow_init_code, follow_init_resp) = server.request(
+        "POST",
+        &format!("/v1/sessions/{sid}/follow-up"),
+        Some(&follow_body),
+        &[("Idempotency-Key", follow_cid)],
+    );
+    assert_eq!(follow_init_code, 202, "{follow_init_resp}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let (perm_rev, perm_turn_rev) = loop {
+        let (_, snap) = server.request("GET", &format!("/v1/sessions/{sid}"), None, &[]);
+        if snap["snapshot"]["lifecycle"] == "waiting_permission" {
+            break (
+                snap["snapshot"]["revision"].as_u64().unwrap(),
+                snap["snapshot"]["turns"][1]["turn_revision"]
+                    .as_u64()
+                    .unwrap(),
+            );
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "follow-up did not reach waiting_permission: {snap}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+
+    let queue_payload = serde_json::json!({
+        "queue_id": "q-portable-701",
+        "prompt": "queued behind input",
+    });
+    let (queue_init_code, queue_init_resp) = server.request(
+        "POST",
+        &format!("/v1/sessions/{sid}/queue"),
+        Some(&queue_payload),
+        &[],
+    );
+    assert_eq!(queue_init_code, 202, "{queue_init_resp}");
+    let (q_replay, q_replay_body) = server.request(
+        "POST",
+        &format!("/v1/sessions/{sid}/queue"),
+        Some(&queue_payload),
+        &[],
+    );
+    assert_eq!(q_replay, 202, "{q_replay_body}");
+    let (q_mismatch, q_mismatch_body) = server.request(
+        "POST",
+        &format!("/v1/sessions/{sid}/queue"),
+        Some(&serde_json::json!({
+            "queue_id": "q-portable-701",
+            "prompt": "tampered queued prompt",
+        })),
+        &[],
+    );
+    assert_eq!(q_mismatch, 422, "{q_mismatch_body}");
+
+    let (cancel_status, cancel_body) = server.request(
+        "POST",
+        &format!("/v1/sessions/{sid}/cancel"),
+        Some(&serde_json::json!({
+            "expected_session_revision": perm_rev,
+            "expected_turn_revision": perm_turn_rev,
+        })),
+        &[],
+    );
+    assert_eq!(cancel_status, 200, "{cancel_body}");
+    let (discard_code, discard_resp) = server.request(
+        "GET",
+        &format!("/v1/sessions/{sid}/queue/q-portable-701"),
+        None,
+        &[],
+    );
+    assert_eq!(discard_code, 200, "{discard_resp}");
+    assert_eq!(discard_resp["status"], "discarded", "{discard_resp}");
+
+    // Restart the standalone server so its in-memory idempotency ledger is empty, forcing
+    // durable SQLite `session_command_dedup` mismatch (422) and exact replay (200) paths!
+    drop(server);
+    let server2 = ServerChild::start(&dedup_scen);
+    let (_, reopened_ws_resp) = server2.request(
+        "POST",
+        "/v1/workspaces",
+        Some(&serde_json::json!({ "path": dedup_scen.root() })),
+        &[],
+    );
+    let reopened_ws_id = reopened_ws_resp["workspace_id"].as_str().unwrap();
+    let (c_mismatch, c_mismatch_body) = server2.request(
+        "POST",
+        &format!("/v1/workspaces/{reopened_ws_id}/sessions"),
+        Some(&serde_json::json!({
+            "session_id": sid,
+            "command_id": create_cid,
+            "prompt": "tampered alpha",
+            "binding": binding,
+        })),
+        &[("Idempotency-Key", create_cid)],
+    );
+    assert_eq!(c_mismatch, 422, "{c_mismatch_body}");
+    let (c_replay, c_replay_body) = server2.request(
+        "POST",
+        &format!("/v1/workspaces/{reopened_ws_id}/sessions"),
+        Some(&create_body),
+        &[("Idempotency-Key", create_cid)],
+    );
+    assert_eq!(c_replay, 200, "{c_replay_body}");
+
+    let (f_mismatch, f_mismatch_body) = server2.request(
+        "POST",
+        &format!("/v1/sessions/{sid}/follow-up"),
+        Some(&serde_json::json!({
+            "command_id": follow_cid,
+            "expected_session_revision": ready_rev,
+            "prompt": "tampered follow-up",
+        })),
+        &[("Idempotency-Key", follow_cid)],
+    );
+    assert_eq!(f_mismatch, 422, "{f_mismatch_body}");
+    let (f_replay, f_replay_body) = server2.request(
+        "POST",
+        &format!("/v1/sessions/{sid}/follow-up"),
+        Some(&follow_body),
+        &[("Idempotency-Key", follow_cid)],
+    );
+    assert_eq!(f_replay, 200, "{f_replay_body}");
+    dedup_provider.assert_consumed();
 }

@@ -968,6 +968,7 @@ mod tests {
                     truncated: false,
                     show_line_numbers: true,
                     unsupported_reason: None,
+                    raw_text: None,
                 },
             },
         )));

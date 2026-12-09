@@ -1442,6 +1442,9 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                 ));
         }
     });
+    let in_flight_permissions: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashSet<(SessionId, String)>>,
+    > = std::sync::Arc::default();
     let result = latte_tui::session::run_with_feedback_and_progress(
         &mut projection,
         startup,
@@ -1682,6 +1685,15 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                     request_id,
                     allow,
                 } => {
+                    let in_flight_key = (session_id, request_id.clone());
+                    if !in_flight_permissions
+                        .lock()
+                        .expect("in-flight permissions lock")
+                        .insert(in_flight_key.clone())
+                    {
+                        return Ok(());
+                    }
+                    let in_flight = std::sync::Arc::clone(&in_flight_permissions);
                     let handle = server_handle.clone();
                     let feedback = feedback_tx.clone();
                     let required_change = perm_mode_enqueued
@@ -1728,6 +1740,10 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
                             }
                             Err(error) => Err(error.to_string()),
                         };
+                        in_flight
+                            .lock()
+                            .expect("in-flight permissions lock")
+                            .remove(&in_flight_key);
                         let _ = feedback.send(SessionUiFeedback::command(result));
                     });
                 }

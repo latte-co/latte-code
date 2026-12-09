@@ -337,6 +337,7 @@ pub(crate) struct VerificationRecord {
 pub(crate) enum TurnBaselineState {
     Uncaptured,
     Captured,
+    CapturedMetadata,
     Skipped,
 }
 
@@ -4551,6 +4552,8 @@ impl Storage {
             serde_json::from_str(&baseline_json).map_err(invalid_json)?;
         let baseline_state = if captured_raw < 0 {
             TurnBaselineState::Skipped
+        } else if captured_raw == 3 {
+            TurnBaselineState::CapturedMetadata
         } else if captured_raw > 0 || !baseline.is_empty() {
             TurnBaselineState::Captured
         } else {
@@ -4613,11 +4616,20 @@ impl Storage {
         turn_id: TurnId,
         manifest: &std::collections::BTreeMap<String, String>,
     ) -> Result<(), StorageError> {
+        self.store_lazy_turn_baseline_with_mode(turn_id, manifest, 1)
+    }
+
+    pub(crate) fn store_lazy_turn_baseline_with_mode(
+        &self,
+        turn_id: TurnId,
+        manifest: &std::collections::BTreeMap<String, String>,
+        captured_mode: i64,
+    ) -> Result<(), StorageError> {
         let encoded = serde_json::to_string(manifest).map_err(invalid_json)?;
         let conn = self.connection.lock().expect("storage mutex poisoned");
         conn.execute(
-            "UPDATE turn_baselines SET manifest_json=?1, captured=1 WHERE turn_id=?2 AND captured=0",
-            params![encoded, turn_id.to_string()],
+            "UPDATE turn_baselines SET manifest_json=?1, captured=?2 WHERE turn_id=?3 AND captured=0",
+            params![encoded, captured_mode, turn_id.to_string()],
         )?;
         Ok(())
     }

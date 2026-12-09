@@ -2913,6 +2913,8 @@ impl SessionRuntimeService {
         // same contract as provide_input.
         let mut runner = self.ensure_runner(session_id);
         let resumed = async {
+            let pre_active =
+                allow.then(|| ActiveCancellationGuard::register(&self.active, session_id, None));
             let resolved = self.engine.resolve_session_effect_permission(
                 session_id,
                 turn_id,
@@ -2969,7 +2971,9 @@ impl SessionRuntimeService {
                     )
                 })
                 .transpose()?;
-            let after_effect = self.execute_and_observe_effect(started, &lease).await?;
+            let after_effect = self
+                .execute_and_observe_effect(started, &lease, pre_active)
+                .await?;
             if after_effect.lifecycle != SessionLifecycle::Running {
                 return Ok(after_effect);
             }
@@ -3156,21 +3160,40 @@ impl SessionRuntimeService {
         }
         // Hold the active-map lock across the fence recheck and signal so no
         // concurrent state advance can slip between validation and
-        // cancellation.
-        {
-            let active = self.active.lock().expect("active mutex poisoned");
-            if let Some(token) = active.get(&session_id) {
-                token.cancel();
-                drop(active);
-                return self.load_full(session_id);
+        // cancellation. If the turn is durably `Running` during a brief
+        // inter-step transition (before the next effect/provider guard
+        // registers), poll up to the bounded settle budget instead of failing
+        // with `EngineUnavailable`.
+        let mut current_snapshot = snapshot;
+        let mut current_turn_revision = turn_revision;
+        let settle_deadline = Instant::now() + Duration::from_millis(Self::PARKED_LEASE_SETTLE_MS);
+        loop {
+            {
+                let active = self.active.lock().expect("active mutex poisoned");
+                if let Some(token) = active.get(&session_id) {
+                    token.cancel();
+                    drop(active);
+                    return self.load_full(session_id);
+                }
             }
+            if current_snapshot.lifecycle != SessionLifecycle::Running
+                || Instant::now() >= settle_deadline
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(RESIDUE_SETTLE_INTERVAL_MS));
+            current_snapshot = self.load_full(session_id)?;
+            if current_snapshot.active_turn_id != Some(turn_id) {
+                return Err(SessionRuntimeError::InvalidState);
+            }
+            current_turn_revision = active_turn_revision(&current_snapshot)?;
         }
         let lease = self.acquire_parked(session_id)?;
         let snapshot = self.commit(
             session_id,
             turn_id,
-            snapshot.session_revision,
-            turn_revision,
+            current_snapshot.session_revision,
+            current_turn_revision,
             CommitSessionTurnUpdate::Interrupt {
                 source_key: format!("{turn_id}:cancel"),
                 reconciliation_effect_id: None,
@@ -4853,6 +4876,7 @@ impl SessionRuntimeService {
         if prepared.policy == latte_engine::SessionEffectPolicy::Ask {
             return Ok(prepared.snapshot);
         }
+        let pre_active = ActiveCancellationGuard::register(&self.active, snapshot.session_id, None);
         let started = self.engine.start_session_effect(
             session_effect_start_request(
                 &prepared.snapshot,
@@ -4864,7 +4888,9 @@ impl SessionRuntimeService {
             now_ms(),
         )?;
         let view = started.view.clone();
-        let observed = self.execute_and_observe_effect(started, lease).await?;
+        let observed = self
+            .execute_and_observe_effect(started, lease, Some(pre_active))
+            .await?;
         if observed.lifecycle != SessionLifecycle::Running {
             return Ok(observed);
         }
@@ -5099,6 +5125,8 @@ impl SessionRuntimeService {
             if prepared.policy == latte_engine::SessionEffectPolicy::Ask {
                 return Ok(ToolBatchOutcome::Parked(current));
             }
+            let pre_active =
+                ActiveCancellationGuard::register(&self.active, current.session_id, None);
             let started = self.engine.start_session_effect(
                 session_effect_start_request(
                     &current,
@@ -5115,7 +5143,9 @@ impl SessionRuntimeService {
                 lease,
                 now_ms(),
             )?;
-            current = self.execute_and_observe_effect(started, lease).await?;
+            current = self
+                .execute_and_observe_effect(started, lease, Some(pre_active))
+                .await?;
             if current.lifecycle != SessionLifecycle::Running {
                 return Ok(ToolBatchOutcome::Parked(current));
             }
@@ -5139,10 +5169,11 @@ impl SessionRuntimeService {
         &self,
         started: SessionEffectStarted,
         lease: &Lease,
+        pre_active: Option<(ActiveCancellationGuard, CancellationToken)>,
     ) -> Result<SessionSnapshot, SessionRuntimeError> {
         let session_id = started.snapshot.session_id;
-        let (active_guard, cancellation) =
-            ActiveCancellationGuard::register(&self.active, session_id, None);
+        let (active_guard, cancellation) = pre_active
+            .unwrap_or_else(|| ActiveCancellationGuard::register(&self.active, session_id, None));
         let execution = self
             .engine
             .execute_started_session_effect(&started, lease, &cancellation);
@@ -11826,6 +11857,47 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, SessionRuntimeError::InvalidState));
+    }
+
+    #[tokio::test]
+    async fn cancel_durable_signals_token_registered_during_running_transition() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(root.path())
+            .build()
+            .unwrap();
+        let service = Arc::new(scripted_service(root.path(), engine.clone(), vec![]));
+        let session_id = SessionId::from_uuid(Uuid::now_v7());
+        let turn_id = new_turn_id();
+        let running = engine
+            .create_session_v2(session_id, turn_id, binding(), "initial", 1)
+            .unwrap();
+        let _held = engine
+            .acquire_session_lease(session_id, now_ms(), 60_000)
+            .unwrap();
+        let active_clone = Arc::clone(&service.active);
+        let reg_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let (_guard, token) =
+                ActiveCancellationGuard::register(&active_clone, session_id, None);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !token.is_cancelled() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                token.is_cancelled(),
+                "expected cancel_durable to cancel token"
+            );
+        });
+        let cancelled = service
+            .cancel_durable(
+                session_id,
+                running.session_revision,
+                test_turn_revision(&running),
+            )
+            .unwrap();
+        assert_eq!(cancelled.session_id, session_id);
+        reg_thread.join().unwrap();
     }
 
     #[tokio::test]

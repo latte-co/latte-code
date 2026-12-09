@@ -178,6 +178,7 @@ impl Segmented<'_> {
         (spans, hits)
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn render(&self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) -> SegmentedHitboxes {
         if area.width == 0 || area.height == 0 {

@@ -484,6 +484,7 @@ mod tests {
                 truncated: true,
                 show_line_numbers: true,
                 unsupported_reason: None,
+                raw_text: None,
             };
             let empty_preview = ViewerFilePreview {
                 path: "empty.rs".into(),
@@ -492,6 +493,7 @@ mod tests {
                 truncated: false,
                 show_line_numbers: true,
                 unsupported_reason: None,
+                raw_text: None,
             };
             let unsupported_preview = ViewerFilePreview {
                 path: "bin.dat".into(),
@@ -500,6 +502,7 @@ mod tests {
                 truncated: false,
                 show_line_numbers: false,
                 unsupported_reason: Some("Binary file cannot be previewed".into()),
+                raw_text: None,
             };
             let diff = ViewerFileDiff {
                 path: "src/lib.rs".into(),

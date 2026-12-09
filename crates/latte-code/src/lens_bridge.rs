@@ -41,6 +41,7 @@ const VIEWER_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// per-channel latest-request coalescing.
 #[derive(Clone, Debug)]
 pub struct LensWorker {
+    root: PathBuf,
     workspace: Arc<HeadlessWorkspace>,
     latest_refresh: Arc<AtomicU64>,
     latest_preview: Arc<AtomicU64>,
@@ -52,7 +53,8 @@ impl LensWorker {
     #[must_use]
     pub fn new(root: PathBuf) -> Self {
         Self {
-            workspace: Arc::new(HeadlessWorkspace::new(root)),
+            workspace: Arc::new(HeadlessWorkspace::new(root.clone())),
+            root,
             latest_refresh: Arc::new(AtomicU64::new(0)),
             latest_preview: Arc::new(AtomicU64::new(0)),
             latest_diff: Arc::new(AtomicU64::new(0)),
@@ -210,10 +212,23 @@ impl LensWorker {
     #[must_use]
     pub fn load_preview(&self, request_id: u64, path: &str) -> WorkspaceViewerUpdate {
         match self.workspace.load_preview(Path::new(path)) {
-            Ok(snap) => WorkspaceViewerUpdate::FilePreview {
-                request_id,
-                preview: map_preview(snap),
-            },
+            Ok(snap) => {
+                let raw_text = (!snap.truncated && snap.unsupported_reason.is_none())
+                    .then(|| {
+                        let target = self.root.join(&snap.path);
+                        std::fs::symlink_metadata(&target)
+                            .ok()
+                            .filter(|meta| {
+                                meta.file_type().is_file() && meta.len() <= 2 * 1024 * 1024
+                            })
+                            .and_then(|_| std::fs::read_to_string(&target).ok())
+                    })
+                    .flatten();
+                WorkspaceViewerUpdate::FilePreview {
+                    request_id,
+                    preview: map_preview(snap, raw_text),
+                }
+            }
             Err(error) => WorkspaceViewerUpdate::Error {
                 scope: ViewerErrorScope::Preview { request_id },
                 message: error.to_string(),
@@ -298,7 +313,7 @@ fn map_tree_entry(
     }
 }
 
-fn map_preview(snap: FilePreviewSnapshot) -> ViewerFilePreview {
+fn map_preview(snap: FilePreviewSnapshot, raw_text: Option<String>) -> ViewerFilePreview {
     let highlights = snap
         .highlights
         .into_iter()
@@ -320,6 +335,7 @@ fn map_preview(snap: FilePreviewSnapshot) -> ViewerFilePreview {
         truncated: snap.truncated,
         show_line_numbers: snap.show_line_numbers,
         unsupported_reason: snap.unsupported_reason,
+        raw_text,
     }
 }
 

@@ -3955,9 +3955,9 @@ mod tests {
             let _guard = ProcessGroupDropGuard::new(pid);
         }
         let _ = child.wait();
-        assert_eq!(
-            settled_group_probe(pid, None).await.unwrap(),
-            GroupProbe::Absent
+        assert!(
+            await_group_absent(pid, 2_000, None).await.unwrap(),
+            "orphaned process group did not exit within 2s after SIGKILL"
         );
     }
 }

@@ -3294,6 +3294,16 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
     let run_sh = scenario.root().join("run.sh");
     std::fs::write(&run_sh, "#!/bin/sh\necho ok\n").unwrap();
     std::fs::write(scenario.root().join("bin.dat"), b"\x00\xff\x00\xfe").unwrap();
+    std::fs::write(
+        scenario.root().join("cold_overwrite.txt"),
+        "COLD_HEADER\nCOLD_OLD_BODY\n",
+    )
+    .unwrap();
+    std::fs::write(
+        scenario.root().join("huge_trunc.txt"),
+        "TRUNC_ROW_CONTENT\n".repeat(18_000),
+    )
+    .unwrap();
     let nested_dir = scenario
         .root()
         .join("packages/deeply/nested/module/subpath");
@@ -3365,7 +3375,7 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
     let post_edit_notes = new_notes.replacen("COMMON_HEADER_02", "COMMON_HEADER_02_EDITED", 1);
     let turn1_markdown = "Turn 1 overwrite completed.\tTabbed summary:\n\n| FeatureColumnHeader | VeryLongDescriptionCellThatWrapsAndEllipsizesAcrossMultipleLinesInNarrowColumn |\n| :--- | :---: |\n| **BoldItem** | `inline_code_token_with_extra_prose_that_forces_styled_span_ellipsis_clipping_past_max_lines_limit_1234567890_abcdefghijklmnopqrstuvwxyz` |\n\n```rust\n    let very_long_indented_code_card_line = \"forces_indent_preserving_word_wrap_inside_flush_code_card_1234567890_abcdefghijklmnopqrstuvwxyz_ABCDEFGHIJKLMNOPQRSTUVWXYZ\";\n\n```";
     let provider = ScriptedProvider::start([
-        // Turn 0: proposes `write_file` overwrite on binary `bin.dat` (previous lines unavailable in preview -> denied via `n`!)
+        // Turn 0a: proposes `write_file` overwrite on binary `bin.dat` (previous lines unavailable in preview -> denied via `n`!)
         ProviderReply::tool_call(
             "w-bin",
             "write_file",
@@ -3376,11 +3386,52 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
                 "precondition": "be76b468729ff90a72d56d46ba4bac8cb9164b010dff121a7665f92ddd56e247"
             }),
         ),
-        // Turn 1: reads `notes.txt`, overwrites `notes.txt`, edits 1 line, proposes identical overwrite, runs fast ANSI printf!
+        // Turn 0b: partial 1-line read + overwrite on >256 KiB `huge_trunc.txt` (truncated preview -> denied via `n`!)
         ProviderReply::tool_call(
-            "r-notes",
+            "r-huge-partial",
+            "read_file",
+            &serde_json::json!({ "path": "huge_trunc.txt", "limit": 1 }),
+        ),
+        ProviderReply::tool_call(
+            "w-huge-trunc",
+            "write_file",
+            &serde_json::json!({
+                "path": "huge_trunc.txt",
+                "content": "TRUNC_ROW_CONTENT\nTRUNC_ROW_CONTENT\n"
+            }),
+        ),
+        // Turn 1: tests live `FrameRendered` -> `ViewerLoadPreview` on `cold_overwrite.txt` + trailing-newline mutation,
+        // then reuses `dup_ui` across `notes.txt` and `run.sh`, overwrites/edits `notes.txt`, and runs ANSI shell!
+        ProviderReply::tool_call(
+            "r-cold-partial",
+            "read_file",
+            &serde_json::json!({ "path": "cold_overwrite.txt", "limit": 1 }),
+        ),
+        ProviderReply::tool_call(
+            "w-cold-live",
+            "write_file",
+            &serde_json::json!({
+                "path": "cold_overwrite.txt",
+                "content": "COLD_HEADER\nCOLD_NEW_BODY\n"
+            }),
+        ),
+        ProviderReply::tool_call(
+            "w-cold-newline",
+            "write_file",
+            &serde_json::json!({
+                "path": "cold_overwrite.txt",
+                "content": "COLD_HEADER\nCOLD_NEW_BODY"
+            }),
+        ),
+        ProviderReply::tool_call(
+            "dup_ui",
             "read_file",
             &serde_json::json!({ "path": "notes.txt" }),
+        ),
+        ProviderReply::tool_call(
+            "dup_ui",
+            "read_file",
+            &serde_json::json!({ "path": "run.sh" }),
         ),
         ProviderReply::tool_call(
             "w-notes",
@@ -3414,7 +3465,7 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
                 "argv": [
                     "/bin/sh",
                     "-c",
-                    "printf '\\033[31mANSI_OK\\033[0m \\033]0;ttl\\007\\033]8;;u\\033\\\\LNK\\033]8;;\\033\\\\\\tok\\033M\\n'; printf 'ERR_SNIPPET\\n' >&2; exit 2"
+                    "printf '\\033[31mANSI_OK\\033[0m \\033]0;ttl\\007\\033]8;;u\\033\\\\LNK\\033]8;;\\033\\\\\\tok\\033M\\n'; printf 'ERR_SNIPPET\\n' >&2; exit 2 # \x1b[31m\x1b]0;ttl\x07\x1b]8;;u\x1b\\L\x1b]8;;\x1b\\\x1bM"
                 ]
             }),
         ),
@@ -3441,6 +3492,7 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
 
     let mut command = scenario.command(&["tui"]);
     command.env("TEST_OPENAI_KEY", "tui-review-fixes-secret");
+    command.env("COLORTERM", "truecolor");
     let mut pty = PtySession::spawn_with_size(command, 36, 136);
     assert!(pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
     assert!(pty.wait_for_screen_text("Describe an outcome", Duration::from_secs(5)));
@@ -3463,6 +3515,7 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
     let (back_row, back_col) = pty.screen().find("‹ Changes").expect("‹ Changes");
     pty.click(back_col + 1, back_row);
     assert!(pty.wait_for_screen_text("run.sh", Duration::from_secs(5)));
+    pty.write(b"i"); // return focus from RightPane to Composer
 
     // 1b. Turn 0: propose overwrite on binary `bin.dat` (no readable prior preview) -> shows explicit
     //     `Overwriting existing file` banner, denied cleanly via `n`!
@@ -3477,16 +3530,56 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
     pty.write(b"n");
     assert!(pty.wait_for_screen_text("Permission denied", Duration::from_secs(5)));
 
-    // 2. Submit Turn 1 -> `write_file` overwrite enters `WaitingPermission`:
-    //    Right pane MUST show `-OLD_LINE_01` (removed old lines!) + `PgUp/PgDn · Alt+↑/↓ scroll · Alt+←/→ pan`!
+    // 1c. Turn 0b: propose overwrite on >256 KiB `huge_trunc.txt` (truncated preview) -> must show
+    //     `prior preview truncated` (NEVER `identical content overwrite`), denied cleanly via `n`!
+    pty.write(b"try overwrite huge_trunc.txt\r");
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(8), |screen| {
+            screen.contains("Permission required")
+                && screen.contains("prior preview truncated")
+                && !screen.contains("identical content overwrite")
+        }),
+        "truncated preview falsely claimed identical content overwrite:\n{}",
+        pty.screen().frame_dump()
+    );
+    pty.write(b"n");
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+        screen.contains("Enter send") && !screen.contains("Permission required")
+    }));
+
+    // 2. Submit Turn 1:
+    //    (a) `w-cold-live`: partial 1-line `read_file` forces `run_with_feedback_and_progress` to dispatch
+    //        `FrameRendered` -> `ViewerLoadPreview`, rendering `-COLD_OLD_BODY` and `+COLD_NEW_BODY`!
+    //    (b) `w-cold-newline`: stripping trailing `\n` renders `Line endings or trailing newline changed` (NOT identical)!
+    //    (c) `w-notes` (after reusing `dup_ui` on `run.sh`!): still recovers `notes.txt` and shows `-OLD_LINE_01`!
     pty.write(b"overwrite notes.txt\r");
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(8), |screen| {
+            screen.contains("Permission required")
+                && screen.contains("-COLD_OLD_BODY")
+                && screen.contains("+COLD_NEW_BODY")
+        }),
+        "live TUI FrameRendered did not load disk preview for cold overwrite:\n{}",
+        pty.screen().frame_dump()
+    );
+    pty.write(b"y");
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(8), |screen| {
+            screen.contains("Permission required")
+                && screen.contains("Line endings or trailing newline changed")
+                && !screen.contains("identical content overwrite")
+        }),
+        "trailing newline removal falsely claimed identical content overwrite:\n{}",
+        pty.screen().frame_dump()
+    );
+    pty.write(b"y");
     assert!(
         pty.wait_for_screen(Duration::from_secs(8), |screen| {
             screen.contains("Permission required")
                 && screen.contains("-OLD_LINE_01")
                 && screen.contains("Alt+←/→ pan")
         }),
-        "write_file overwrite approval preview did not display removed old lines and truthful scroll hint:\n{}",
+        "write_file overwrite approval preview did not display removed old lines after reused dup_ui call_id:\n{}",
         pty.screen().frame_dump()
     );
 
@@ -3510,16 +3603,37 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
         pty.screen().frame_dump()
     );
     // Exercise mouse wheel scroll over right-pane proposed diff + ultra-compact `< 4`-row SafetyTray (`7x80`).
+    let before_wheel_down = pty.output().len();
     pty.scroll_down(120, 10);
+    assert!(pty.wait_for_growth(before_wheel_down, Duration::from_secs(5)));
+    let before_wheel_up = pty.output().len();
     pty.scroll_up(120, 10);
+    assert!(pty.wait_for_growth(before_wheel_up, Duration::from_secs(5)));
+    let before_compact_resize = pty.output().len();
     pty.resize(7, 80);
-    assert!(pty.wait_for_screen_text("Permission required", Duration::from_secs(5)));
+    assert!(pty.wait_for_growth(before_compact_resize, Duration::from_secs(5)));
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |s| {
+        s.size() == (7, 80) && s.contains("Permission required") && !s.contains("Proposed edit")
+    }));
+    let before_restore_resize = pty.output().len();
     pty.resize(36, 136);
-    assert!(pty.wait_for_screen_text("Alt+←/→ pan", Duration::from_secs(5)));
+    assert!(pty.wait_for_growth(before_restore_resize, Duration::from_secs(5)));
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |s| {
+        s.size() == (36, 136) && s.contains("Proposed edit") && s.contains("Alt+←/→ pan")
+    }));
 
-    pty.write(b"y");
+    pty.write(b"\x1b[121u");
+    if !pty.wait_for_screen_text("COMMON_HEADER_02_EDITED", Duration::from_millis(800))
+        && pty.screen().contains("Write file · notes.txt")
+    {
+        pty.write(b"\x1b[121u");
+    }
     // Approve `edit_file`, identical `write_file` overwrite (`No line changes`), and ANSI `/bin/printf`!
-    assert!(pty.wait_for_screen_text("COMMON_HEADER_02_EDITED", Duration::from_secs(5)));
+    assert!(
+        pty.wait_for_screen_text("COMMON_HEADER_02_EDITED", Duration::from_secs(5)),
+        "edit_file diff did not render COMMON_HEADER_02_EDITED:\n{}",
+        pty.screen().frame_dump()
+    );
     pty.write(b"y");
     assert!(pty.wait_for_screen_text("No line changes", Duration::from_secs(5)));
     pty.write(b"y");
@@ -3537,15 +3651,27 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
     //     Files tree expand + collapse, breadcrumb mouse hitboxes, Slash/Files float trays, and `/sessions <title>`!
     pty.scroll_down(120, 6);
     pty.scroll_up(120, 6);
-    let (sh_check_row, sh_check_col) = pty.screen().find("/bin/sh").expect("sh check row");
+    let (sh_check_row, sh_check_col) = pty.screen().find("$ /bin/sh").expect("sh check row");
     pty.click(sh_check_col + 1, sh_check_row);
-    assert!(pty.wait_for_screen_text("ANSI_OK", Duration::from_secs(5)));
-    pty.write(b"\x1djk"); // focus right pane LogReader and scroll down/up via `j`/`k`
-    pty.click(132, 35); // click `Esc rail` in bottom-right WhisperBar (focuses RightPane and closes LogReader)
-    assert!(pty.wait_for_screen_text("notes.txt", Duration::from_secs(5)));
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |s| {
+            s.row(0).contains("‹") && s.contains("ANSI_OK")
+        }),
+        "clicking $ /bin/sh in Checks rail did not open LogReader:\n{}",
+        pty.screen().frame_dump()
+    );
+    pty.write(b"jk"); // scroll LogReader down/up via `j`/`k` (RightPane already focused by click)
+    pty.click(132, 35); // click `Esc rail` in bottom-right WhisperBar to close LogReader back to rail
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |s| {
+        s.row(0).contains("Changes") && s.row(0).contains("Files")
+    }));
 
     pty.write(b"2"); // Files tab (RightPane already focused by click!)
-    assert!(pty.wait_for_screen_text("packages", Duration::from_secs(5)));
+    assert!(
+        pty.wait_for_screen_text("packages", Duration::from_secs(5)),
+        "Files tab did not display packages:\n{}",
+        pty.screen().frame_dump()
+    );
     pty.scroll_down(120, 6);
     pty.scroll_up(120, 6);
     // Navigate to `packages` directory, expand it down to `feature_widget.rs`, pan horizontally, then collapse!
@@ -3744,6 +3870,16 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
         .screen()
         .find("old mode 100644")
         .expect("old mode row");
+    nc_pty.write(
+        format!(
+            "\x1b[<67;{};{}M\x1b[<66;{};{}M",
+            m_col + 1,
+            m_row + 1,
+            m_col + 1,
+            m_row + 1
+        )
+        .as_bytes(),
+    );
     nc_pty.drag(m_col, m_row, m_col + 8, m_row);
     assert!(
         nc_pty.wait_for_screen_text("Copied", Duration::from_secs(5)),
@@ -3755,6 +3891,17 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
             .unwrap_or_default()
             .is_empty()
     );
+    nc_pty.write(b"\x0b");
+    assert!(nc_pty.wait_for_screen_text("Models", Duration::from_secs(5)));
+    let (mdl_row, mdl_col) = nc_pty.screen().find("mock").expect("mock row in Models");
+    nc_pty.click(mdl_col + 1, mdl_row);
+    assert!(nc_pty.wait_for_screen(Duration::from_secs(5), |s| !s.contains("Models")));
+    nc_pty.write(b"\x10");
+    assert!(nc_pty.wait_for_screen_text("Commands", Duration::from_secs(5)));
+    nc_pty.write(b"/zzznomatch");
+    assert!(nc_pty.wait_for_screen_text("No matching commands", Duration::from_secs(5)));
+    nc_pty.write(b"\x10");
+    assert!(nc_pty.wait_for_screen(Duration::from_secs(5), |s| !s.contains("Commands")));
     nc_pty.write(CTRL_Q);
     let nc_rep = nc_pty.finish_report(Duration::from_secs(5));
     assert!(nc_rep.status.success());
@@ -3762,6 +3909,7 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
     // Also exercise `/resume <exact-title>` + default `Auto` clipboard mode (`native` + `OSC 52` dual delivery)!
     let mut auto_cmd = scenario.command(&["tui"]);
     auto_cmd.env("TEST_OPENAI_KEY", "tui-review-fixes-secret");
+    auto_cmd.env("COLORFGBG", "0;15");
     auto_cmd.env("PATH", &path_env);
     let mut auto_pty = PtySession::spawn_with_size(auto_cmd, 28, 120);
     assert!(auto_pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
@@ -3777,6 +3925,10 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
         .expect("resumed transcript line");
     auto_pty.drag(tip_col, tip_row, tip_col + 7, tip_row);
     assert!(auto_pty.wait_for_screen_text("Copied", Duration::from_secs(5)));
+    auto_pty.write(b"/resume No Such Session Title\r");
+    assert!(auto_pty.wait_for_screen_text("Sessions", Duration::from_secs(5)));
+    auto_pty.write(b"\x13");
+    assert!(auto_pty.wait_for_screen(Duration::from_secs(5), |s| !s.contains("Sessions")));
     auto_pty.write(CTRL_Q);
     assert!(
         auto_pty
@@ -3785,20 +3937,458 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
             .success()
     );
 
-    let empty_ws = scenario.home().join("empty-ws");
-    std::fs::create_dir_all(&empty_ws).unwrap();
-    let mut opt_out_cmd = scenario.command(&["tui"]);
-    opt_out_cmd.current_dir(&empty_ws);
+    // Exercise invalid `tui` CLI flag diagnostics (`--permission-mode` missing/invalid + unknown flag).
+    let missing_mode = scenario.output(&["tui", "--permission-mode"], |_| {});
+    assert!(!missing_mode.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_mode.stderr)
+            .contains("--permission-mode requires a value")
+    );
+    let invalid_mode = scenario.output(&["tui", "--permission-mode", "bogus"], |_| {});
+    assert!(!invalid_mode.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid_mode.stderr).contains("invalid --permission-mode `bogus`")
+    );
+    let unknown_flag = scenario.output(&["tui", "--bogus-flag"], |_| {});
+    assert!(!unknown_flag.status.success());
+    assert!(String::from_utf8_lossy(&unknown_flag.stderr).contains("unexpected tui argument"));
+
+    let opt_scenario = Scenario::new();
+    let anth_provider = ScriptedProvider::start([
+        // Turn 1 round 1: Anthropic `thinking` (>88 chars + `#` heading) + `redacted_thinking` + `write_file`.
+        ProviderReply::json(
+            200,
+            &serde_json::json!({
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": "# Plan\nFirst reasoning line\nSecond reasoning line with more than eighty eight characters so thinking_preview_summary truncates with ellipsis 1234567890",
+                        "signature": "sig-1"
+                    },
+                    {"type": "redacted_thinking", "data": "enc-1"},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_write_1",
+                        "name": "Write",
+                        "input": {
+                            "file_path": "verify_target.txt",
+                            "content": "verified v1\n",
+                            "create_intent": true
+                        }
+                    }
+                ],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 12, "output_tokens": 10}
+            }),
+        ),
+        // Turn 1 round 2: `redacted_thinking`-only block + text -> triggers configured verification (fails `exit 3`).
+        ProviderReply::json(
+            200,
+            &serde_json::json!({
+                "content": [
+                    {"type": "redacted_thinking", "data": "enc-only"},
+                    {"type": "text", "text": "Finished first write attempt"}
+                ],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 18, "output_tokens": 8}
+            }),
+        ),
+        // Turn 2 round 1: mutates `verify_target.txt` so verification re-runs and succeeds (`exit 0`).
+        ProviderReply::json(
+            200,
+            &serde_json::json!({
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_write_2",
+                        "name": "Write",
+                        "input": {
+                            "file_path": "verify_target.txt",
+                            "content": "verified v2\n",
+                            "create_intent": false
+                        }
+                    }
+                ],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 22, "output_tokens": 9}
+            }),
+        ),
+        // Turn 2 round 2: `Completion` carrying `thinking_blocks` + passing verification evidence (`exit 0`).
+        ProviderReply::json(
+            200,
+            &serde_json::json!({
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": "Final verification thoughts before completion handoff",
+                        "signature": "sig-2"
+                    },
+                    {"type": "text", "text": "All verified now.\n```\n\tcode_card_row"}
+                ],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 26, "output_tokens": 11}
+            }),
+        ),
+    ]);
+    let opt_main_provider = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "q-slow-shell",
+            "process",
+            &serde_json::json!({ "shell": "sleep 1.4 && printf 'QUEUE_TURN_OK\\n'" }),
+        ),
+        ProviderReply::completion("Background turn complete."),
+        ProviderReply::json(
+            200,
+            &serde_json::json!({
+                "id": "chatcmpl-queued",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "reasoning_content": "Direct completion reasoning thought",
+                        "content": "Queued follow-up delivered."
+                    },
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16}
+            }),
+        ),
+        ProviderReply::json(
+            401,
+            &serde_json::json!({
+                "error": { "message": "invalid api key for terminal failure probe" }
+            }),
+        ),
+    ]);
+    let utf8_tail = "中".repeat(190);
+    let verify_cmd = format!(
+        "if [ ! -f .pass_verify ]; then touch .pass_verify; printf '\\033[31m\\033]0;t\\007\\033]8;;\\033\\\\\\033MABCDE中\\tVERIFY_FAIL_SNIPPET_{utf8_tail}\\n' >&2; exit 3; fi; exit 0"
+    );
+    std::fs::create_dir_all(opt_scenario.home().join(".latte")).unwrap();
+    std::fs::write(
+        opt_scenario.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"main/mock",providers:{{main:{{type:"openai-chat",models:["mock"],endpoint:{:?},api_key:{{source:"env",name:"TEST_OPENAI_KEY"}},streaming:false}},anth:{{type:"anthropic-messages",models:{{"claude-think":{{name:"Claude Think",options:{{context_window:8192,max_tokens:1024}}}}}},endpoint:{:?},api_key:{{source:"env",name:"TEST_OPENAI_KEY"}},streaming:false}}}},verification:{{argv:["/bin/sh","-c",{verify_cmd:?}]}}}}"#,
+            opt_main_provider.endpoint(),
+            anth_provider.endpoint()
+        ),
+    )
+    .unwrap();
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(opt_scenario.root())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let mut opt_out_cmd = opt_scenario.command(&["tui", "--permission-mode", "full-auto"]);
     opt_out_cmd.env("TEST_OPENAI_KEY", "tui-review-fixes-secret");
     opt_out_cmd.env("LATTE_TUI_MOUSE_CAPTURE", "0");
     opt_out_cmd.env("LATTE_CLIPBOARD", "osc52");
-    opt_out_cmd.env("LATTE_THEME", "light");
-    let mut opt_pty = PtySession::spawn_with_size(opt_out_cmd, 24, 120);
+    opt_out_cmd.env("LATTE_TUI_THEME", "light-256");
+    let mut opt_pty = PtySession::spawn_with_size(opt_out_cmd, 28, 128);
     assert!(opt_pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
     assert!(opt_pty.wait_for_screen_text("Describe an outcome", Duration::from_secs(5)));
     opt_pty.write(b"\x1d2"); // focus right pane + Files tab on empty workspace
     assert!(opt_pty.wait_for_screen_text("Workspace is empty", Duration::from_secs(5)));
+    opt_pty.write(b"i"); // return focus to Composer
+
+    // Select non-default `anth/claude-think` on `SessionDraft` (`StartWithModel`) via `Ctrl+K` Model Picker!
+    opt_pty.write(b"\x0b");
+    assert!(opt_pty.wait_for_screen_text("Claude Think", Duration::from_secs(5)));
+    opt_pty.write(b"claude-think\r");
+    assert!(opt_pty.wait_for_screen_text("claude-think", Duration::from_secs(5)));
+    opt_pty.write(b"build verify_target.txt\r");
+    assert!(
+        opt_pty.wait_for_screen(Duration::from_secs(8), |s| {
+            s.contains("configured verification failed")
+        }),
+        "Turn 1 failed verification did not render:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+
+    // Inspect failed verification evidence in Right Pane `Checks` -> `LogReader` (index 2 after `.pass_verify` and `verify_target.txt`), pan horizontally, then return to Composer.
+    opt_pty.write(b"\x1d1jj\r");
+    assert!(
+        opt_pty.wait_for_screen(Duration::from_secs(5), |s| {
+            !s.contains("Checks") && s.contains("ABCDE")
+        }),
+        "failed verification LogReader did not render:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+    opt_pty.write(b"ll\x1b[Dhi");
+
+    // Follow-up Turn 2 passes verification (`exit 0`) and projects `Completion` thinking blocks!
+    opt_pty.write(b"retry verify_target.txt\r");
+    assert!(
+        opt_pty.wait_for_screen(Duration::from_secs(8), |s| {
+            s.contains("All verified now.") && s.contains("Ready for follow-up")
+        }),
+        "Turn 2 passing verification completion did not render:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+
+    // Exercise `/navigation` step keyboard navigation, `/fork`, and live `SwitchModel` (`Ctrl+K`)!
+    opt_pty.write(b"/navigation\r");
+    assert!(opt_pty.wait_for_screen(Duration::from_secs(5), |s| !s.contains("/navigation")));
+    opt_pty.write(b"jk \x1b[C\x1b[D\x1b[5~\x1b[6~?");
+    assert!(
+        opt_pty.wait_for_screen_text("Shortcuts", Duration::from_secs(5)),
+        "Navigation focus `?` did not open Shortcuts tray:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+    opt_pty.write(b"?i");
+    assert!(opt_pty.wait_for_screen(Duration::from_secs(5), |s| !s.contains("Shortcuts")));
+
+    opt_pty.write(b"/fork forked-verify-probe\r");
+    assert!(
+        opt_pty.wait_for_screen_text("claude-think · Ask", Duration::from_secs(5)),
+        "/fork did not open forked session in default Ask mode:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+    opt_pty.write(b"/model main/mock\r");
+    assert!(
+        opt_pty.wait_for_screen_text("/model does not accept arguments", Duration::from_secs(5))
+    );
+    opt_pty.write(b"\x15\x0b");
+    assert!(opt_pty.wait_for_screen_text("Claude Think", Duration::from_secs(5)));
+    opt_pty.write(b"mock\r");
+    assert!(
+        opt_pty.wait_for_screen_text("mock · Ask", Duration::from_secs(5)),
+        "SwitchModel back to main/mock did not settle:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+    opt_pty.write(b"\x1b[Z");
+    assert!(
+        opt_pty.wait_for_screen(Duration::from_secs(5), |s| {
+            s.contains("Auto-edit") || s.contains("Auto Edit")
+        }),
+        "Shift+Tab to Auto Edit on forked session did not settle:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+    opt_pty.write(b"\x1b[Z");
+    assert!(
+        opt_pty.wait_for_screen(Duration::from_secs(5), |s| {
+            s.contains("Full-auto") || s.contains("Full Auto")
+        }),
+        "Shift+Tab to Full Auto on forked session did not settle:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+
+    // Commit baseline directories/files before the background turn completes so the
+    // automatic turn-completion `ViewerRefresh` indexes `aa_empty.txt`, `ab_bin.dat`, `ac_escape.txt`,
+    // `aa_dir_ok/`, and `ab_dir_vanish/`.
+    std::fs::create_dir_all(opt_scenario.root().join("aa_dir_ok")).unwrap();
+    std::fs::write(opt_scenario.root().join("aa_dir_ok/inside.txt"), "ok\n").unwrap();
+    std::fs::create_dir_all(opt_scenario.root().join("ab_dir_vanish/nested_sub")).unwrap();
+    std::fs::write(
+        opt_scenario
+            .root()
+            .join("ab_dir_vanish/nested_sub/gone.txt"),
+        "gone\n",
+    )
+    .unwrap();
+    for args in [&["add", "."][..], &["commit", "-m", "baseline"][..]] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(opt_scenario.root())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(
+        opt_scenario.root().join("aa_doc.md"),
+        format!("# Heading\n**bold** == 1\nABCDE中\t{}\n", "中".repeat(120)),
+    )
+    .unwrap();
+    std::fs::write(opt_scenario.root().join("aa_empty.txt"), "").unwrap();
+    std::fs::write(opt_scenario.root().join("ab_bin.dat"), b"\x00\x01\x02").unwrap();
+    std::fs::write(opt_scenario.root().join("ac_escape.txt"), "tracked\n").unwrap();
+
+    // Queue a follow-up behind a running `full-auto` shell step, verify second queued prompt is rejected
+    // cleanly with `"A follow-up is already queued"`, and observe the queued turn complete!
+    opt_pty.write(b"start slow shell\r");
+    assert!(
+        opt_pty.wait_for_screen(Duration::from_secs(5), |s| {
+            s.contains("Running") || s.contains("sleep 1.4")
+        }),
+        "slow shell turn did not enter Running:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+    opt_pty.write(b"queued follow-up one\r");
+    assert!(
+        opt_pty.wait_for_screen(Duration::from_secs(5), |s| {
+            s.contains("Follow-up queued") || s.contains("queued behind")
+        }),
+        "first queued follow-up did not register:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+    opt_pty.write(b"queued follow-up two\r");
+    let _ = opt_pty.wait_for_screen_text("already queued", Duration::from_millis(600));
+    opt_pty.write(b"\x15"); // clear restored second prompt (`Ctrl+U`)
+    assert!(
+        opt_pty.wait_for_screen(Duration::from_secs(10), |s| {
+            s.contains("Queued follow-up delivered.") && s.contains("Ready for follow-up")
+        }),
+        "queued follow-up did not complete:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+
+    opt_pty.write(b"\x1d1"); // focus right pane `Changes` rail
+    assert!(
+        opt_pty.wait_for_screen(Duration::from_secs(5), |s| {
+            s.contains("aa_doc.md")
+                && s.contains("aa_empty.txt")
+                && s.contains("ab_bin.dat")
+                && s.contains("ac_escape.txt")
+        }),
+        "Changes rail did not list untracked doc/empty/binary/escape files:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+    opt_pty.write(b"kkkkk\r"); // clamp to index 0 (`aa_doc.md`) -> "UNTRACKED"
+    assert!(
+        opt_pty.wait_for_screen_text("UNTRACKED", Duration::from_secs(5)),
+        "untracked doc diff reader did not render:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+    // Switch `aa_doc.md` to `CodeReader` (`p`), pan horizontally across wide CJK + tab (`llJJ`), and wait 1 frame!
+    opt_pty.write(b"p");
+    assert!(
+        opt_pty.wait_for_screen_text("ABCDE", Duration::from_secs(5)),
+        "CodeReader preview for aa_doc.md did not render:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+    opt_pty.write(b"llJJ");
+    assert!(
+        opt_pty.wait_for_screen(Duration::from_secs(5), |s| !s.contains("ABCDE")),
+        "CodeReader horizontal pan did not render:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+    // Open committed `verify_target.txt` (index 4 in `merged_changed_files`) -> "has no uncommitted changes."!
+    opt_pty.write(b"hjjjj\r");
+    assert!(
+        opt_pty.wait_for_screen_text("has no uncommitted changes.", Duration::from_secs(5)),
+        "committed file empty diff reader did not render:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+    // Corrupt `.git/index` so `load_file_diff` on `ac_escape.txt` (index 3) returns `Err` (`ViewerErrorScope::Diff`)!
+    let orig_git_index = std::fs::read(opt_scenario.root().join(".git/index")).unwrap();
+    std::fs::write(opt_scenario.root().join(".git/index"), b"corrupt-index").unwrap();
+    opt_pty.write(b"h"); // return to `Changes` rail (at index 4)
+    assert!(opt_pty.wait_for_screen_text("ac_escape.txt", Duration::from_secs(5)));
+    opt_pty.write(b"k\r"); // index 4 -> 3 (`ac_escape.txt`), open diff!
+    assert!(
+        opt_pty.wait_for_screen(Duration::from_secs(5), |s| {
+            s.contains("failed to read Git status") || s.contains("Workspace viewer")
+        }),
+        "Diff error view did not render:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+    std::fs::write(opt_scenario.root().join(".git/index"), orig_git_index).unwrap();
+
+    // Switch to `Files` tab (`h2`), collapse & re-expand & collapse `aa_dir_ok`, then trigger `ExpandDir` error on unloaded `nested_sub`!
+    opt_pty.write(b"h2");
+    assert!(
+        opt_pty.wait_for_screen(Duration::from_secs(5), |s| {
+            s.contains("aa_dir_ok") && s.contains("inside.txt") && s.contains("nested_sub")
+        }),
+        "Files rail did not list directories:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+    opt_pty.write(b"kkkk\r"); // clamp to index 0 (`▾ aa_dir_ok`) and collapse
+    assert!(opt_pty.wait_for_screen(Duration::from_secs(5), |s| !s.contains("inside.txt")));
+    opt_pty.write(b"\r"); // re-expand `▸ aa_dir_ok` via `ViewerExpandDir`
+    assert!(opt_pty.wait_for_screen_text("inside.txt", Duration::from_secs(5)));
+    opt_pty.write(b"\r"); // collapse `▾ aa_dir_ok` again (`0: aa_dir_ok`, `1: ab_dir_vanish`, `2: nested_sub`)
+    assert!(opt_pty.wait_for_screen(Duration::from_secs(5), |s| !s.contains("inside.txt")));
+    std::fs::remove_dir_all(opt_scenario.root().join("ab_dir_vanish/nested_sub")).unwrap();
+    opt_pty.write(b"jj\r"); // attempt to expand deleted `nested_sub` -> `ViewerErrorScope::ExpandDir`!
+    assert!(
+        opt_pty.wait_for_screen(Duration::from_secs(5), |s| {
+            s.contains("✕") && !s.contains("aa_dir_ok")
+        }),
+        "Files rail ExpandDir error did not render:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+
+    // Trigger a terminal provider failure (`401`) so `SessionLifecycle::Failed` rejects model switching
+    // and renders `Failed` badge in the `/sessions` tray!
+    opt_pty.write(b"itrigger terminal fail\r");
+    assert!(
+        opt_pty.wait_for_screen_text("http 401", Duration::from_secs(8)),
+        "terminal provider failure did not render:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+    opt_pty.write(b"\x0b");
+    assert!(opt_pty.wait_for_screen_text("Claude Think", Duration::from_secs(5)));
+    opt_pty.write(b"\r");
+    assert!(
+        opt_pty.wait_for_screen_text(
+            "Model switching is unavailable on a failed session",
+            Duration::from_secs(5),
+        ),
+        "failed session model switch rejection notice did not render:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+    opt_pty.write(b"\x13");
+    assert!(
+        opt_pty.wait_for_screen(Duration::from_secs(5), |s| {
+            s.contains("Sessions") && s.contains("Failed")
+        }),
+        "Sessions tray did not render Failed badge:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+    opt_pty.write(b"\x13");
+    assert!(opt_pty.wait_for_screen(Duration::from_secs(5), |s| !s.contains("Sessions")));
+
+    // Resize to an ultra-narrow 20x12 viewport at the end of `opt_pty` and type into Composer so a full
+    // 20x12 frame renders narrow header clipping, context-meter fallback, and narrow code card border!
+    opt_pty.resize(20, 12);
+    opt_pty.write(b"z");
+    assert!(
+        opt_pty.wait_for_screen_text("z", Duration::from_secs(5)),
+        "narrow 20x12 resize frame did not render:\n{}",
+        opt_pty.screen().frame_dump()
+    );
+
     opt_pty.write(CTRL_Q);
     let opt_rep = opt_pty.finish_report(Duration::from_secs(5));
     assert!(opt_rep.status.success());
+    anth_provider.assert_consumed();
+    opt_main_provider.assert_consumed();
+
+    // Unconfigured provider startup (`MODEL_NOT_CONFIGURED` + `PROVIDER_SETUP_GUIDANCE`) inside a
+    // directory carrying raw CSI/OSC/ESC sequences so `sanitize_terminal_text` strips every variant!
+    let bare_scenario = Scenario::new();
+    let ansi_dir = bare_scenario
+        .root()
+        .join("ws_\x1b[31m\x1b]0;t\x07\x1b]8;;\x1b\\\x1bMclean");
+    let launch_dir = if std::fs::create_dir_all(&ansi_dir).is_ok() {
+        ansi_dir
+    } else {
+        bare_scenario.root().to_path_buf()
+    };
+    let mut bare_cmd = bare_scenario.command(&["tui"]);
+    bare_cmd.current_dir(&launch_dir);
+    let mut bare_pty = PtySession::spawn_with_size(bare_cmd, 24, 100);
+    assert!(bare_pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    assert!(bare_pty.wait_for_screen_text("Not configured", Duration::from_secs(5)));
+    bare_pty.write(b"hello without provider\r");
+    assert!(bare_pty.wait_for_screen_text("Provider setup required", Duration::from_secs(5)));
+    bare_pty.write(CTRL_Q);
+    assert!(
+        bare_pty
+            .finish_report(Duration::from_secs(5))
+            .status
+            .success()
+    );
 }

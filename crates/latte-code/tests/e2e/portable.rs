@@ -20236,17 +20236,17 @@ fn final_binary_persisted_file_snapshots_422_overflow_token_calibration_and_reco
         // Turn 1: reads `seed16.txt` (limit 5 keeps tool output tiny while recording fresh snapshot),
         // reads `blob.txt`, tries >16 MiB `edit_file` (40,000 * 450 = 18 MB > 16 MiB) -> certified error -> parks on `input_request`!
         ProviderReply::tool_call(
-            "r-seed16",
+            "dup-same-turn",
             "read_file",
             &serde_json::json!({ "path": "seed16.txt", "limit": 5 }),
         ),
         ProviderReply::tool_call(
-            "r-blob-elide",
+            "dup-same-turn",
             "read_file",
             &serde_json::json!({ "path": "blob.txt" }),
         ),
         ProviderReply::tool_call(
-            "e-over16m",
+            "dup-same-turn",
             "edit_file",
             &serde_json::json!({
                 "path": "seed16.txt",

@@ -759,6 +759,17 @@ pub struct SessionUiModel {
     /// terminal input, so this barrier prevents an already-buffered `d` or
     /// Ctrl+A from resolving a request the user has never seen.
     rendered_permission_request: Option<(SessionId, String)>,
+    /// Tracks whether `ViewerLoadPreview` has already been auto-dispatched for
+    /// the currently pending `write_file` overwrite approval request.
+    requested_permission_preview: Option<(SessionId, String)>,
+    /// `(request_id, session_id, max_transcript_seq)` recorded when a
+    /// `ViewerLoadPreview` is dispatched so the resulting `active_preview` is
+    /// stamped with the transcript sequence before the disk read started.
+    pending_preview_request_seq: Option<(u64, Option<SessionId>, u64)>,
+    /// `(session_id, max_transcript_seq)` at which `viewer.active_preview` was
+    /// captured; superseded whenever a newer transcript mutation touches that
+    /// path or runs `process`.
+    active_preview_loaded_for: Option<(Option<SessionId>, u64)>,
     /// Optional keyboard/mouse selection across the 3 `Permission required` actions
     /// (`0 = Allow once`, `1 = Auto-edit/Full-auto`, `2 = Deny`). Starts as `None`
     /// on every new request so `Enter` never implicitly approves permission.
@@ -906,6 +917,9 @@ impl Default for SessionUiModel {
             pending_model_switch: None,
             pending_compaction: None,
             rendered_permission_request: None,
+            requested_permission_preview: None,
+            pending_preview_request_seq: None,
+            active_preview_loaded_for: None,
             permission_focus: None,
             input_target: None,
             submission_refresh: SubmissionRefreshState::default(),
@@ -990,6 +1004,33 @@ impl SessionUiModel {
         self.connection == ConnectionState::Connected
     }
 
+    fn begin_viewer_preview(&mut self) -> u64 {
+        let session_id = self.selected_session().map(|s| s.session_id);
+        let max_seq = self
+            .selected_session()
+            .and_then(|s| s.transcript.entries.last().map(|e| e.sequence))
+            .unwrap_or(0);
+        let request_id = self.viewer.begin_preview();
+        self.active_preview_loaded_for = None;
+        self.pending_preview_request_seq = Some((request_id, session_id, max_seq));
+        request_id
+    }
+
+    fn preview_is_fresh_after_mutation(
+        &self,
+        session_id: SessionId,
+        last_mutation_seq: Option<u64>,
+    ) -> bool {
+        let Some(mut_seq) = last_mutation_seq else {
+            return true;
+        };
+        matches!(
+            self.active_preview_loaded_for,
+            Some((Some(loaded_sid), loaded_seq))
+                if loaded_sid == session_id && loaded_seq >= mut_seq
+        )
+    }
+
     fn mark_selected_permission_rendered(&mut self) -> bool {
         let next = self.selected_session().and_then(|session| {
             let SessionPendingRequest::Permission { request_id, .. } = session.pending.as_ref()?
@@ -1029,12 +1070,10 @@ fn reduce_inner(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<Sessio
             if model.mark_selected_permission_rendered() {
                 model.viewer_v_scroll = 0;
                 model.viewer_h_scroll = 0;
-                if model.viewer.initialized
-                    && let Some(path) = pending_write_overwrite_needing_preview(model)
-                {
-                    let request_id = model.viewer.begin_preview();
-                    return vec![SessionUiAction::ViewerLoadPreview { request_id, path }];
-                }
+            }
+            let preview_actions = maybe_request_pending_overwrite_preview(model);
+            if !preview_actions.is_empty() {
+                return preview_actions;
             }
         }
         SessionUiInput::Connected => {
@@ -1121,6 +1160,23 @@ fn reduce_inner(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<Sessio
             restore_stranded_follow_up(model);
             synchronize_input_target(model);
             sync_selected_permission_mode(model);
+            let next_pending_perm = model.selected_session().and_then(|session| {
+                let SessionPendingRequest::Permission { request_id, .. } =
+                    session.pending.as_ref()?
+                else {
+                    return None;
+                };
+                Some((session.session_id, request_id.clone()))
+            });
+            if next_pending_perm != model.rendered_permission_request {
+                model.permission_focus = None;
+                if next_pending_perm.is_some() {
+                    model.viewer_v_scroll = 0;
+                    model.viewer_h_scroll = 0;
+                } else {
+                    model.rendered_permission_request = None;
+                }
+            }
             if model
                 .reconciliation_confirmation
                 .as_ref()
@@ -1274,6 +1330,23 @@ fn reduce_inner(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<Sessio
             restore_stranded_follow_up(model);
             synchronize_input_target(model);
             sync_selected_permission_mode(model);
+            let next_pending_perm = model.selected_session().and_then(|session| {
+                let SessionPendingRequest::Permission { request_id, .. } =
+                    session.pending.as_ref()?
+                else {
+                    return None;
+                };
+                Some((session.session_id, request_id.clone()))
+            });
+            if next_pending_perm != model.rendered_permission_request {
+                model.permission_focus = None;
+                if next_pending_perm.is_some() {
+                    model.viewer_v_scroll = 0;
+                    model.viewer_h_scroll = 0;
+                } else {
+                    model.rendered_permission_request = None;
+                }
+            }
             let check_actions = pending_queued_follow_up_check_actions(model);
             if !check_actions.is_empty() {
                 return check_actions;
@@ -1793,12 +1866,31 @@ fn reduce_inner(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<Sessio
         }
         SessionUiInput::ViewerUpdate(update) => {
             let is_snapshot = matches!(*update, WorkspaceViewerUpdate::Snapshot { .. });
+            let preview_request_id = match &*update {
+                WorkspaceViewerUpdate::FilePreview { request_id, .. } => Some(*request_id),
+                _ => None,
+            };
             let is_file_payload = matches!(
                 *update,
                 WorkspaceViewerUpdate::FilePreview { .. } | WorkspaceViewerUpdate::FileDiff { .. }
             );
             if !model.viewer.apply(*update) {
                 return Vec::new();
+            }
+            if let Some(req_id) = preview_request_id {
+                let fallback_sid = model.selected_session().map(|s| s.session_id);
+                let fallback_seq = model
+                    .selected_session()
+                    .and_then(|s| s.transcript.entries.last().map(|e| e.sequence))
+                    .unwrap_or(0);
+                let (_, sid, seq) = model
+                    .pending_preview_request_seq
+                    .take()
+                    .filter(|(rid, _, _)| *rid == req_id)
+                    .unwrap_or((req_id, fallback_sid, fallback_seq));
+                model.active_preview_loaded_for = Some((sid, seq));
+            } else if model.viewer.active_preview.is_none() {
+                model.active_preview_loaded_for = None;
             }
             if model.viewer.tree.is_empty() {
                 model.viewer_tree_index = 0;
@@ -1835,10 +1927,16 @@ fn reduce_inner(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<Sessio
                         if model.viewer.active_preview.is_none()
                             && model.viewer.preview_error.is_none() =>
                     {
-                        let request_id = model.viewer.begin_preview();
+                        let request_id = model.begin_viewer_preview();
                         return vec![SessionUiAction::ViewerLoadPreview { request_id, path }];
                     }
                     FileReaderMode::Diff | FileReaderMode::Source => {}
+                }
+            }
+            if is_snapshot {
+                let preview_actions = maybe_request_pending_overwrite_preview(model);
+                if !preview_actions.is_empty() {
+                    return preview_actions;
                 }
             }
         }
@@ -2153,7 +2251,7 @@ fn open_file_in_preview_from(
             request_id: refresh_id,
         });
     }
-    let request_id = model.viewer.begin_preview();
+    let request_id = model.begin_viewer_preview();
     actions.push(SessionUiAction::ViewerLoadPreview { request_id, path });
     actions
 }
@@ -6922,10 +7020,10 @@ fn tool_metadata(entry: &TranscriptEntry) -> Vec<(String, String)> {
 }
 
 fn presentation_text(value: &str, cap: usize) -> String {
-    let redacted = latte_core::redact_session_text(value);
-    let sanitized = crate::ui::sanitize_terminal_text(&redacted);
-    let mut output = String::with_capacity(sanitized.len().min(cap));
-    for ch in sanitized.chars() {
+    let sanitized = crate::ui::sanitize_terminal_text(value);
+    let redacted = latte_core::redact_session_text(&sanitized);
+    let mut output = String::with_capacity(redacted.len().min(cap));
+    for ch in redacted.chars() {
         if output.len() + ch.len_utf8() > cap {
             output.push('…');
             break;
@@ -7120,81 +7218,178 @@ fn normalize_synthetic_diff_rel_path(raw: &str) -> String {
         .to_owned()
 }
 
+#[derive(Clone, Debug)]
+struct PriorFileContent {
+    lines: Vec<String>,
+    exact_text: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TranscriptPriorState {
+    content: Option<PriorFileContent>,
+    last_mutation_seq: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct TranscriptCallRecord {
+    tool_name: String,
+    norm_path: Option<String>,
+    input: serde_json::Value,
+}
+
+fn canonical_transcript_tool_name(raw: &str) -> &str {
+    match raw {
+        "Read" => "read_file",
+        "Write" => "write_file",
+        "Edit" => "edit_file",
+        "Bash" => "process",
+        other => other,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
-fn recover_prior_file_lines_from_transcript(
+fn inspect_prior_file_in_transcript(
     session: &SessionSnapshot,
     target_norm: &str,
     stop_effect_id: &str,
-) -> Option<Vec<String>> {
-    use std::collections::HashMap;
-    let mut call_meta: HashMap<String, (String, serde_json::Value)> = HashMap::new();
+) -> TranscriptPriorState {
+    const MAX_TRANSCRIPT_EDIT_BYTES: usize = 16 * 1024 * 1024;
+    use std::collections::{HashMap, VecDeque};
+
+    let mut by_effect_id: HashMap<String, TranscriptCallRecord> = HashMap::new();
+    let mut assistant_queues: HashMap<(Option<TurnId>, String), VecDeque<TranscriptCallRecord>> =
+        HashMap::new();
+    let mut call_queues: HashMap<(Option<TurnId>, String), VecDeque<TranscriptCallRecord>> =
+        HashMap::new();
     let mut current: Option<String> = None;
+    let mut last_mutation_seq: Option<u64> = None;
 
     for entry in &session.transcript.entries {
         match entry.kind {
-            TranscriptKind::ToolCall => {
-                let Some(desc) = entry.payload.as_ref().and_then(|p| p.get("descriptor")) else {
+            TranscriptKind::Assistant => {
+                let Some(calls) = entry
+                    .payload
+                    .as_ref()
+                    .and_then(|p| p.get("tool_calls"))
+                    .and_then(serde_json::Value::as_array)
+                else {
                     continue;
                 };
+                assistant_queues.retain(|(tid, _), _| *tid != entry.turn_id);
+                call_queues.retain(|(tid, _), _| *tid != entry.turn_id);
+                for call in calls {
+                    let Some(cid) = call.get("id").and_then(serde_json::Value::as_str) else {
+                        continue;
+                    };
+                    let Some(raw_name) = call.get("name").and_then(serde_json::Value::as_str)
+                    else {
+                        continue;
+                    };
+                    let inp = call
+                        .get("input")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    let norm_path = inp
+                        .get("path")
+                        .or_else(|| inp.get("file_path"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(normalize_synthetic_diff_rel_path);
+                    assistant_queues
+                        .entry((entry.turn_id, cid.to_owned()))
+                        .or_default()
+                        .push_back(TranscriptCallRecord {
+                            tool_name: canonical_transcript_tool_name(raw_name).to_owned(),
+                            norm_path,
+                            input: inp,
+                        });
+                }
+            }
+            TranscriptKind::ToolCall => {
+                let Some(payload) = entry.payload.as_ref() else {
+                    continue;
+                };
+                let desc = payload.get("descriptor").unwrap_or(payload);
                 if desc.get("effect_id").and_then(serde_json::Value::as_str) == Some(stop_effect_id)
                 {
                     break;
                 }
-                let Some(name) = desc.get("name").and_then(serde_json::Value::as_str) else {
+                let Some(raw_name) = desc.get("name").and_then(serde_json::Value::as_str) else {
                     continue;
                 };
-                let Some(inp) = desc.get("input") else {
-                    continue;
-                };
-                let Some(raw_p) = inp
+                let inp = desc
+                    .get("input")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                let norm_path = inp
                     .get("path")
                     .or_else(|| inp.get("file_path"))
                     .and_then(serde_json::Value::as_str)
-                else {
-                    continue;
+                    .map(normalize_synthetic_diff_rel_path);
+                let record = TranscriptCallRecord {
+                    tool_name: canonical_transcript_tool_name(raw_name).to_owned(),
+                    norm_path,
+                    input: inp,
                 };
-                if normalize_synthetic_diff_rel_path(raw_p) != target_norm {
-                    continue;
-                }
                 if let Some(eff_id) = desc.get("effect_id").and_then(serde_json::Value::as_str) {
-                    call_meta.insert(eff_id.to_owned(), (name.to_owned(), inp.clone()));
+                    by_effect_id.insert(eff_id.to_owned(), record.clone());
                 }
-                if let Some(call_id) = desc.get("tool_call_id").and_then(serde_json::Value::as_str)
+                if let Some(call_id) = desc
+                    .get("tool_call_id")
+                    .or_else(|| desc.get("id"))
+                    .and_then(serde_json::Value::as_str)
                 {
-                    call_meta.insert(
-                        format!(
-                            "tc:{}:{call_id}",
-                            entry.turn_id.map_or(String::new(), |t| t.to_string())
-                        ),
-                        (name.to_owned(), inp.clone()),
-                    );
+                    if let Some(q) = assistant_queues.get_mut(&(entry.turn_id, call_id.to_owned()))
+                    {
+                        let _ = q.pop_front();
+                    }
+                    call_queues
+                        .entry((entry.turn_id, call_id.to_owned()))
+                        .or_default()
+                        .push_back(record);
                 }
             }
             TranscriptKind::ToolResult => {
                 let Some(payload) = entry.payload.as_ref() else {
                     continue;
                 };
+                let call_id = payload
+                    .get("tool_call_id")
+                    .and_then(serde_json::Value::as_str);
+                let popped_queue_rec = call_id.and_then(|cid| {
+                    let key = (entry.turn_id, cid.to_owned());
+                    call_queues
+                        .get_mut(&key)
+                        .and_then(VecDeque::pop_front)
+                        .or_else(|| assistant_queues.get_mut(&key).and_then(VecDeque::pop_front))
+                });
+                let record = payload
+                    .get("effect_id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|eff| by_effect_id.get(eff).cloned())
+                    .or(popped_queue_rec);
+                let Some(record) = record else {
+                    continue;
+                };
+                if record.tool_name == "process" {
+                    current = None;
+                    last_mutation_seq = Some(entry.sequence);
+                    continue;
+                }
+                if record.norm_path.as_deref() != Some(target_norm) {
+                    continue;
+                }
                 if payload.get("error").is_some() {
                     continue;
                 }
-                let meta = payload
-                    .get("effect_id")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|eff| call_meta.get(eff))
-                    .or_else(|| {
-                        let cid = payload
-                            .get("tool_call_id")
-                            .and_then(serde_json::Value::as_str)?;
-                        call_meta.get(&format!(
-                            "tc:{}:{cid}",
-                            entry.turn_id.map_or(String::new(), |t| t.to_string())
-                        ))
-                    });
-                let Some((tool_name, inp)) = meta else {
-                    continue;
-                };
-                match tool_name.as_str() {
+                match record.tool_name.as_str() {
                     "read_file" => {
+                        if payload
+                            .get("truncated")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
                         let out = payload.get("output").cloned().or_else(|| {
                             payload
                                 .get("provider_content")
@@ -7206,11 +7401,16 @@ fn recover_prior_file_lines_from_transcript(
                                 .get("start_line")
                                 .and_then(serde_json::Value::as_u64)
                                 .unwrap_or(1)
-                                == 1
+                                <= 1
                             && !out
                                 .get("has_more")
                                 .and_then(serde_json::Value::as_bool)
                                 .unwrap_or(false)
+                            && out
+                                .get("total_lines")
+                                .and_then(serde_json::Value::as_u64)
+                                .zip(out.get("end_line").and_then(serde_json::Value::as_u64))
+                                .is_none_or(|(total, end)| total == end)
                             && let Some(text) =
                                 out.get("content").and_then(serde_json::Value::as_str)
                         {
@@ -7218,30 +7418,68 @@ fn recover_prior_file_lines_from_transcript(
                         }
                     }
                     "write_file" => {
-                        if let Some(text) = inp.get("content").and_then(serde_json::Value::as_str) {
-                            current = Some(text.to_owned());
-                        }
+                        last_mutation_seq = Some(entry.sequence);
+                        current = record
+                            .input
+                            .get("content")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned);
                     }
                     "edit_file" => {
-                        if let (Some(prev), Some(before), Some(after)) = (
-                            current.as_mut(),
-                            inp.get("before")
-                                .or_else(|| inp.get("anchor"))
-                                .and_then(serde_json::Value::as_str),
-                            inp.get("after").and_then(serde_json::Value::as_str),
-                        ) {
-                            let replace_all = inp
-                                .get("replace_all")
-                                .and_then(serde_json::Value::as_bool)
-                                .unwrap_or(false);
-                            if prev.contains(before) {
-                                *prev = if replace_all {
-                                    prev.replace(before, after)
-                                } else {
-                                    prev.replacen(before, after, 1)
-                                };
-                            }
+                        last_mutation_seq = Some(entry.sequence);
+                        let Some(prev) = current.as_mut() else {
+                            continue;
+                        };
+                        let before = record
+                            .input
+                            .get("before")
+                            .or_else(|| record.input.get("anchor"))
+                            .or_else(|| record.input.get("old_string"))
+                            .and_then(serde_json::Value::as_str);
+                        let after = record
+                            .input
+                            .get("after")
+                            .or_else(|| record.input.get("new_string"))
+                            .and_then(serde_json::Value::as_str);
+                        let replace_all = record
+                            .input
+                            .get("replace_all")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        let (Some(before), Some(after)) = (before, after) else {
+                            current = None;
+                            continue;
+                        };
+                        if before.is_empty() {
+                            current = None;
+                            continue;
                         }
+                        let exact_count = prev.match_indices(before).count();
+                        let count = if replace_all {
+                            exact_count
+                        } else {
+                            usize::from(exact_count == 1)
+                        };
+                        if count == 0 {
+                            current = None;
+                            continue;
+                        }
+                        let removed = count.saturating_mul(before.len());
+                        let next_len = prev
+                            .len()
+                            .saturating_sub(removed)
+                            .checked_add(count.saturating_mul(after.len()));
+                        if count.checked_mul(after.len()).is_none()
+                            || next_len.is_none_or(|len| len > MAX_TRANSCRIPT_EDIT_BYTES)
+                        {
+                            current = None;
+                            continue;
+                        }
+                        *prev = if replace_all {
+                            prev.replace(before, after)
+                        } else {
+                            prev.replacen(before, after, 1)
+                        };
                     }
                     _ => {}
                 }
@@ -7249,7 +7487,44 @@ fn recover_prior_file_lines_from_transcript(
             _ => {}
         }
     }
-    current.map(|text| text.lines().map(str::to_owned).collect())
+    TranscriptPriorState {
+        content: current.map(|text| PriorFileContent {
+            lines: text.lines().map(str::to_owned).collect(),
+            exact_text: Some(text),
+        }),
+        last_mutation_seq,
+    }
+}
+
+fn maybe_request_pending_overwrite_preview(model: &mut SessionUiModel) -> Vec<SessionUiAction> {
+    let Some((session_id, request_id)) = model.selected_session().and_then(|session| {
+        let SessionPendingRequest::Permission { request_id, .. } = session.pending.as_ref()? else {
+            return None;
+        };
+        Some((session.session_id, request_id.clone()))
+    }) else {
+        model.requested_permission_preview = None;
+        return Vec::new();
+    };
+    if !model.viewer.initialized {
+        return Vec::new();
+    }
+    if model
+        .requested_permission_preview
+        .as_ref()
+        .is_some_and(|(sid, rid)| *sid == session_id && *rid == request_id)
+    {
+        return Vec::new();
+    }
+    model.requested_permission_preview = Some((session_id, request_id));
+    if let Some(path) = pending_write_overwrite_needing_preview(model) {
+        let preview_req_id = model.begin_viewer_preview();
+        return vec![SessionUiAction::ViewerLoadPreview {
+            request_id: preview_req_id,
+            path,
+        }];
+    }
+    Vec::new()
 }
 
 fn pending_write_overwrite_needing_preview(model: &SessionUiModel) -> Option<String> {
@@ -7261,7 +7536,8 @@ fn pending_write_overwrite_needing_preview(model: &SessionUiModel) -> Option<Str
         if entry.kind != TranscriptKind::ToolCall {
             return None;
         }
-        let desc = entry.payload.as_ref()?.get("descriptor")?;
+        let payload = entry.payload.as_ref()?;
+        let desc = payload.get("descriptor").unwrap_or(payload);
         (desc.get("effect_id").and_then(serde_json::Value::as_str) == Some(request_id))
             .then_some(desc)
     })?;
@@ -7271,24 +7547,31 @@ fn pending_write_overwrite_needing_preview(model: &SessionUiModel) -> Option<Str
     let input = descriptor.get("input")?;
     let raw_path = input.get("path").and_then(serde_json::Value::as_str)?;
     let norm = normalize_synthetic_diff_rel_path(raw_path);
+    let prior = inspect_prior_file_in_transcript(session, &norm, request_id);
     let is_overwrite =
         input
             .get("create_intent")
             .and_then(serde_json::Value::as_bool)
             == Some(false)
             || input.get("precondition").is_some()
+            || prior.last_mutation_seq.is_some()
             || model.viewer.tree.iter().any(|entry| {
                 !entry.is_dir && normalize_synthetic_diff_rel_path(&entry.path) == norm
+            })
+            || model.viewer.git_changes.iter().any(|change| {
+                normalize_synthetic_diff_rel_path(&change.path) == norm
+                    && change.status != ViewerGitStatus::Deleted
             });
     if !is_overwrite {
         return None;
     }
-    let already_have_preview = model.viewer.active_preview.as_ref().is_some_and(|p| {
-        normalize_synthetic_diff_rel_path(&p.path) == norm && p.unsupported_reason.is_none()
-    });
-    if already_have_preview
-        || recover_prior_file_lines_from_transcript(session, &norm, request_id).is_some()
-    {
+    let already_have_preview = model
+        .viewer
+        .active_preview
+        .as_ref()
+        .is_some_and(|p| normalize_synthetic_diff_rel_path(&p.path) == norm)
+        && model.preview_is_fresh_after_mutation(session.session_id, prior.last_mutation_seq);
+    if already_have_preview || prior.content.is_some() {
         return None;
     }
     Some(norm)
@@ -7349,24 +7632,30 @@ fn pending_permission_synthetic_diff(model: &SessionUiModel) -> Option<ViewerFil
         "write_file" => {
             let content = input.get("content").and_then(serde_json::Value::as_str)?;
             let new_rows: Vec<&str> = content.lines().collect();
-            let old_lines = model
-                .viewer
-                .active_preview
-                .as_ref()
-                .filter(|preview| {
-                    normalize_synthetic_diff_rel_path(&preview.path) == norm_path
-                        && preview.unsupported_reason.is_none()
+            let prior = inspect_prior_file_in_transcript(session, &norm_path, request_id);
+            let matching_preview = model.viewer.active_preview.as_ref().filter(|preview| {
+                normalize_synthetic_diff_rel_path(&preview.path) == norm_path
+                    && model.preview_is_fresh_after_mutation(
+                        session.session_id,
+                        prior.last_mutation_seq,
+                    )
+            });
+            let saw_truncated_preview = matching_preview.is_some_and(|p| p.truncated);
+            let old_content = matching_preview
+                .filter(|preview| preview.unsupported_reason.is_none() && !preview.truncated)
+                .map(|preview| PriorFileContent {
+                    lines: preview.lines.clone(),
+                    exact_text: preview.raw_text.clone(),
                 })
-                .map(|preview| preview.lines.clone())
-                .or_else(|| {
-                    recover_prior_file_lines_from_transcript(session, &norm_path, request_id)
-                });
+                .or(prior.content);
             let is_overwrite = input
                 .get("create_intent")
                 .and_then(serde_json::Value::as_bool)
                 == Some(false)
                 || input.get("precondition").is_some()
-                || old_lines.is_some()
+                || prior.last_mutation_seq.is_some()
+                || matching_preview.is_some()
+                || old_content.is_some()
                 || model.viewer.tree.iter().any(|entry| {
                     !entry.is_dir && normalize_synthetic_diff_rel_path(&entry.path) == norm_path
                 })
@@ -7385,7 +7674,8 @@ fn pending_permission_synthetic_diff(model: &SessionUiModel) -> Option<ViewerFil
                         new_line: Some(i + 1),
                     });
                 }
-            } else if let Some(old_rows) = old_lines {
+            } else if let Some(prior) = old_content {
+                let old_rows = prior.lines;
                 let mut prefix = 0usize;
                 while prefix < old_rows.len()
                     && prefix < new_rows.len()
@@ -7406,8 +7696,18 @@ fn pending_permission_synthetic_diff(model: &SessionUiModel) -> Option<ViewerFil
                 deleted = old_mid_end.saturating_sub(prefix);
                 added = new_mid_end.saturating_sub(prefix);
                 if deleted == 0 && added == 0 {
+                    let byte_identical = match prior.exact_text.as_deref() {
+                        Some(raw) => raw == content,
+                        None => {
+                            (content.is_empty() || !old_rows.is_empty()) && !content.contains('\r')
+                        }
+                    };
                     lines.push(ViewerDiffLine {
-                        text: "── No line changes (identical content overwrite) ──".into(),
+                        text: if byte_identical {
+                            "── No line changes (identical content overwrite) ──".into()
+                        } else {
+                            "── Line endings or trailing newline changed ──".into()
+                        },
                         kind: ViewerDiffLineKind::Metadata,
                         old_line: None,
                         new_line: None,
@@ -7459,8 +7759,13 @@ fn pending_permission_synthetic_diff(model: &SessionUiModel) -> Option<ViewerFil
                 }
             } else {
                 lines.push(ViewerDiffLine {
-                    text: "── Overwriting existing file (previous lines unavailable in preview) ──"
-                        .into(),
+                    text: if saw_truncated_preview {
+                        "── Overwriting existing file (prior preview truncated; showing proposed content) ──"
+                            .into()
+                    } else {
+                        "── Overwriting existing file (previous lines unavailable in preview) ──"
+                            .into()
+                    },
                     kind: ViewerDiffLineKind::Metadata,
                     old_line: None,
                     new_line: None,
@@ -10132,16 +10437,8 @@ fn composer_meta_for_width(
             return (left, right);
         }
         let left = model.startup.as_ref().map_or_else(String::new, |startup| {
-            let selected = selected_provider_model(model).map_or_else(
-                || {
-                    if startup.default_model.is_empty() {
-                        MODEL_NOT_CONFIGURED.into()
-                    } else {
-                        startup.default_model.clone()
-                    }
-                },
-                |(_, selected_model)| selected_model,
-            );
+            let selected = selected_provider_model(model)
+                .map_or_else(|| startup.default_model.clone(), |(_, m)| m);
             format!(
                 "{} · {}",
                 model.permission_mode.label(),
@@ -11118,7 +11415,10 @@ pub fn run_with_feedback_and_progress(
             let _ = crossterm::execute!(io::stdout(), crossterm::terminal::EndSynchronizedUpdate);
             draw_result?;
             model.size = drawn_size;
-            reduce(&mut model, SessionUiInput::FrameRendered);
+            let frame_actions = reduce(&mut model, SessionUiInput::FrameRendered);
+            if apply_session_actions(projection, &mut model, &mut sink, frame_actions)? {
+                return Ok(());
+            }
             redraw = false;
         }
         if guard.take_interrupted() {
@@ -19721,6 +20021,7 @@ mod tests {
                     truncated: false,
                     show_line_numbers: true,
                     unsupported_reason: None,
+                    raw_text: None,
                 },
             })),
         );
@@ -20253,6 +20554,7 @@ mod tests {
                     truncated: false,
                     show_line_numbers: true,
                     unsupported_reason: None,
+                    raw_text: None,
                 },
             })),
         );
@@ -22045,5 +22347,315 @@ mod tests {
         reduce(&mut ow_model, key(KeyCode::Left, KeyModifiers::ALT));
         assert_eq!(ow_model.viewer_h_scroll, 0);
         assert_eq!(ow_model.permission_focus, None);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn overwrite_approval_preview_rejects_truncated_previews_reused_call_ids_and_newline_mutations()
+    {
+        use latte_core::TranscriptPage;
+        let ids = SystemIdSource::default();
+        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+
+        // 1. Cold-start FrameRendered before viewer initialization defers ViewerLoadPreview
+        //    until Snapshot arrives, then dispatches ViewerLoadPreview exactly once.
+        let mut trunc_snap = snapshot(SessionLifecycle::WaitingPermission);
+        trunc_snap.active_turn_id = Some(turn_id);
+        trunc_snap.latest_turn_id = Some(turn_id);
+        trunc_snap.pending = Some(SessionPendingRequest::Permission {
+            request_id: "eff-trunc-write".into(),
+            turn_id,
+            expected_turn_revision: 2,
+            description: "Write big.txt".into(),
+        });
+        trunc_snap.transcript = TranscriptPage {
+            entries: vec![transcript_entry(
+                &ids,
+                1,
+                Some(turn_id),
+                TranscriptKind::ToolCall,
+                "Write big.txt",
+                Some(serde_json::json!({
+                    "descriptor": {
+                        "effect_id": "eff-trunc-write",
+                        "tool_call_id": "tc-trunc",
+                        "name": "write_file",
+                        "input": {
+                            "path": "big.txt",
+                            "content": "line1\nline2\n",
+                            "create_intent": false
+                        }
+                    }
+                })),
+            )],
+            next_after: Some(1),
+            has_more: false,
+        };
+        let mut trunc_model = SessionUiModel::default();
+        let _ = reduce(&mut trunc_model, SessionUiInput::Snapshot(vec![trunc_snap]));
+        assert!(
+            reduce(&mut trunc_model, SessionUiInput::FrameRendered).is_empty(),
+            "must wait until viewer is initialized before requesting preview"
+        );
+        let snap_req = trunc_model.viewer.begin_refresh();
+        let actions = reduce(
+            &mut trunc_model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::Snapshot {
+                request_id: snap_req,
+                tree: Vec::new(),
+                tree_truncated: false,
+                is_git_repo: false,
+                branch: None,
+                git_changes: Vec::new(),
+                git_error: None,
+            })),
+        );
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [SessionUiAction::ViewerLoadPreview { path, .. }] if path == "big.txt"
+            ),
+            "Snapshot arrival must trigger deferred ViewerLoadPreview: {actions:?}"
+        );
+        assert!(
+            reduce(&mut trunc_model, SessionUiInput::FrameRendered).is_empty(),
+            "must not re-request ViewerLoadPreview on subsequent frames"
+        );
+
+        // Deliver a TRUNCATED preview whose visible prefix matches `content`: must NEVER report identical overwrite!
+        let prev_req = match &actions[0] {
+            SessionUiAction::ViewerLoadPreview { request_id, .. } => *request_id,
+            other => panic!("unexpected action: {other:?}"),
+        };
+        let _ = reduce(
+            &mut trunc_model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::FilePreview {
+                request_id: prev_req,
+                preview: crate::widgets::ViewerFilePreview {
+                    path: "big.txt".into(),
+                    lines: vec!["line1".into(), "line2".into()],
+                    highlights: Vec::new(),
+                    truncated: true,
+                    show_line_numbers: true,
+                    unsupported_reason: None,
+                    raw_text: None,
+                },
+            })),
+        );
+        let trunc_diff = pending_permission_synthetic_diff(&trunc_model).expect("trunc diff");
+        assert!(
+            !trunc_diff
+                .lines
+                .iter()
+                .any(|l| l.text.contains("identical content overwrite")),
+            "truncated preview must never be treated as complete old file: {:?}",
+            trunc_diff.lines
+        );
+        assert!(
+            trunc_diff
+                .lines
+                .iter()
+                .any(|l| l.text.contains("prior preview truncated")),
+            "expected truncated warning banner: {:?}",
+            trunc_diff.lines
+        );
+
+        // 2. Cross-round reused `tool_call_id` (`"dup"`) WITHOUT `effect_id` on legacy/synthetic entries:
+        //    Round 1 reads `notes.txt` ("OLD_A\n"), Round 2 reads `other.txt` ("NEW_B\n") with the SAME `"dup"` id,
+        //    Round 3 proposes overwriting `notes.txt` with `"NEW_B\n"`. Must show `-OLD_A` / `+NEW_B`, NOT identical!
+        let mut dup_snap = snapshot(SessionLifecycle::WaitingPermission);
+        dup_snap.active_turn_id = Some(turn_id);
+        dup_snap.latest_turn_id = Some(turn_id);
+        dup_snap.pending = Some(SessionPendingRequest::Permission {
+            request_id: "eff-dup-write".into(),
+            turn_id,
+            expected_turn_revision: 3,
+            description: "Write notes.txt".into(),
+        });
+        dup_snap.transcript = TranscriptPage {
+            entries: vec![
+                transcript_entry(
+                    &ids,
+                    1,
+                    Some(turn_id),
+                    TranscriptKind::ToolCall,
+                    "Read notes.txt",
+                    Some(serde_json::json!({
+                        "tool_call_id": "dup",
+                        "name": "read_file",
+                        "input": { "path": "notes.txt" }
+                    })),
+                ),
+                transcript_entry(
+                    &ids,
+                    2,
+                    Some(turn_id),
+                    TranscriptKind::ToolResult,
+                    "ok",
+                    Some(serde_json::json!({
+                        "tool_call_id": "dup",
+                        "output": {
+                            "content": "OLD_A\n",
+                            "start_line": 1,
+                            "end_line": 1,
+                            "total_lines": 1,
+                            "has_more": false
+                        }
+                    })),
+                ),
+                transcript_entry(
+                    &ids,
+                    3,
+                    Some(turn_id),
+                    TranscriptKind::ToolCall,
+                    "Read other.txt",
+                    Some(serde_json::json!({
+                        "tool_call_id": "dup",
+                        "name": "read_file",
+                        "input": { "path": "other.txt" }
+                    })),
+                ),
+                transcript_entry(
+                    &ids,
+                    4,
+                    Some(turn_id),
+                    TranscriptKind::ToolResult,
+                    "ok",
+                    Some(serde_json::json!({
+                        "tool_call_id": "dup",
+                        "output": {
+                            "content": "NEW_B\n",
+                            "start_line": 1,
+                            "end_line": 1,
+                            "total_lines": 1,
+                            "has_more": false
+                        }
+                    })),
+                ),
+                transcript_entry(
+                    &ids,
+                    5,
+                    Some(turn_id),
+                    TranscriptKind::ToolCall,
+                    "Overwrite notes.txt",
+                    Some(serde_json::json!({
+                        "descriptor": {
+                            "effect_id": "eff-dup-write",
+                            "tool_call_id": "dup",
+                            "name": "write_file",
+                            "input": {
+                                "path": "notes.txt",
+                                "content": "NEW_B\n",
+                                "create_intent": false
+                            }
+                        }
+                    })),
+                ),
+            ],
+            next_after: Some(5),
+            has_more: false,
+        };
+        let mut dup_model = SessionUiModel::default();
+        let _ = reduce(&mut dup_model, SessionUiInput::Snapshot(vec![dup_snap]));
+        let dup_diff = pending_permission_synthetic_diff(&dup_model).expect("dup diff");
+        assert_eq!(dup_diff.deleted, 1);
+        assert_eq!(dup_diff.added, 1);
+        assert!(dup_diff.lines.iter().any(|l| l.text == "-OLD_A"));
+        assert!(dup_diff.lines.iter().any(|l| l.text == "+NEW_B"));
+
+        // 3. Trailing-newline removal (`"OLD_A\n"` -> `"OLD_A"`) must NOT claim identical content overwrite!
+        let mut nl_snap = dup_model.sessions[0].clone();
+        if let Some(last) = nl_snap.transcript.entries.last_mut() {
+            last.payload = Some(serde_json::json!({
+                "descriptor": {
+                    "effect_id": "eff-dup-write",
+                    "tool_call_id": "dup",
+                    "name": "write_file",
+                    "input": {
+                        "path": "notes.txt",
+                        "content": "OLD_A",
+                        "create_intent": false
+                    }
+                }
+            }));
+        }
+        let _ = reduce(&mut dup_model, SessionUiInput::Snapshot(vec![nl_snap]));
+        let nl_diff = pending_permission_synthetic_diff(&dup_model).expect("newline diff");
+        assert!(
+            nl_diff
+                .lines
+                .iter()
+                .any(|l| l.text.contains("Line endings or trailing newline changed")),
+            "trailing newline change must not claim identical content overwrite: {:?}",
+            nl_diff.lines
+        );
+
+        // 4. Stale `active_preview` loaded before a newer `write_file` `ToolResult` must be
+        //    superseded by the newer transcript mutation (and re-requested after a `process` run).
+        let stale_req = dup_model.begin_viewer_preview();
+        let _ = reduce(
+            &mut dup_model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::FilePreview {
+                request_id: stale_req,
+                preview: crate::widgets::ViewerFilePreview {
+                    path: "notes.txt".into(),
+                    lines: vec!["STALE_DISK".into()],
+                    highlights: Vec::new(),
+                    truncated: false,
+                    show_line_numbers: true,
+                    unsupported_reason: None,
+                    raw_text: Some("STALE_DISK\n".into()),
+                },
+            })),
+        );
+        let mut stale_snap = dup_model.sessions[0].clone();
+        stale_snap.pending = Some(SessionPendingRequest::Permission {
+            request_id: "eff-after-write".into(),
+            turn_id,
+            expected_turn_revision: 4,
+            description: "Write notes.txt again".into(),
+        });
+        stale_snap.transcript.entries.push(transcript_entry(
+            &ids,
+            6,
+            Some(turn_id),
+            TranscriptKind::ToolResult,
+            "written",
+            Some(serde_json::json!({
+                "effect_id": "eff-dup-write",
+                "tool_call_id": "dup",
+                "output": { "size": 5 }
+            })),
+        ));
+        stale_snap.transcript.entries.push(transcript_entry(
+            &ids,
+            7,
+            Some(turn_id),
+            TranscriptKind::ToolCall,
+            "Second overwrite notes.txt",
+            Some(serde_json::json!({
+                "descriptor": {
+                    "effect_id": "eff-after-write",
+                    "tool_call_id": "tc-w2",
+                    "name": "write_file",
+                    "input": {
+                        "path": "notes.txt",
+                        "content": "OLD_A\n",
+                        "create_intent": false
+                    }
+                }
+            })),
+        ));
+        let _ = reduce(&mut dup_model, SessionUiInput::Snapshot(vec![stale_snap]));
+        let post_write_diff =
+            pending_permission_synthetic_diff(&dup_model).expect("post-write diff");
+        assert!(
+            post_write_diff
+                .lines
+                .iter()
+                .any(|l| l.text.contains("Line endings or trailing newline changed")),
+            "newer write_file transcript result must supersede stale active_preview: {:?}",
+            post_write_diff.lines
+        );
     }
 }

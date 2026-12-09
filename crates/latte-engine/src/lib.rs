@@ -496,114 +496,32 @@ impl DurableSnapshotStore {
         ws.display(raw).ok()
     }
 
-    fn round_key_from_value(value: Option<&serde_json::Value>) -> Option<String> {
-        match value? {
-            serde_json::Value::Number(n) => Some(n.to_string()),
-            serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
-            _ => None,
-        }
-    }
-
-    fn round_key_from_effect_id(raw_effect_id: Option<&str>) -> Option<String> {
-        let parsed = latte_core::EffectId::new(raw_effect_id?)
-            .ok()?
-            .parse_session()?;
-        match parsed {
-            latte_core::SessionEffectKind::ToolCall { round_id, .. } => Some(round_id.to_string()),
-            latte_core::SessionEffectKind::Verification { .. } => None,
-        }
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn collect_tool_call_targets(
+    fn file_target_for_call(
         &self,
-        entries: &[latte_core::TranscriptEntry],
-    ) -> (
-        std::collections::HashMap<String, String>,
-        std::collections::HashMap<(Option<TurnId>, Option<String>, String), String>,
-    ) {
-        let mut by_effect_id = std::collections::HashMap::<String, String>::new();
-        let mut by_scoped_call =
-            std::collections::HashMap::<(Option<TurnId>, Option<String>, String), String>::new();
-        for entry in entries {
-            match entry.kind {
-                TranscriptKind::Assistant => {
-                    let round_key = Self::round_key_from_value(
-                        entry.payload.as_ref().and_then(|p| p.get("round_id")),
-                    );
-                    if let Some(calls) = entry
-                        .payload
-                        .as_ref()
-                        .and_then(|p| p.get("tool_calls"))
-                        .and_then(serde_json::Value::as_array)
-                    {
-                        for call in calls {
-                            let Some(id) = call.get("id").and_then(serde_json::Value::as_str)
-                            else {
-                                continue;
-                            };
-                            let Some(name) = call.get("name").and_then(serde_json::Value::as_str)
-                            else {
-                                continue;
-                            };
-                            if matches!(
-                                name,
-                                "read_file"
-                                    | "edit_file"
-                                    | "write_file"
-                                    | "Read"
-                                    | "Edit"
-                                    | "Write"
-                            ) && let Some(raw_p) = call
-                                .get("input")
-                                .and_then(|inp| inp.get("path").or_else(|| inp.get("file_path")))
-                                .and_then(serde_json::Value::as_str)
-                                && let Some(norm) = self.normalize_rel(raw_p)
-                            {
-                                by_scoped_call.insert(
-                                    (entry.turn_id, round_key.clone(), id.to_owned()),
-                                    norm.clone(),
-                                );
-                                by_scoped_call
-                                    .entry((entry.turn_id, None, id.to_owned()))
-                                    .or_insert(norm);
-                            }
-                        }
-                    }
-                }
-                TranscriptKind::ToolCall => {
-                    if let Some(desc) = entry.payload.as_ref().and_then(|p| p.get("descriptor"))
-                        && let Some(id) =
-                            desc.get("tool_call_id").and_then(serde_json::Value::as_str)
-                        && let Some(name) = desc.get("name").and_then(serde_json::Value::as_str)
-                        && matches!(name, "read_file" | "edit_file" | "write_file")
-                        && let Some(raw_p) = desc
-                            .get("input")
-                            .and_then(|inp| inp.get("path").or_else(|| inp.get("file_path")))
-                            .and_then(serde_json::Value::as_str)
-                        && let Some(norm) = self.normalize_rel(raw_p)
-                    {
-                        let raw_eff = desc.get("effect_id").and_then(serde_json::Value::as_str);
-                        if let Some(eff_id) = raw_eff {
-                            by_effect_id.insert(eff_id.to_owned(), norm.clone());
-                        }
-                        let round_key = Self::round_key_from_effect_id(raw_eff);
-                        by_scoped_call
-                            .insert((entry.turn_id, round_key, id.to_owned()), norm.clone());
-                        by_scoped_call.insert((entry.turn_id, None, id.to_owned()), norm);
-                    }
-                }
-                _ => {}
-            }
+        tool_name: &str,
+        input: Option<&serde_json::Value>,
+    ) -> Option<String> {
+        if !matches!(
+            tool_name,
+            "read_file" | "edit_file" | "write_file" | "Read" | "Edit" | "Write"
+        ) {
+            return None;
         }
-        (by_effect_id, by_scoped_call)
+        let raw_p = input?
+            .get("path")
+            .or_else(|| input?.get("file_path"))
+            .and_then(serde_json::Value::as_str)?;
+        self.normalize_rel(raw_p)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn recover_from_transcript(
         &self,
         session_id: SessionId,
         target_path: &str,
     ) -> Option<workspace::FileIdentity> {
+        use std::collections::{HashMap, VecDeque};
+
         let entries = if let Some(store) = &self.conversation_store {
             if let Ok(pending) = self.storage.conversation_outbox_entries(session_id)
                 && !pending.is_empty()
@@ -618,62 +536,131 @@ impl DurableSnapshotStore {
         } else {
             self.storage.conversation_outbox_entries(session_id).ok()?
         };
-        let (by_effect_id, by_scoped_call) = self.collect_tool_call_targets(&entries);
-        for entry in entries.iter().rev() {
-            if entry.kind != TranscriptKind::ToolResult {
-                continue;
-            }
-            let Some(payload) = entry.payload.as_ref() else {
-                continue;
-            };
-            let raw_eff = payload.get("effect_id").and_then(serde_json::Value::as_str);
-            let resolved_target = raw_eff
-                .and_then(|eff| by_effect_id.get(eff))
-                .or_else(|| {
+
+        let mut by_effect_id: HashMap<String, Option<String>> = HashMap::new();
+        let mut assistant_queues: HashMap<(Option<TurnId>, String), VecDeque<Option<String>>> =
+            HashMap::new();
+        let mut call_queues: HashMap<(Option<TurnId>, String), VecDeque<Option<String>>> =
+            HashMap::new();
+        let mut latest_for_target: Option<workspace::FileIdentity> = None;
+
+        for entry in &entries {
+            match entry.kind {
+                TranscriptKind::Assistant => {
+                    let Some(calls) = entry
+                        .payload
+                        .as_ref()
+                        .and_then(|p| p.get("tool_calls"))
+                        .and_then(serde_json::Value::as_array)
+                    else {
+                        continue;
+                    };
+                    assistant_queues.retain(|(tid, _), _| *tid != entry.turn_id);
+                    call_queues.retain(|(tid, _), _| *tid != entry.turn_id);
+                    for call in calls {
+                        let Some(id) = call.get("id").and_then(serde_json::Value::as_str) else {
+                            continue;
+                        };
+                        let Some(name) = call.get("name").and_then(serde_json::Value::as_str)
+                        else {
+                            continue;
+                        };
+                        let target = self.file_target_for_call(name, call.get("input"));
+                        assistant_queues
+                            .entry((entry.turn_id, id.to_owned()))
+                            .or_default()
+                            .push_back(target);
+                    }
+                }
+                TranscriptKind::ToolCall => {
+                    let Some(payload) = entry.payload.as_ref() else {
+                        continue;
+                    };
+                    let desc = payload.get("descriptor").unwrap_or(payload);
+                    let Some(name) = desc.get("name").and_then(serde_json::Value::as_str) else {
+                        continue;
+                    };
+                    let target = self.file_target_for_call(name, desc.get("input"));
+                    if let Some(eff_id) = desc.get("effect_id").and_then(serde_json::Value::as_str)
+                    {
+                        by_effect_id.insert(eff_id.to_owned(), target.clone());
+                    }
+                    if let Some(id) = desc
+                        .get("tool_call_id")
+                        .or_else(|| desc.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        if let Some(q) = assistant_queues.get_mut(&(entry.turn_id, id.to_owned())) {
+                            let _ = q.pop_front();
+                        }
+                        call_queues
+                            .entry((entry.turn_id, id.to_owned()))
+                            .or_default()
+                            .push_back(target);
+                    }
+                }
+                TranscriptKind::ToolResult => {
+                    let Some(payload) = entry.payload.as_ref() else {
+                        continue;
+                    };
                     let call_id = payload
                         .get("tool_call_id")
-                        .and_then(serde_json::Value::as_str)?;
-                    let round_key = Self::round_key_from_value(payload.get("round_id"))
-                        .or_else(|| Self::round_key_from_effect_id(raw_eff));
-                    by_scoped_call
-                        .get(&(entry.turn_id, round_key, call_id.to_owned()))
-                        .or_else(|| by_scoped_call.get(&(entry.turn_id, None, call_id.to_owned())))
-                })
-                .map(String::as_str);
-            if resolved_target != Some(target_path) {
-                continue;
+                        .and_then(serde_json::Value::as_str);
+                    let popped_target = call_id.and_then(|cid| {
+                        let key = (entry.turn_id, cid.to_owned());
+                        call_queues
+                            .get_mut(&key)
+                            .and_then(VecDeque::pop_front)
+                            .or_else(|| {
+                                assistant_queues.get_mut(&key).and_then(VecDeque::pop_front)
+                            })
+                    });
+                    let resolved_target = payload
+                        .get("effect_id")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|eff| by_effect_id.get(eff).cloned())
+                        .or(popped_target)
+                        .flatten();
+                    if resolved_target.as_deref() != Some(target_path) {
+                        continue;
+                    }
+                    if payload.get("error").is_some() {
+                        continue;
+                    }
+                    let parsed = payload.get("output").cloned().or_else(|| {
+                        payload
+                            .get("provider_content")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    });
+                    let Some(parsed) = parsed else {
+                        continue;
+                    };
+                    let Some(hash) = parsed
+                        .get("sha256")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+                    else {
+                        continue;
+                    };
+                    let size = parsed
+                        .get("size")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let modified_ns = parsed
+                        .get("modified_ns")
+                        .and_then(serde_json::Value::as_u64)
+                        .map_or(0_u128, u128::from);
+                    latest_for_target = Some(workspace::FileIdentity {
+                        hash: hash.to_owned(),
+                        size,
+                        modified_ns,
+                    });
+                }
+                _ => {}
             }
-            let Some(raw_content) = payload
-                .get("provider_content")
-                .and_then(serde_json::Value::as_str)
-            else {
-                continue;
-            };
-            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_content) else {
-                continue;
-            };
-            let Some(hash) = parsed
-                .get("sha256")
-                .and_then(serde_json::Value::as_str)
-                .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
-            else {
-                continue;
-            };
-            let size = parsed
-                .get("size")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            let modified_ns = parsed
-                .get("modified_ns")
-                .and_then(serde_json::Value::as_u64)
-                .map_or(0_u128, u128::from);
-            return Some(workspace::FileIdentity {
-                hash: hash.to_owned(),
-                size,
-                modified_ns,
-            });
         }
-        None
+        latest_for_target
     }
 }
 
@@ -2525,7 +2512,8 @@ impl EngineHandle {
     /// effect records without scanning the workspace tree; mutating `process`
     /// turns diff against the lazy pre-process baseline.
     pub fn session_turn_changed_files(&self, turn_id: TurnId) -> Result<Vec<String>, StorageError> {
-        const MAX_LAZY_BASELINE_ENTRIES: usize = 4_096;
+        const MAX_LAZY_POST_ENTRIES: usize = 16_384;
+        const MAX_METADATA_POST_ENTRIES: usize = 100_000;
         let (baseline_state, file_mutations, mutating_process_ran) =
             self.storage.session_turn_mutation_summary(turn_id)?;
         let mut changed = BTreeSet::new();
@@ -2536,7 +2524,7 @@ impl EngineHandle {
                 changed.insert(display);
             }
         }
-        match baseline_state {
+        let current = match baseline_state {
             storage::TurnBaselineState::Skipped => {
                 if self.requires_verification() && mutating_process_ran {
                     return Err(StorageError::InvalidData(
@@ -2548,21 +2536,33 @@ impl EngineHandle {
             storage::TurnBaselineState::Uncaptured if !mutating_process_ran => {
                 return Ok(changed.into_iter().collect());
             }
-            storage::TurnBaselineState::Captured | storage::TurnBaselineState::Uncaptured => {}
-        }
-        let current = if self.requires_verification() {
-            self.workspace_manifest()
-                .map_err(|error| StorageError::InvalidData(error.to_string()))?
-        } else {
-            let Some(manifest) = self
-                .tools
-                .workspace_manifest_bounded(Some(MAX_LAZY_BASELINE_ENTRIES))
-                .ok()
-                .flatten()
-            else {
-                return Ok(changed.into_iter().collect());
-            };
-            manifest
+            storage::TurnBaselineState::CapturedMetadata => {
+                let Some(manifest) = self
+                    .tools
+                    .workspace_metadata_manifest_bounded(Some(MAX_METADATA_POST_ENTRIES))
+                    .ok()
+                    .flatten()
+                else {
+                    return Ok(changed.into_iter().collect());
+                };
+                manifest
+            }
+            storage::TurnBaselineState::Captured | storage::TurnBaselineState::Uncaptured => {
+                if self.requires_verification() {
+                    self.workspace_manifest()
+                        .map_err(|error| StorageError::InvalidData(error.to_string()))?
+                } else {
+                    let Some(manifest) = self
+                        .tools
+                        .workspace_manifest_bounded(Some(MAX_LAZY_POST_ENTRIES))
+                        .ok()
+                        .flatten()
+                    else {
+                        return Ok(changed.into_iter().collect());
+                    };
+                    manifest
+                }
+            }
         };
         for path in self.storage.session_changed_files(turn_id, &current)? {
             changed.insert(path);
@@ -2572,6 +2572,7 @@ impl EngineHandle {
 
     fn capture_lazy_turn_baseline(&self, turn_id: TurnId) -> Result<(), StorageError> {
         const MAX_LAZY_BASELINE_ENTRIES: usize = 4_096;
+        const MAX_METADATA_BASELINE_ENTRIES: usize = 50_000;
         if self.requires_verification() {
             let manifest = self
                 .workspace_manifest()
@@ -2582,10 +2583,17 @@ impl EngineHandle {
             .tools
             .workspace_manifest_bounded(Some(MAX_LAZY_BASELINE_ENTRIES))
         {
-            self.storage.store_lazy_turn_baseline(turn_id, &manifest)
-        } else {
-            self.storage.mark_turn_baseline_skipped(turn_id)
+            return self.storage.store_lazy_turn_baseline(turn_id, &manifest);
         }
+        if let Ok(Some(manifest)) = self
+            .tools
+            .workspace_metadata_manifest_bounded(Some(MAX_METADATA_BASELINE_ENTRIES))
+        {
+            return self
+                .storage
+                .store_lazy_turn_baseline_with_mode(turn_id, &manifest, 3);
+        }
+        self.storage.mark_turn_baseline_skipped(turn_id)
     }
     /// Persists the actual configured verification result under the linked
     /// child's current fenced revision/effect epoch.  This is deliberately
@@ -9685,5 +9693,307 @@ mod tool_effect_tests {
             std::fs::read_to_string(root.path().join("target.txt")).unwrap(),
             "externally mutated\n"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn legacy_transcript_reused_call_ids_and_large_unverified_repo_changed_files_do_not_cross_wire_or_drop()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("state.db");
+        let conv_dir = root.path().join("sessions");
+        std::fs::write(root.path().join("a.txt"), "alpha_v1\n").unwrap();
+        std::fs::write(root.path().join("b.txt"), "beta_v1\n").unwrap();
+        let id_a = workspace::WorkspacePath::identity(&root.path().join("a.txt")).unwrap();
+        let id_b = workspace::WorkspacePath::identity(&root.path().join("b.txt")).unwrap();
+
+        let ids = SystemIdSource::default();
+        let sid = SessionId::from_uuid(ids.next_uuid_v7());
+        let tid_legacy = TurnId::from_uuid(ids.next_uuid_v7());
+
+        // 1. Seed a legacy session transcript (NO `effect_id` and NO `round_id` anywhere) that
+        //    reuses `tool_call_id = "dup"` across 3 rounds (`a.txt`, `b.txt`, and `list_directory`).
+        {
+            let engine = EngineBuilder::new()
+                .workspace_root(root.path())
+                .database_path(&db_path)
+                .conversation_root(&conv_dir)
+                .permission_mode(latte_core::PermissionMode::FullAuto)
+                .build()
+                .unwrap();
+            let lease = engine.acquire_session_lease(sid, 1, 30_000).unwrap();
+            let snap = engine
+                .create_session_v2(
+                    sid,
+                    tid_legacy,
+                    test_session_binding(),
+                    "legacy dup call ids",
+                    1,
+                )
+                .unwrap();
+            let mut rev_s = snap.session_revision;
+            let mut rev_t = snap.turns[0].turn_revision;
+            let running = engine
+                .commit_session_turn_update(
+                    SessionCommitRequest {
+                        session_id: sid,
+                        turn_id: tid_legacy,
+                        expected_session_revision: rev_s,
+                        expected_turn_revision: rev_t,
+                        command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                        request_id: None,
+                        effect_id: None,
+                        update: CommitSessionTurnUpdate::Start {
+                            source_key: "legacy:start".into(),
+                        },
+                    },
+                    &lease,
+                    2,
+                )
+                .unwrap()
+                .snapshot;
+            rev_s = running.session_revision;
+            rev_t = running.turns[0].turn_revision;
+
+            let legacy_cards = [
+                (
+                    "legacy:r1:assistant",
+                    TranscriptKind::Assistant,
+                    serde_json::json!({
+                        "tool_calls": [{ "id": "dup", "name": "read_file", "input": { "path": "a.txt" } }]
+                    }),
+                ),
+                (
+                    "legacy:r1:res",
+                    TranscriptKind::ToolResult,
+                    serde_json::json!({
+                        "tool_call_id": "dup",
+                        "provider_content": serde_json::json!({
+                            "content": "alpha_v1\n",
+                            "sha256": id_a.hash,
+                            "size": id_a.size
+                        }).to_string()
+                    }),
+                ),
+                (
+                    "legacy:r2:call",
+                    TranscriptKind::ToolCall,
+                    serde_json::json!({
+                        "tool_call_id": "dup",
+                        "name": "read_file",
+                        "input": { "path": "b.txt" }
+                    }),
+                ),
+                (
+                    "legacy:r2:res",
+                    TranscriptKind::ToolResult,
+                    serde_json::json!({
+                        "tool_call_id": "dup",
+                        "provider_content": serde_json::json!({
+                            "content": "beta_v1\n",
+                            "sha256": id_b.hash,
+                            "size": id_b.size
+                        }).to_string()
+                    }),
+                ),
+                (
+                    "legacy:r3:call",
+                    TranscriptKind::ToolCall,
+                    serde_json::json!({
+                        "tool_call_id": "dup",
+                        "name": "list_directory",
+                        "input": { "path": "." }
+                    }),
+                ),
+                (
+                    "legacy:r3:res",
+                    TranscriptKind::ToolResult,
+                    serde_json::json!({
+                        "tool_call_id": "dup",
+                        "provider_content": "{\"entries\":[\"a.txt\",\"b.txt\"]}"
+                    }),
+                ),
+            ];
+            for (idx, (sk, kind, payload)) in legacy_cards.into_iter().enumerate() {
+                let updated = engine
+                    .commit_session_turn_update(
+                        SessionCommitRequest {
+                            session_id: sid,
+                            turn_id: tid_legacy,
+                            expected_session_revision: rev_s,
+                            expected_turn_revision: rev_t,
+                            command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                            request_id: None,
+                            effect_id: None,
+                            update: CommitSessionTurnUpdate::AppendTranscript {
+                                source_key: sk.into(),
+                                kind,
+                                text: "legacy".into(),
+                                payload: Some(payload),
+                            },
+                        },
+                        &lease,
+                        10 + u64::try_from(idx).unwrap(),
+                    )
+                    .unwrap()
+                    .snapshot;
+                rev_s = updated.session_revision;
+                rev_t = updated.turns[0].turn_revision;
+            }
+            let _ = engine
+                .commit_session_turn_update(
+                    SessionCommitRequest {
+                        session_id: sid,
+                        turn_id: tid_legacy,
+                        expected_session_revision: rev_s,
+                        expected_turn_revision: rev_t,
+                        command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                        request_id: None,
+                        effect_id: None,
+                        update: CommitSessionTurnUpdate::Complete {
+                            source_key: "legacy:complete".into(),
+                            handoff: latte_core::Handoff {
+                                summary: "done".into(),
+                                files_changed: Vec::new(),
+                                evidence: Vec::new(),
+                            },
+                        },
+                    },
+                    &lease,
+                    25,
+                )
+                .unwrap();
+            engine.release_lease(&lease).unwrap();
+        }
+
+        // Reopen engine cold (empty SQLite file_snapshots table -> forces `recover_from_transcript`):
+        // both `a.txt` and `b.txt` must recover their own exact hashes (`id_a` vs `id_b`) without cross-wiring!
+        {
+            let reopened = EngineBuilder::new()
+                .workspace_root(root.path())
+                .database_path(&db_path)
+                .conversation_root(&conv_dir)
+                .permission_mode(latte_core::PermissionMode::FullAuto)
+                .build()
+                .unwrap();
+            let snap_store = DurableSnapshotStore {
+                storage: Arc::clone(&reopened.storage),
+                conversation_store: reopened.conversation_store.clone(),
+                workspace_root: root.path().to_path_buf(),
+            };
+            let rec_a = snap_store
+                .recover_from_transcript(sid, "a.txt")
+                .expect("recover a.txt");
+            let rec_b = snap_store
+                .recover_from_transcript(sid, "b.txt")
+                .expect("recover b.txt");
+            assert_eq!(rec_a.hash, id_a.hash);
+            assert_eq!(rec_b.hash, id_b.hash);
+            assert_ne!(rec_a.hash, rec_b.hash);
+        }
+
+        // 2. Large unverified workspace (> 4,096 files): `capture_lazy_turn_baseline` must NOT skip
+        //    and drop changed files; `session_turn_changed_files` must report shell-created/edited paths!
+        let large_dir = tempfile::tempdir().unwrap();
+        for bucket in 0..42_u32 {
+            let sub = large_dir.path().join(format!("pkg_{bucket:02}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for item in 0..100_u32 {
+                std::fs::write(sub.join(format!("f_{item:03}.txt")), "seed\n").unwrap();
+            }
+        }
+        let large_engine = EngineBuilder::new()
+            .workspace_root(large_dir.path())
+            .permission_mode(latte_core::PermissionMode::FullAuto)
+            .build()
+            .unwrap();
+        let large_session = SessionId::from_uuid(ids.next_uuid_v7());
+        let large_turn = TurnId::from_uuid(ids.next_uuid_v7());
+        let large_lease = large_engine
+            .acquire_session_lease(large_session, 1, 30_000)
+            .unwrap();
+        let large_init = large_engine
+            .create_session_v2(
+                large_session,
+                large_turn,
+                test_session_binding(),
+                "large unverified repo mutation",
+                1,
+            )
+            .unwrap();
+        let large_running = large_engine
+            .commit_session_turn_update(
+                SessionCommitRequest {
+                    session_id: large_session,
+                    turn_id: large_turn,
+                    expected_session_revision: large_init.session_revision,
+                    expected_turn_revision: large_init.turns[0].turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    request_id: None,
+                    effect_id: None,
+                    update: CommitSessionTurnUpdate::Start {
+                        source_key: "large:start".into(),
+                    },
+                },
+                &large_lease,
+                2,
+            )
+            .unwrap()
+            .snapshot;
+        let proc_eff: latte_core::EffectId = "eff-large-proc".parse().unwrap();
+        let SessionEffectPrepareOutcome::Prepared(prep_proc) = large_engine
+            .prepare_or_reject_session_effect(
+                SessionEffectRequest {
+                    session_id: large_session,
+                    turn_id: large_turn,
+                    expected_session_revision: large_running.session_revision,
+                    expected_turn_revision: large_running.turns[0].turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    source_key: "large:prep-proc".into(),
+                    authority: EffectAuthority {
+                        effect_id: proc_eff.clone(),
+                        tool_call_id: "call-large-proc".into(),
+                        name: "process".into(),
+                        input: json!({ "shell": "echo mutate > shell_out.txt" }),
+                        attempt: 1,
+                    },
+                },
+                &large_lease,
+                3,
+            )
+            .unwrap()
+        else {
+            panic!("expected Prepared process in FullAuto");
+        };
+        let _started_proc = large_engine
+            .start_session_effect(
+                SessionEffectStartRequest {
+                    session_id: large_session,
+                    turn_id: large_turn,
+                    expected_session_revision: prep_proc.snapshot.session_revision,
+                    expected_turn_revision: prep_proc.snapshot.turns[0].turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    source_key: "large:start-proc".into(),
+                    effect_id: proc_eff,
+                },
+                prep_proc.operation_digest,
+                &large_lease,
+                4,
+            )
+            .unwrap();
+        // `start_session_effect` triggered `capture_lazy_turn_baseline` on the 4,200-file workspace!
+        std::fs::write(
+            large_dir.path().join("pkg_00/f_005.txt"),
+            "mutated_by_shell\n",
+        )
+        .unwrap();
+        std::fs::write(large_dir.path().join("shell_out.txt"), "created_by_shell\n").unwrap();
+        let large_changed = large_engine.session_turn_changed_files(large_turn).unwrap();
+        assert_eq!(
+            large_changed,
+            vec!["pkg_00/f_005.txt".to_owned(), "shell_out.txt".to_owned()],
+            "large unverified workspace (>4,096 files) must not return an empty changed-file list"
+        );
+        large_engine.release_lease(&large_lease).unwrap();
     }
 }

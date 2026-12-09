@@ -74,7 +74,7 @@ pub struct ViewerTreeEntry {
 }
 
 /// Read-only syntax-highlighted preview for a single relative workspace file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ViewerFilePreview {
     pub path: String,
     pub lines: Vec<String>,
@@ -82,6 +82,9 @@ pub struct ViewerFilePreview {
     pub truncated: bool,
     pub show_line_numbers: bool,
     pub unsupported_reason: Option<String>,
+    /// Exact raw UTF-8 file text when `!truncated && unsupported_reason.is_none()`,
+    /// used to distinguish byte-identical overwrites from trailing-newline or CRLF changes.
+    pub raw_text: Option<String>,
 }
 
 /// Line-count statistics projected from `latte-lens` (`git diff --numstat`).
@@ -94,6 +97,7 @@ pub struct ViewerDiffStat {
 
 impl ViewerDiffStat {
     /// Formats a compact right-aligned badge (` bin`, ` +a -d`, or empty).
+    #[cfg(test)]
     #[must_use]
     pub fn format_badge(self) -> String {
         if self.binary {
@@ -1546,6 +1550,7 @@ mod tests {
                 truncated: false,
                 show_line_numbers: true,
                 unsupported_reason: None,
+                raw_text: None,
             },
         }));
         assert!(proj.active_preview.is_none());
@@ -1558,6 +1563,7 @@ mod tests {
                 truncated: false,
                 show_line_numbers: true,
                 unsupported_reason: None,
+                raw_text: None,
             },
         }));
         assert_eq!(
