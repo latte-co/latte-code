@@ -14,7 +14,7 @@ latte-engine.workspace=true
 latte-headless={path="../latte-headless",version="0.1.0"}
 latte-server={path="../latte-server",version="0.1.0"}
 latte-tui={path="../latte-tui",version="0.1.0"}
-latte-lens={git="https://github.com/latte-co/latte-lens",rev="26bdebfac0256bf894efac177f91e27431c37b97",version="0.3.0",default-features=false}
+latte-lens={git="https://github.com/latte-co/latte-lens",rev="85658396e58d24346af7dd4d73c35b7e2fac53c8",version="0.4.0",default-features=false}
 tokio={workspace=true,features=["net"]}
 serde_json.workspace=true
 serde.workspace=true
@@ -35,7 +35,7 @@ ratatui.workspace=true
 crossterm.workspace=true
 temp-env="0.3"
 axum="0.8"
-latte-term-test={git="https://github.com/latte-co/latte-lens",rev="26bdebfac0256bf894efac177f91e27431c37b97",version="0.1.0"}
+latte-term-test={git="https://github.com/latte-co/latte-lens",rev="85658396e58d24346af7dd4d73c35b7e2fac53c8",version="0.1.0"}
 tokio={workspace=true,features=["net","macros","rt-multi-thread"]}
 [lints]
 workspace=true
