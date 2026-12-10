@@ -13164,7 +13164,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_metadata_baseline_mode_is_treated_as_skipped() {
+    fn uncaptured_and_legacy_metadata_baselines_are_skipped() {
         let store = Storage::memory().unwrap();
         let ids = SystemIdSource::default();
         let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
@@ -13180,6 +13180,20 @@ mod tests {
                 1,
             )
             .unwrap();
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turn_baselines SET manifest_json='{}', captured=0 WHERE turn_id=?1",
+                [turn_id.to_string()],
+            )
+            .unwrap();
+
+        store.mark_turn_baseline_skipped(turn_id).unwrap();
+        let (state, _, _) = store.session_turn_mutation_summary(turn_id).unwrap();
+        assert_eq!(state, TurnBaselineState::Skipped);
+
         store
             .connection
             .lock()
