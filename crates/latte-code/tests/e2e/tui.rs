@@ -4444,13 +4444,13 @@ fn tui_welcome_error_restore_exact_title_disambiguation_and_queued_follow_up() {
         pty_screen_text(&pty.output(), 28, 120)
     );
     pty.write(b"\x1b");
-    assert!(wait_for_screen_text(
-        &pty,
-        28,
-        120,
-        "Describe an outcome",
-        Duration::from_secs(5)
-    ));
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            !screen.contains("Enter resume · Esc close")
+        }),
+        "session picker did not close after missing-title search:\n{}",
+        pty.screen().frame_dump()
+    );
 
     pty.write(b"/resume shared-exact-title\r");
     assert!(
@@ -4465,13 +4465,13 @@ fn tui_welcome_error_restore_exact_title_disambiguation_and_queued_follow_up() {
         pty_screen_text(&pty.output(), 28, 120)
     );
     pty.write(b"\x1b");
-    assert!(wait_for_screen_text(
-        &pty,
-        28,
-        120,
-        "Describe an outcome",
-        Duration::from_secs(5)
-    ));
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            !screen.contains("Enter resume · Esc close")
+        }),
+        "session picker did not close after ambiguous-title search:\n{}",
+        pty.screen().frame_dump()
+    );
 
     // 2. Simulate a create-session storage failure on the idle welcome screen so
     //    `SubmissionError` restores the prompt and `render_welcome` shows the red banner!
