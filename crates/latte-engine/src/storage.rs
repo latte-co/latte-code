@@ -337,7 +337,6 @@ pub(crate) struct VerificationRecord {
 pub(crate) enum TurnBaselineState {
     Uncaptured,
     Captured,
-    CapturedMetadata,
     Skipped,
 }
 
@@ -4550,10 +4549,11 @@ impl Storage {
             })?;
         let baseline: std::collections::BTreeMap<String, String> =
             serde_json::from_str(&baseline_json).map_err(invalid_json)?;
-        let baseline_state = if captured_raw < 0 {
+        let baseline_state = if captured_raw < 0 || captured_raw == 3 {
+            // Mode 3 was the legacy size+mtime metadata baseline. It cannot
+            // prove the absence of timestamp-preserving content rewrites, so
+            // treat it as uncaptured for exact change enumeration.
             TurnBaselineState::Skipped
-        } else if captured_raw == 3 {
-            TurnBaselineState::CapturedMetadata
         } else if captured_raw > 0 || !baseline.is_empty() {
             TurnBaselineState::Captured
         } else {
@@ -13161,6 +13161,38 @@ mod tests {
         let allowed = commit_linked(&store, &ids, &ask_lease, &ask, ask_turn, CommitSessionTurnUpdate::ResolvePermission { source_key: "ask:allow".into(), request_id: "ask-matrix".into(), allow: true, rebound_operation_digest: None }, 34).snapshot;
         store.connection.lock().unwrap().execute("UPDATE pending_permissions SET turn_revision=999 WHERE effect_id='ask-matrix'", []).unwrap(); assert!(start_ask(&allowed, "ask:stale").unwrap_err().to_string().contains("stale, mismatched, or consumed"));
         store.connection.lock().unwrap().execute("DELETE FROM pending_permissions WHERE effect_id='ask-matrix'", []).unwrap(); assert!(start_ask(&allowed, "ask:missing-auth").unwrap_err().to_string().contains("no durable allow authorization")); { let conn = store.connection.lock().unwrap(); conn.execute("UPDATE effects SET status='unknown' WHERE effect_id='ask-matrix'", []).unwrap(); conn.execute("DELETE FROM session_active_turns WHERE session_id=?1", [ask_session.to_string()]).unwrap(); conn.execute("UPDATE sessions SET lifecycle='reconciliation_required',latest_turn_id=?1 WHERE session_id=?2", params![ask_turn.to_string(), ask_session.to_string()]).unwrap(); } assert!(store.commit_session_turn_update(&SessionCommitRequest { session_id: ask_session, turn_id: ask_turn, expected_session_revision: allowed.session_revision, expected_turn_revision: allowed.turns[0].turn_revision, command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()), request_id: None, effect_id: None, update: CommitSessionTurnUpdate::ReconcileUnknownEffect { source_key: "ask:invalid-recovered".into(), effect_id: "ask-matrix".parse().unwrap(), effect_stage_marker_json: "{}".into() } }, &ask_lease, 36).unwrap_err().to_string().contains("requires an interrupted child"));
+    }
+
+    #[test]
+    fn legacy_metadata_baseline_mode_is_treated_as_skipped() {
+        let store = Storage::memory().unwrap();
+        let ids = SystemIdSource::default();
+        let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
+        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+        store
+            .create_session_v2(
+                session_id,
+                turn_id,
+                &session_binding(),
+                "/workspace",
+                "legacy metadata baseline",
+                &std::collections::BTreeMap::new(),
+                1,
+            )
+            .unwrap();
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turn_baselines SET manifest_json='{}', captured=3 WHERE turn_id=?1",
+                [turn_id.to_string()],
+            )
+            .unwrap();
+
+        let (state, _, _) = store.session_turn_mutation_summary(turn_id).unwrap();
+
+        assert_eq!(state, TurnBaselineState::Skipped);
     }
 
     #[test]

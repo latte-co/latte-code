@@ -387,6 +387,14 @@ pub struct SessionEffectPrepared {
 /// Redacted public view accompanying an engine-prepared or engine-started v2
 /// effect. It is structurally separate from [`EffectAuthority`] so redacted
 /// projections cannot be mistaken for executable authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertifiedContentIdentity {
+    /// Exact UTF-8 byte length before session redaction.
+    pub content_bytes: u64,
+    /// SHA-256 of the exact UTF-8 bytes before session redaction.
+    pub content_sha256: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EffectView {
     pub effect_id: latte_core::EffectId,
@@ -394,6 +402,11 @@ pub struct EffectView {
     pub name: String,
     pub input: Value,
     pub attempt: u64,
+    /// Engine-derived identity for a raw `write_file` payload. Legacy pending
+    /// descriptors omit this field, so callers must not treat metadata inside
+    /// `input` as certified when it is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certified_content: Option<CertifiedContentIdentity>,
 }
 
 impl EffectView {
@@ -404,14 +417,27 @@ impl EffectView {
         let effect_id =
             latte_core::EffectId::new(redacted_id).unwrap_or_else(|_| authority.effect_id.clone());
         let mut input = latte_core::redact_session_value(authority.input.clone());
-        if authority.name == "write_file"
-            && let Some(raw_content) = authority.input.get("content").and_then(Value::as_str)
-            && let Some(obj) = input.as_object_mut()
-        {
-            obj.entry("content_bytes")
-                .or_insert_with(|| Value::from(raw_content.len() as u64));
-            obj.entry("content_sha256")
-                .or_insert_with(|| Value::String(sha256_hex(raw_content.as_bytes())));
+        let mut certified_content = None;
+        if let Some(obj) = input.as_object_mut() {
+            // These are engine-certified write identity claims, not generic
+            // tool inputs. Discard model-supplied values for every effect and
+            // only restore them when the raw authority is a string write.
+            obj.remove("content_bytes");
+            obj.remove("content_sha256");
+            if authority.name == "write_file"
+                && let Some(raw_content) = authority.input.get("content").and_then(Value::as_str)
+            {
+                let identity = CertifiedContentIdentity {
+                    content_bytes: raw_content.len() as u64,
+                    content_sha256: sha256_hex(raw_content.as_bytes()),
+                };
+                obj.insert("content_bytes".into(), Value::from(identity.content_bytes));
+                obj.insert(
+                    "content_sha256".into(),
+                    Value::String(identity.content_sha256.clone()),
+                );
+                certified_content = Some(identity);
+            }
         }
         Self {
             effect_id,
@@ -419,6 +445,7 @@ impl EffectView {
             name: latte_core::redact_session_text(&authority.name),
             input,
             attempt: authority.attempt,
+            certified_content,
         }
     }
 }
@@ -2551,10 +2578,6 @@ impl EngineHandle {
             storage::TurnBaselineState::Uncaptured if !mutating_process_ran => {
                 return Ok(changed.into_iter().collect());
             }
-            storage::TurnBaselineState::CapturedMetadata => self
-                .tools
-                .workspace_metadata_manifest()
-                .map_err(|error| StorageError::InvalidData(error.to_string()))?,
             storage::TurnBaselineState::Captured | storage::TurnBaselineState::Uncaptured => {
                 if self.requires_verification() {
                     self.workspace_manifest()
@@ -2579,26 +2602,19 @@ impl EngineHandle {
     }
 
     fn capture_lazy_turn_baseline(&self, turn_id: TurnId) -> Result<(), StorageError> {
-        const MAX_LAZY_BASELINE_ENTRIES: usize = 4_096;
         if self.requires_verification() {
             let manifest = self
                 .workspace_manifest()
                 .map_err(|error| StorageError::InvalidData(error.to_string()))?;
             return self.storage.store_lazy_turn_baseline(turn_id, &manifest);
         }
-        if let Some(manifest) = self
-            .tools
-            .workspace_manifest_bounded(Some(MAX_LAZY_BASELINE_ENTRIES))
-            .map_err(|error| StorageError::InvalidData(error.to_string()))?
-        {
-            return self.storage.store_lazy_turn_baseline(turn_id, &manifest);
-        }
+        // Unverified large repositories still need content identities: an
+        // mtime/size fallback silently misses timestamp-preserving rewrites.
         let manifest = self
             .tools
-            .workspace_metadata_manifest()
+            .workspace_manifest_lenient()
             .map_err(|error| StorageError::InvalidData(error.to_string()))?;
-        self.storage
-            .store_lazy_turn_baseline_with_mode(turn_id, &manifest, 3)
+        self.storage.store_lazy_turn_baseline(turn_id, &manifest)
     }
     /// Persists the actual configured verification result under the linked
     /// child's current fenced revision/effect epoch.  This is deliberately
@@ -9700,6 +9716,92 @@ mod tool_effect_tests {
         );
     }
 
+    #[test]
+    fn effect_view_overwrites_untrusted_write_identity_metadata() {
+        let authority = EffectAuthority {
+            effect_id: "eff-forged-view".parse().unwrap(),
+            tool_call_id: "call-forged-view".into(),
+            name: "write_file".into(),
+            input: json!({
+                "path": "crlf.txt",
+                "content": "alpha\r\nbeta\r\n",
+                "content_bytes": 1,
+                "content_sha256": "forged"
+            }),
+            attempt: 1,
+        };
+
+        let view = EffectView::from_authority(&authority);
+
+        assert_eq!(view.input["content"], json!("alpha\nbeta\n"));
+        assert_eq!(view.input["content_bytes"], json!(13));
+        assert_eq!(
+            view.input["content_sha256"],
+            json!(sha256_hex(b"alpha\r\nbeta\r\n"))
+        );
+        assert_eq!(
+            view.certified_content,
+            Some(CertifiedContentIdentity {
+                content_bytes: 13,
+                content_sha256: sha256_hex(b"alpha\r\nbeta\r\n"),
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&view).unwrap()["certified_content"]["content_bytes"],
+            json!(13)
+        );
+    }
+
+    #[test]
+    fn effect_view_removes_identity_metadata_without_certified_write_content() {
+        let cases = [
+            ("read_file", json!({"path": "a.txt"})),
+            (
+                "edit_file",
+                json!({"path": "a.txt", "before": "a", "after": "b"}),
+            ),
+            ("write_file", json!({"path": "a.txt"})),
+            ("write_file", json!({"path": "a.txt", "content": 42})),
+        ];
+
+        for (name, mut input) in cases {
+            input["content_bytes"] = json!(1);
+            input["content_sha256"] = json!("forged");
+            let authority = EffectAuthority {
+                effect_id: "eff-forged-view".parse().unwrap(),
+                tool_call_id: "call-forged-view".into(),
+                name: name.into(),
+                input,
+                attempt: 1,
+            };
+
+            let view = EffectView::from_authority(&authority);
+
+            assert!(
+                view.input.get("content_bytes").is_none(),
+                "{name}: {view:?}"
+            );
+            assert!(
+                view.input.get("content_sha256").is_none(),
+                "{name}: {view:?}"
+            );
+            assert!(view.certified_content.is_none(), "{name}: {view:?}");
+        }
+
+        let legacy: EffectView = serde_json::from_value(json!({
+            "effect_id": "eff-forged-view",
+            "tool_call_id": "call-forged-view",
+            "name": "write_file",
+            "input": {
+                "content_bytes": 6,
+                "content_sha256": "forged"
+            },
+            "attempt": 1
+        }))
+        .unwrap();
+        assert!(legacy.certified_content.is_none());
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn legacy_transcript_reused_call_ids_and_large_unverified_repo_changed_files_do_not_cross_wire_or_drop()
@@ -9993,23 +10095,41 @@ mod tool_effect_tests {
                     large_engine
                         .prepare_or_reject_session_effect(proc_req, &large_lease, 3)
                         .unwrap(),
-                    SessionEffectPrepareOutcome::Rejected(_)
+                    SessionEffectPrepareOutcome::Rejected { .. }
                 ),
                 "Windows process execution must remain fail-closed before Prepared"
             );
             large_engine.capture_lazy_turn_baseline(large_turn).unwrap();
         }
-        std::fs::write(
-            large_dir.path().join("pkg_00/f_005.txt"),
-            "mutated_by_shell\n",
-        )
-        .unwrap();
+        let mutated_path = large_dir.path().join("pkg_00/f_005.txt");
+        let original_modified = std::fs::metadata(&mutated_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        // Keep both the byte length and mtime identical to the seed (`"seed\n"`);
+        // only the content changes. Metadata-only baselines must not miss this.
+        std::fs::write(&mutated_path, "SHLL\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&mutated_path)
+            .unwrap()
+            .set_modified(original_modified)
+            .unwrap();
         std::fs::write(large_dir.path().join("shell_out.txt"), "created_by_shell\n").unwrap();
         let large_changed = large_engine.session_turn_changed_files(large_turn).unwrap();
         assert_eq!(
             large_changed,
             vec!["pkg_00/f_005.txt".to_owned(), "shell_out.txt".to_owned()],
-            "large unverified workspace (>4,096 files) must not return an empty changed-file list"
+            "large unverified workspace (>4,096 files) must report same-size, timestamp-preserved rewrites"
+        );
+        let (baseline_state, _, _) = large_engine
+            .storage
+            .session_turn_mutation_summary(large_turn)
+            .unwrap();
+        assert_eq!(
+            baseline_state,
+            storage::TurnBaselineState::Captured,
+            "new large-repo baselines must contain content hashes, not metadata-only identities"
         );
 
         // 3. `EffectView::from_authority` preserves exact pre-redaction `content_bytes` and

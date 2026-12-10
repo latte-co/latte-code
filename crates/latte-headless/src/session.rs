@@ -10469,7 +10469,7 @@ mod tests {
         ));
         assert!(verified.recover_lease_loss(&snapshot, &live, "test").to_string().contains("linked turn revision is unavailable"));
         snapshot.turns[0].turn_id = turn_id;
-        let presentation = EffectView { effect_id: descriptor.effect_id.clone(), tool_call_id: descriptor.tool_call_id.clone(), name: descriptor.name.clone(), input: descriptor.input.clone(), attempt: descriptor.attempt };
+        let presentation = EffectView { effect_id: descriptor.effect_id.clone(), tool_call_id: descriptor.tool_call_id.clone(), name: descriptor.name.clone(), input: descriptor.input.clone(), attempt: descriptor.attempt, certified_content: None };
         assert!(verified.finish_verification(&snapshot, &presentation, &live).unwrap_err().to_string().contains("observation is missing"));
 
         let call = crate::provider::ToolCall {
@@ -12409,6 +12409,7 @@ mod tests {
             name: "process".into(),
             input: serde_json::json!({}),
             attempt: 1,
+            certified_content: None,
         };
         // No active run → InvalidState at the active_turn_id guard.
         snapshot.active_turn_id = None;

@@ -94,6 +94,8 @@ pub enum SessionUiInput {
     Mouse(MouseEvent),
     Paste(String),
     Resize(u16, u16),
+    /// Prepares request-scoped state before the current model is drawn.
+    PrepareFrame,
     /// Confirms that the current model state reached a terminal frame. This
     /// arms only the exact permission request visible in that frame.
     FrameRendered,
@@ -760,8 +762,9 @@ pub struct SessionUiModel {
     /// Ctrl+A from resolving a request the user has never seen.
     rendered_permission_request: Option<(SessionId, String)>,
     /// Tracks whether `ViewerLoadPreview` has already been auto-dispatched for
-    /// the currently pending `write_file` overwrite approval request.
-    requested_permission_preview: Option<(SessionId, String)>,
+    /// the currently pending `write_file` overwrite approval request. The
+    /// final tuple item is the viewer generation bound to that request.
+    requested_permission_preview: Option<(SessionId, String, u64)>,
     /// `(request_id, session_id, max_transcript_seq)` recorded when a
     /// `ViewerLoadPreview` is dispatched so the resulting `active_preview` is
     /// stamped with the transcript sequence before the disk read started.
@@ -1016,6 +1019,22 @@ impl SessionUiModel {
         request_id
     }
 
+    #[cfg(test)]
+    fn begin_current_permission_preview(&mut self) -> u64 {
+        let (session_id, request_id) = self
+            .selected_session()
+            .and_then(|session| match session.pending.as_ref()? {
+                SessionPendingRequest::Permission { request_id, .. } => {
+                    Some((session.session_id, request_id.clone()))
+                }
+                SessionPendingRequest::Input { .. } => None,
+            })
+            .expect("selected pending permission");
+        let preview_request_id = self.begin_viewer_preview();
+        self.requested_permission_preview = Some((session_id, request_id, preview_request_id));
+        preview_request_id
+    }
+
     fn preview_is_fresh_after_mutation(
         &self,
         session_id: SessionId,
@@ -1066,6 +1085,9 @@ pub fn reduce(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionU
 fn reduce_inner(model: &mut SessionUiModel, input: SessionUiInput) -> Vec<SessionUiAction> {
     match input {
         SessionUiInput::Resize(width, height) => model.size = (width, height),
+        SessionUiInput::PrepareFrame => {
+            return maybe_request_pending_overwrite_preview(model);
+        }
         SessionUiInput::FrameRendered => {
             if model.mark_selected_permission_rendered() {
                 model.viewer_v_scroll = 0;
@@ -7221,15 +7243,8 @@ fn normalize_synthetic_diff_rel_path(raw: &str) -> String {
 #[derive(Clone, Debug)]
 struct PriorFileContent {
     lines: Vec<String>,
-    exact_text: Option<String>,
     exact_sha256: Option<String>,
     exact_bytes: Option<u64>,
-}
-
-impl PriorFileContent {
-    fn has_exact_identity(&self) -> bool {
-        self.exact_sha256.is_some() || self.exact_text.is_some()
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -7427,13 +7442,8 @@ fn inspect_prior_file_in_transcript(
                                 .and_then(serde_json::Value::as_str)
                                 .map(str::to_owned);
                             let exact_bytes = out.get("size").and_then(serde_json::Value::as_u64);
-                            let exact_text = ((exact_sha256.is_none() && exact_bytes.is_none())
-                                || (exact_bytes == Some(text.len() as u64)
-                                    && !text.contains("[REDACTED]")))
-                            .then(|| text.to_owned());
                             current = Some(PriorFileContent {
                                 lines: text.lines().map(str::to_owned).collect(),
-                                exact_text,
                                 exact_sha256,
                                 exact_bytes,
                             });
@@ -7455,14 +7465,8 @@ fn inspect_prior_file_in_transcript(
                                     .input
                                     .get("content_bytes")
                                     .and_then(serde_json::Value::as_u64);
-                                let exact_text = ((exact_sha256.is_none()
-                                    && exact_bytes.is_none())
-                                    || (exact_bytes == Some(text.len() as u64)
-                                        && !text.contains("[REDACTED]")))
-                                .then(|| text.to_owned());
                                 PriorFileContent {
                                     lines: text.lines().map(str::to_owned).collect(),
-                                    exact_text,
                                     exact_sha256,
                                     exact_bytes,
                                 }
@@ -7497,10 +7501,7 @@ fn inspect_prior_file_in_transcript(
                             current = None;
                             continue;
                         }
-                        let reconstructed = prev
-                            .exact_text
-                            .clone()
-                            .unwrap_or_else(|| prev.lines.join("\n"));
+                        let reconstructed = prev.lines.join("\n");
                         let exact_count = reconstructed.match_indices(before).count();
                         let count = if replace_all {
                             exact_count
@@ -7529,7 +7530,6 @@ fn inspect_prior_file_in_transcript(
                         };
                         current = Some(PriorFileContent {
                             lines: updated.lines().map(str::to_owned).collect(),
-                            exact_text: None,
                             exact_sha256: None,
                             exact_bytes: None,
                         });
@@ -7562,19 +7562,19 @@ fn maybe_request_pending_overwrite_preview(model: &mut SessionUiModel) -> Vec<Se
     if model
         .requested_permission_preview
         .as_ref()
-        .is_some_and(|(sid, rid)| *sid == session_id && *rid == request_id)
+        .is_some_and(|(sid, rid, _)| *sid == session_id && *rid == request_id)
     {
         return Vec::new();
     }
-    model.requested_permission_preview = Some((session_id, request_id));
-    if let Some(path) = pending_write_overwrite_needing_preview(model) {
-        let preview_req_id = model.begin_viewer_preview();
-        return vec![SessionUiAction::ViewerLoadPreview {
-            request_id: preview_req_id,
-            path,
-        }];
-    }
-    Vec::new()
+    let Some(path) = pending_write_overwrite_needing_preview(model) else {
+        return Vec::new();
+    };
+    let preview_req_id = model.begin_viewer_preview();
+    model.requested_permission_preview = Some((session_id, request_id, preview_req_id));
+    vec![SessionUiAction::ViewerLoadPreview {
+        request_id: preview_req_id,
+        path,
+    }]
 }
 
 fn pending_write_overwrite_needing_preview(model: &SessionUiModel) -> Option<String> {
@@ -7615,27 +7615,16 @@ fn pending_write_overwrite_needing_preview(model: &SessionUiModel) -> Option<Str
     if !is_overwrite {
         return None;
     }
-    let already_have_preview = model.viewer.active_preview.as_ref().is_some_and(|p| {
-        normalize_synthetic_diff_rel_path(&p.path) == norm
-            && (p.truncated
-                || p.unsupported_reason.is_some()
-                || p.raw_sha256.is_some()
-                || p.raw_text.is_some())
-    }) && model
-        .preview_is_fresh_after_mutation(session.session_id, prior.last_mutation_seq);
-    let have_certified_prior = prior
-        .content
-        .as_ref()
-        .is_some_and(PriorFileContent::has_exact_identity);
-    if already_have_preview || have_certified_prior {
-        return None;
-    }
+    // Never suppress the disk read merely because the transcript contains an
+    // exact-looking prior write/read or an older active preview. The file may
+    // have changed outside the agent since that entry was recorded. The
+    // per-request `requested_permission_preview` guard in the caller prevents
+    // duplicate reads for the same pending approval.
     Some(norm)
 }
 
 fn classify_zero_line_diff_overwrite(
     prior: &PriorFileContent,
-    content: &str,
     prop_sha: Option<&str>,
     prop_bytes: Option<u64>,
 ) -> Option<bool> {
@@ -7646,20 +7635,16 @@ fn classify_zero_line_diff_overwrite(
             .is_none_or(|(a, b)| a == b);
         return Some(prior_sha == p_sha && len_matches);
     }
+    // A certified raw-byte length mismatch is conclusive even when an older
+    // pending approval has no content digest.
     if let (Some(prior_len), Some(p_len)) = (prior.exact_bytes, prop_bytes)
         && prior_len != p_len
     {
         return Some(false);
     }
-    let content_is_exact = match prop_bytes {
-        Some(p_len) => p_len == content.len() as u64 && !content.contains("[REDACTED]"),
-        None => prop_sha.is_none(),
-    };
-    if let Some(raw) = prior.exact_text.as_deref()
-        && content_is_exact
-    {
-        return Some(raw == content);
-    }
+    // Deliberately do not compare display `content` with transcript text:
+    // legacy pending cards predate engine-certified byte metadata, and their
+    // strings may have lost CR characters or secrets during redaction.
     None
 }
 
@@ -7719,23 +7704,33 @@ fn pending_permission_synthetic_diff(model: &SessionUiModel) -> Option<ViewerFil
             let content = input.get("content").and_then(serde_json::Value::as_str)?;
             let new_rows: Vec<&str> = content.lines().collect();
             let prior = inspect_prior_file_in_transcript(session, &norm_path, request_id);
+            let permission_preview_is_current =
+                model.requested_permission_preview.as_ref().is_some_and(
+                    |(preview_session_id, preview_request_id, preview_generation)| {
+                        *preview_session_id == session.session_id
+                            && preview_request_id == request_id
+                            && *preview_generation == model.viewer.last_preview_request_id
+                    },
+                );
             let matching_preview = model.viewer.active_preview.as_ref().filter(|preview| {
-                normalize_synthetic_diff_rel_path(&preview.path) == norm_path
+                permission_preview_is_current
+                    && normalize_synthetic_diff_rel_path(&preview.path) == norm_path
                     && model.preview_is_fresh_after_mutation(
                         session.session_id,
                         prior.last_mutation_seq,
                     )
             });
             let saw_truncated_preview = matching_preview.is_some_and(|p| p.truncated);
-            let old_content = matching_preview
+            let disk_prior = matching_preview
                 .filter(|preview| preview.unsupported_reason.is_none() && !preview.truncated)
                 .map(|preview| PriorFileContent {
                     lines: preview.lines.clone(),
-                    exact_text: preview.raw_text.clone(),
                     exact_sha256: preview.raw_sha256.clone(),
                     exact_bytes: preview.raw_text.as_ref().map(|s| s.len() as u64),
-                })
-                .or(prior.content);
+                });
+            let disk_prior_available = disk_prior.is_some();
+            let using_transcript_prior = disk_prior.is_none() && prior.content.is_some();
+            let old_content = disk_prior.or_else(|| prior.content.clone());
             let is_overwrite = input
                 .get("create_intent")
                 .and_then(serde_json::Value::as_bool)
@@ -7784,20 +7779,31 @@ fn pending_permission_synthetic_diff(model: &SessionUiModel) -> Option<ViewerFil
                 deleted = old_mid_end.saturating_sub(prefix);
                 added = new_mid_end.saturating_sub(prefix);
                 if deleted == 0 && added == 0 {
-                    let prop_sha = input
-                        .get("content_sha256")
-                        .and_then(serde_json::Value::as_str);
-                    let prop_bytes = input
-                        .get("content_bytes")
-                        .and_then(serde_json::Value::as_u64);
-                    let banner = match classify_zero_line_diff_overwrite(
-                        &prior, content, prop_sha, prop_bytes,
-                    ) {
-                        Some(true) => "── No line changes (identical content overwrite) ──",
-                        Some(false) => "── Line endings or trailing newline changed ──",
-                        None => {
-                            "── No visible line-text changes (exact line endings unavailable) ──"
+                    // Only the top-level field added by the current engine is
+                    // provenance-bound. `input.content_*` survives from legacy
+                    // provider-controlled descriptors and must remain untrusted.
+                    let certified = descriptor.get("certified_content").and_then(|identity| {
+                        Some((
+                            identity.get("content_sha256")?.as_str()?,
+                            identity.get("content_bytes")?.as_u64()?,
+                        ))
+                    });
+                    let (prop_sha, prop_bytes) = match certified {
+                        Some((sha, bytes)) => (Some(sha), Some(bytes)),
+                        None => (None, None),
+                    };
+                    let banner = if disk_prior_available {
+                        match classify_zero_line_diff_overwrite(&prior, prop_sha, prop_bytes) {
+                            Some(true) => "── No line changes (identical content overwrite) ──",
+                            Some(false) => "── Line endings or trailing newline changed ──",
+                            None => {
+                                "── No visible line-text changes (exact line endings unavailable) ──"
+                            }
                         }
+                    } else if saw_truncated_preview {
+                        "── No visible line-text changes (prior preview truncated; current bytes unverified) ──"
+                    } else {
+                        "── No visible line-text changes (current file bytes unavailable) ──"
                     };
                     lines.push(ViewerDiffLine {
                         text: banner.into(),
@@ -7806,6 +7812,19 @@ fn pending_permission_synthetic_diff(model: &SessionUiModel) -> Option<ViewerFil
                         new_line: None,
                     });
                 } else {
+                    if using_transcript_prior {
+                        let banner = if saw_truncated_preview {
+                            "── Prior preview truncated; showing transcript-known old lines (current bytes unverified) ──"
+                        } else {
+                            "── Current disk preview unavailable; showing transcript-known old lines ──"
+                        };
+                        lines.push(ViewerDiffLine {
+                            text: banner.into(),
+                            kind: ViewerDiffLineKind::Metadata,
+                            old_line: None,
+                            new_line: None,
+                        });
+                    }
                     let ctx_before = prefix.saturating_sub(3);
                     for (idx, row) in old_rows.iter().enumerate().take(prefix).skip(ctx_before) {
                         lines.push(ViewerDiffLine {
@@ -11499,6 +11518,10 @@ pub fn run_with_feedback_and_progress(
             redraw = true;
         }
         if redraw {
+            let prepare_actions = reduce(&mut model, SessionUiInput::PrepareFrame);
+            if apply_session_actions(projection, &mut model, &mut sink, prepare_actions)? {
+                return Ok(());
+            }
             let _ = crossterm::execute!(io::stdout(), crossterm::terminal::BeginSynchronizedUpdate);
             let mut drawn_size = model.size;
             let draw_result = terminal.draw(|frame| {
@@ -11509,10 +11532,11 @@ pub fn run_with_feedback_and_progress(
             draw_result?;
             model.size = drawn_size;
             let frame_actions = reduce(&mut model, SessionUiInput::FrameRendered);
+            let needs_follow_up_redraw = !frame_actions.is_empty();
             if apply_session_actions(projection, &mut model, &mut sink, frame_actions)? {
                 return Ok(());
             }
-            redraw = false;
+            redraw = needs_follow_up_redraw;
         }
         if guard.take_interrupted() {
             let actions = reduce(
@@ -22659,7 +22683,8 @@ mod tests {
         assert!(dup_diff.lines.iter().any(|l| l.text == "-OLD_A"));
         assert!(dup_diff.lines.iter().any(|l| l.text == "+NEW_B"));
 
-        // 3. Trailing-newline removal (`"OLD_A\n"` -> `"OLD_A"`) must NOT claim identical content overwrite!
+        // 3. A legacy pending card without engine-certified byte metadata and no fresh disk
+        //    identity must report UNKNOWN, never claim identical bytes or a line-ending change.
         let mut nl_snap = dup_model.sessions[0].clone();
         if let Some(last) = nl_snap.transcript.entries.last_mut() {
             last.payload = Some(serde_json::json!({
@@ -22681,9 +22706,16 @@ mod tests {
             nl_diff
                 .lines
                 .iter()
-                .any(|l| l.text.contains("Line endings or trailing newline changed")),
-            "trailing newline change must not claim identical content overwrite: {:?}",
+                .any(|l| l.text.contains("current file bytes unavailable")),
+            "uncertified legacy overwrite must not infer exact byte equality: {:?}",
             nl_diff.lines
+        );
+        assert!(
+            !nl_diff
+                .lines
+                .iter()
+                .any(|l| l.text.contains("identical content overwrite")),
+            "legacy payload must never claim identical content overwrite"
         );
 
         // 4. Stale `active_preview` loaded before a newer `write_file` `ToolResult` must be
@@ -22738,7 +22770,13 @@ mod tests {
                     "input": {
                         "path": "notes.txt",
                         "content": "OLD_A\n",
+                        "content_bytes": 6,
+                        "content_sha256": "sha-old-a-newline",
                         "create_intent": false
+                    },
+                    "certified_content": {
+                        "content_bytes": 6,
+                        "content_sha256": "sha-old-a-newline"
                     }
                 }
             })),
@@ -22747,35 +22785,55 @@ mod tests {
         let post_write_diff =
             pending_permission_synthetic_diff(&dup_model).expect("post-write diff");
         assert!(
+            !post_write_diff
+                .lines
+                .iter()
+                .any(|l| l.text.contains("STALE_DISK")),
+            "preview loaded before a newer mutation must not be used as current old content: {:?}",
+            post_write_diff.lines
+        );
+        assert!(
             post_write_diff
                 .lines
                 .iter()
-                .any(|l| l.text.contains("Line endings or trailing newline changed")),
-            "newer write_file transcript result must supersede stale active_preview: {:?}",
+                .any(|l| l.text.contains("current file bytes unavailable")),
+            "stale preview/transcript fallback must not claim exact byte identity: {:?}",
             post_write_diff.lines
+        );
+
+        // A fresh disk preview captured after the mutation provides the authoritative old hash.
+        let fresh_req = dup_model.begin_current_permission_preview();
+        let _ = reduce(
+            &mut dup_model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::FilePreview {
+                request_id: fresh_req,
+                preview: crate::widgets::ViewerFilePreview {
+                    path: "notes.txt".into(),
+                    lines: vec!["OLD_A".into()],
+                    highlights: Vec::new(),
+                    truncated: false,
+                    show_line_numbers: true,
+                    unsupported_reason: None,
+                    raw_text: Some("OLD_A".into()),
+                    raw_sha256: Some("sha-old-a-without-newline".into()),
+                },
+            })),
+        );
+        let fresh_write_diff =
+            pending_permission_synthetic_diff(&dup_model).expect("fresh-write diff");
+        assert!(
+            fresh_write_diff
+                .lines
+                .iter()
+                .any(|l| l.text.contains("Line endings or trailing newline changed")),
+            "fresh old hash plus proposed hash must report an exact byte change: {:?}",
+            fresh_write_diff.lines
         );
 
         // 5. Redacted `\r`-stripped `EffectView` payloads (`LF -> CRLF`, `CRLF -> LF`, `CRLF == CRLF`)
         //    and uncertified `raw_text: None` previews must NEVER misreport changes as identical!
         let sha_lf = "sha256-lf-4-bytes";
         let sha_crlf = "sha256-crlf-6-bytes";
-        let crlf_req = dup_model.begin_viewer_preview();
-        let _ = reduce(
-            &mut dup_model,
-            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::FilePreview {
-                request_id: crlf_req,
-                preview: crate::widgets::ViewerFilePreview {
-                    path: "crlf.txt".into(),
-                    lines: vec!["a".into(), "b".into()],
-                    highlights: Vec::new(),
-                    truncated: false,
-                    show_line_numbers: true,
-                    unsupported_reason: None,
-                    raw_text: Some("a\nb\n".into()),
-                    raw_sha256: Some(sha_lf.into()),
-                },
-            })),
-        );
         let mut crlf_snap = dup_model.sessions[0].clone();
         crlf_snap.pending = Some(SessionPendingRequest::Permission {
             request_id: "eff-lf-to-crlf".into(),
@@ -22802,11 +22860,32 @@ mod tests {
                         "content_bytes": 6,
                         "content_sha256": sha_crlf,
                         "create_intent": false
+                    },
+                    "certified_content": {
+                        "content_bytes": 6,
+                        "content_sha256": sha_crlf
                     }
                 }
             })),
         ));
         let _ = reduce(&mut dup_model, SessionUiInput::Snapshot(vec![crlf_snap]));
+        let crlf_req = dup_model.begin_current_permission_preview();
+        let _ = reduce(
+            &mut dup_model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::FilePreview {
+                request_id: crlf_req,
+                preview: crate::widgets::ViewerFilePreview {
+                    path: "crlf.txt".into(),
+                    lines: vec!["a".into(), "b".into()],
+                    highlights: Vec::new(),
+                    truncated: false,
+                    show_line_numbers: true,
+                    unsupported_reason: None,
+                    raw_text: Some("a\nb\n".into()),
+                    raw_sha256: Some(sha_lf.into()),
+                },
+            })),
+        );
         let lf_to_crlf_diff = pending_permission_synthetic_diff(&dup_model).expect("lf->crlf diff");
         assert!(
             lf_to_crlf_diff
@@ -22818,7 +22897,7 @@ mod tests {
         );
 
         // Byte-identical CRLF -> CRLF (`sha_crlf == sha_crlf`, `6 == 6`) still reports identical!
-        let same_crlf_req = dup_model.begin_viewer_preview();
+        let same_crlf_req = dup_model.begin_current_permission_preview();
         let _ = reduce(
             &mut dup_model,
             SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::FilePreview {
@@ -22847,7 +22926,7 @@ mod tests {
         );
 
         // Uncertified preview (`raw_text: None, raw_sha256: None`) must NEVER claim identical!
-        let uncert_req = dup_model.begin_viewer_preview();
+        let uncert_req = dup_model.begin_current_permission_preview();
         let _ = reduce(
             &mut dup_model,
             SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::FilePreview {
@@ -22876,6 +22955,104 @@ mod tests {
         assert_eq!(
             pending_write_overwrite_needing_preview(&dup_model).as_deref(),
             Some("crlf.txt")
+        );
+
+        // 5b. A pre-upgrade descriptor may already contain provider-forged input
+        // identity claims. Only the new top-level provenance field is trustworthy.
+        let mut forged_snap = dup_model.sessions[0].clone();
+        let mut found_forged_descriptor = false;
+        for entry in forged_snap.transcript.entries.iter_mut().rev() {
+            let Some(descriptor) = entry
+                .payload
+                .as_mut()
+                .and_then(|payload| payload.get_mut("descriptor"))
+            else {
+                continue;
+            };
+            if descriptor
+                .get("effect_id")
+                .and_then(serde_json::Value::as_str)
+                != Some("eff-lf-to-crlf")
+            {
+                continue;
+            }
+            descriptor["input"] = serde_json::json!({
+                "path": "crlf.txt",
+                "content": "a\nb",
+                "content_bytes": 6,
+                "content_sha256": sha_crlf,
+                "create_intent": false
+            });
+            descriptor
+                .as_object_mut()
+                .expect("descriptor object")
+                .remove("certified_content");
+            found_forged_descriptor = true;
+            break;
+        }
+        assert!(found_forged_descriptor);
+        let _ = reduce(&mut dup_model, SessionUiInput::Snapshot(vec![forged_snap]));
+        let forged_req = dup_model.begin_current_permission_preview();
+        let _ = reduce(
+            &mut dup_model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::FilePreview {
+                request_id: forged_req,
+                preview: crate::widgets::ViewerFilePreview {
+                    path: "crlf.txt".into(),
+                    lines: vec!["a".into(), "b".into()],
+                    highlights: Vec::new(),
+                    truncated: false,
+                    show_line_numbers: true,
+                    unsupported_reason: None,
+                    raw_text: Some("a\r\nb\r\n".into()),
+                    raw_sha256: Some(sha_crlf.into()),
+                },
+            })),
+        );
+        let forged_diff = pending_permission_synthetic_diff(&dup_model).expect("forged diff");
+        assert!(
+            forged_diff
+                .lines
+                .iter()
+                .any(|line| line.text.contains("exact line endings unavailable")),
+            "legacy input identity claims must not certify identical bytes: {:?}",
+            forged_diff.lines
+        );
+        assert!(
+            !forged_diff
+                .lines
+                .iter()
+                .any(|line| line.text.contains("identical content overwrite")),
+            "forged legacy hash/length must not produce a false identical banner"
+        );
+
+        for entry in &mut dup_model.sessions[0].transcript.entries {
+            let Some(descriptor) = entry
+                .payload
+                .as_mut()
+                .and_then(|payload| payload.get_mut("descriptor"))
+            else {
+                continue;
+            };
+            if descriptor
+                .get("effect_id")
+                .and_then(serde_json::Value::as_str)
+                == Some("eff-lf-to-crlf")
+            {
+                descriptor["certified_content"] = serde_json::json!({
+                    "content_bytes": 3,
+                    "content_sha256": "sha-proposed-no-final-newline"
+                });
+            }
+        }
+        let certified_forged_diff =
+            pending_permission_synthetic_diff(&dup_model).expect("certified forged diff");
+        assert!(
+            certified_forged_diff.lines.iter().any(|line| line
+                .text
+                .contains("Line endings or trailing newline changed")),
+            "top-level engine provenance must still certify the exact proposed length: {:?}",
+            certified_forged_diff.lines
         );
 
         // 6. Cover `TranscriptKind::Assistant` `tool_calls` queue + `edit_file` reconstruction
@@ -23080,5 +23257,181 @@ mod tests {
                 [SessionUiAction::ViewerLoadDiff { .. }]
             ));
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pending_overwrite_preview_ignores_certified_transcript_and_old_preview() {
+        let ids = SystemIdSource::default();
+        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+        let mut snap = snapshot(SessionLifecycle::WaitingPermission);
+        snap.active_turn_id = Some(turn_id);
+        snap.latest_turn_id = Some(turn_id);
+        snap.pending = Some(SessionPendingRequest::Permission {
+            request_id: "eff-refresh-write".into(),
+            turn_id,
+            expected_turn_revision: 2,
+            description: "Write stale.txt".into(),
+        });
+        snap.transcript.entries = vec![
+            transcript_entry(
+                &ids,
+                1,
+                Some(turn_id),
+                TranscriptKind::ToolCall,
+                "Read stale.txt",
+                Some(serde_json::json!({
+                    "descriptor": {
+                        "effect_id": "eff-refresh-read",
+                        "tool_call_id": "tc-refresh-read",
+                        "name": "read_file",
+                        "input": { "path": "stale.txt" }
+                    }
+                })),
+            ),
+            transcript_entry(
+                &ids,
+                2,
+                Some(turn_id),
+                TranscriptKind::ToolResult,
+                "read ok",
+                Some(serde_json::json!({
+                    "effect_id": "eff-refresh-read",
+                    "tool_call_id": "tc-refresh-read",
+                    "output": {
+                        "content": "OLD\n",
+                        "start_line": 1,
+                        "end_line": 1,
+                        "total_lines": 1,
+                        "has_more": false,
+                        "sha256": "old-sha",
+                        "size": 4
+                    }
+                })),
+            ),
+            transcript_entry(
+                &ids,
+                3,
+                Some(turn_id),
+                TranscriptKind::ToolCall,
+                "Overwrite stale.txt",
+                Some(serde_json::json!({
+                    "descriptor": {
+                        "effect_id": "eff-refresh-write",
+                        "tool_call_id": "tc-refresh-write",
+                        "name": "write_file",
+                        "input": {
+                            "path": "stale.txt",
+                            "content": "NEW\n",
+                            "create_intent": false
+                        }
+                    }
+                })),
+            ),
+        ];
+        let mut model = SessionUiModel::default();
+        let _ = reduce(&mut model, SessionUiInput::Snapshot(vec![snap]));
+        let session_id = model
+            .selected_session()
+            .expect("selected session")
+            .session_id;
+        model.viewer.initialized = true;
+        model.viewer.active_preview = Some(crate::widgets::ViewerFilePreview {
+            path: "stale.txt".into(),
+            lines: vec!["STALE_OLD_PREVIEW".into()],
+            highlights: Vec::new(),
+            truncated: false,
+            show_line_numbers: true,
+            unsupported_reason: None,
+            raw_text: Some("STALE_OLD_PREVIEW\n".into()),
+            raw_sha256: Some("stale-preview-sha".into()),
+        });
+        model.active_preview_loaded_for = Some((Some(session_id), 999));
+
+        let before_read = pending_permission_synthetic_diff(&model).expect("approval diff");
+        assert!(
+            !before_read
+                .lines
+                .iter()
+                .any(|line| line.text.contains("STALE_OLD_PREVIEW")),
+            "an unscoped old preview must not be used before the permission read: {:?}",
+            before_read.lines
+        );
+        assert!(
+            before_read
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Current disk preview unavailable")),
+            "transcript-known lines must be explicitly labeled while disk bytes are unverified: {:?}",
+            before_read.lines
+        );
+
+        let actions = reduce(&mut model, SessionUiInput::PrepareFrame);
+        let preview_request_id = match actions.as_slice() {
+            [SessionUiAction::ViewerLoadPreview { request_id, path }] if path == "stale.txt" => {
+                *request_id
+            }
+            _ => panic!(
+                "certified transcript prior and old preview must not suppress a fresh disk read: {actions:?}"
+            ),
+        };
+        assert!(
+            model.viewer.active_preview.is_none(),
+            "beginning the permission-scoped read must clear the stale preview before the next frame"
+        );
+        assert!(
+            reduce(&mut model, SessionUiInput::PrepareFrame).is_empty(),
+            "the same pending request must not dispatch duplicate reads"
+        );
+
+        let _ = reduce(
+            &mut model,
+            SessionUiInput::ViewerUpdate(Box::new(WorkspaceViewerUpdate::FilePreview {
+                request_id: preview_request_id,
+                preview: crate::widgets::ViewerFilePreview {
+                    path: "stale.txt".into(),
+                    lines: vec!["CURRENT_DISK".into()],
+                    highlights: Vec::new(),
+                    truncated: false,
+                    show_line_numbers: true,
+                    unsupported_reason: None,
+                    raw_text: Some("CURRENT_DISK\n".into()),
+                    raw_sha256: Some("current-disk-sha".into()),
+                },
+            })),
+        );
+        let after_read = pending_permission_synthetic_diff(&model).expect("approval diff");
+        assert!(
+            after_read
+                .lines
+                .iter()
+                .any(|line| line.text == "-CURRENT_DISK"),
+            "the exact permission-scoped response must replace the provisional transcript prior: {:?}",
+            after_read.lines
+        );
+
+        let legacy = PriorFileContent {
+            lines: vec!["OLD".into()],
+            exact_sha256: None,
+            exact_bytes: None,
+        };
+        assert_eq!(classify_zero_line_diff_overwrite(&legacy, None, None), None);
+        let certified = PriorFileContent {
+            lines: vec!["OLD".into()],
+            exact_sha256: Some("old-sha".into()),
+            exact_bytes: Some(4),
+        };
+        assert_eq!(
+            classify_zero_line_diff_overwrite(&certified, Some("old-sha"), Some(4)),
+            Some(true)
+        );
+        assert_eq!(
+            classify_zero_line_diff_overwrite(&certified, Some("new-sha"), Some(4)),
+            Some(false)
+        );
+        assert_eq!(
+            classify_zero_line_diff_overwrite(&certified, None, Some(5)),
+            Some(false)
+        );
     }
 }

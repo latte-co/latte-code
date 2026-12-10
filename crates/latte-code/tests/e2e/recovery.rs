@@ -863,7 +863,7 @@ fn unix_process_cancel_interrupts_directly_and_unreadable_file_cannot_bypass_ver
     }
 
     // 3. Large unverified workspace (> 4,096 files): a mutating `process` turn must NOT hand off
-    //    an empty `files_changed` list (`CapturedMetadata` baseline captures up to 50,000 entries).
+    //    an incomplete `files_changed` list. The shell rewrite keeps both length and mtime.
     let large_scen = Scenario::new();
     for bucket in 0..42_u32 {
         let dir = large_scen.root().join(format!("mod_{bucket:02}"));
@@ -872,12 +872,25 @@ fn unix_process_cancel_interrupts_directly_and_unreadable_file_cannot_bypass_ver
             std::fs::write(dir.join(format!("item_{idx:03}.txt")), "seed\n").unwrap();
         }
     }
+    let preserved_mtime =
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let timestamp_ref = large_scen.root().join("mod_00/timestamp_ref.txt");
+    let rewritten_item = large_scen.root().join("mod_00/item_001.txt");
+    std::fs::write(&timestamp_ref, "timestamp reference\n").unwrap();
+    for path in [&timestamp_ref, &rewritten_item] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(preserved_mtime)
+            .unwrap();
+    }
     let large_provider = ScriptedProvider::start([
         ProviderReply::tool_call(
             "large-proc",
             "process",
             &serde_json::json!({
-                "shell": "printf 'mutated\\n' > mod_00/item_001.txt && printf 'new\\n' > large_shell_new.txt"
+                "shell": "printf 'SHLL\\n' > mod_00/item_001.txt && touch -r mod_00/timestamp_ref.txt mod_00/item_001.txt && printf 'new\\n' > large_shell_new.txt"
             }),
         ),
         ProviderReply::completion("Completed shell mutation in >4,096-file unverified repo."),

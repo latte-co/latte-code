@@ -8,7 +8,7 @@
 //! I/O on the render thread.
 
 use std::{
-    io::{Read, Write},
+    io::Read,
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
@@ -26,7 +26,7 @@ use latte_lens::{
     },
     preview::{
         DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, HighlightKind, HighlightSpan, PreviewKind,
-        PreviewProvider, PreviewRequest, TextPreviewProvider,
+        PreviewRequest,
     },
     tree::FileEntry,
 };
@@ -274,7 +274,7 @@ impl LensWorker {
                 Some(latte_engine::sha256_hex(raw_slice.as_bytes())),
             )
         };
-        let highlights = highlight_single_read_buffer(rel_path, display_text, lines.len());
+        let highlights = highlight_single_read_buffer(rel_path, &lines);
         WorkspaceViewerUpdate::FilePreview {
             request_id,
             preview: map_preview(
@@ -383,33 +383,6 @@ fn map_tree_entry(
     }
 }
 
-struct ScratchHighlightFile {
-    path: PathBuf,
-}
-
-impl ScratchHighlightFile {
-    fn create(bytes: &[u8]) -> Option<Self> {
-        let path = std::env::temp_dir().join(format!("latte-preview-{}.tmp", uuid::Uuid::now_v7()));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&path).ok()?;
-        let guard = Self { path };
-        file.write_all(bytes).ok()?;
-        Some(guard)
-    }
-}
-
-impl Drop for ScratchHighlightFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
 fn utf8_prefix(bytes: &[u8], truncated_by_bytes: bool) -> Option<&str> {
     match std::str::from_utf8(bytes) {
         Ok(text) => Some(text),
@@ -420,32 +393,10 @@ fn utf8_prefix(bytes: &[u8], truncated_by_bytes: bool) -> Option<&str> {
     }
 }
 
-fn highlight_single_read_buffer(
-    rel_path: &Path,
-    display_text: &str,
-    line_count: usize,
-) -> Vec<Vec<HighlightSpan>> {
-    const MAX_HIGHLIGHT_LINE_BYTES: usize = 16 * 1024;
-    if line_count == 0
-        || display_text
-            .lines()
-            .take(line_count)
-            .any(|line| line.len() > MAX_HIGHLIGHT_LINE_BYTES)
-    {
-        return vec![Vec::new(); line_count];
-    }
-    let Some(scratch) = ScratchHighlightFile::create(display_text.as_bytes()) else {
-        return vec![Vec::new(); line_count];
-    };
-    let req = PreviewRequest::new(&scratch.path, rel_path)
-        .with_limits(DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES);
-    TextPreviewProvider
-        .preview(&req)
-        .ok()
-        .flatten()
-        .map(|content| content.highlights)
-        .filter(|highlights| highlights.len() == line_count)
-        .unwrap_or_else(|| vec![Vec::new(); line_count])
+fn highlight_single_read_buffer(rel_path: &Path, lines: &[String]) -> Vec<Vec<HighlightSpan>> {
+    latte_lens::preview::highlight_preview_lines(rel_path, lines)
+        .filter(|highlights| highlights.len() == lines.len())
+        .unwrap_or_else(|| vec![Vec::new(); lines.len()])
 }
 
 fn unsupported_file_preview(rel_path: &Path) -> ViewerFilePreview {

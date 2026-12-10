@@ -4425,3 +4425,92 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
             .success()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn vt100_overwrite_approval_refreshes_disk_after_certified_transcript_read() {
+    const CTRL_Q: &[u8] = b"\x1b[113;5u";
+
+    let scenario = Scenario::new();
+    let stale_path = scenario.root().join("stale_preview.txt");
+    std::fs::write(&stale_path, "DISK_BEFORE\n").unwrap();
+
+    let write_gate = ReplyGate::new();
+    let provider = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "read-stale-preview",
+            "read_file",
+            &serde_json::json!({ "path": "stale_preview.txt" }),
+        ),
+        ProviderReply::tool_call(
+            "write-stale-preview",
+            "write_file",
+            &serde_json::json!({
+                "path": "stale_preview.txt",
+                "content": "PROPOSED\n"
+            }),
+        )
+        .gated(&write_gate),
+    ]);
+    std::fs::create_dir_all(scenario.home().join(".latte")).unwrap();
+    std::fs::write(
+        scenario.home().join(".latte/latte-code.jsonc"),
+        format!(
+            r#"{{version:1,default_model:"main/mock",providers:{{main:{{type:"openai-chat",models:["mock"],endpoint:{:?},api_key:{{source:"env",name:"TEST_OPENAI_KEY"}},streaming:false}}}}}}"#,
+            provider.endpoint()
+        ),
+    )
+    .unwrap();
+
+    let mut command = scenario.command(&["tui"]);
+    command.env("TEST_OPENAI_KEY", "stale-preview-e2e-secret");
+    command.env("COLORTERM", "truecolor");
+    let mut pty = PtySession::spawn_with_size(command, 36, 136);
+    assert!(pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
+    assert!(pty.wait_for_screen_text("Describe an outcome", Duration::from_secs(5)));
+
+    pty.write(b"read then overwrite stale_preview.txt\r");
+    assert!(
+        provider.wait_for_calls(2, Duration::from_secs(10)),
+        "provider did not receive the read result request: {}",
+        pty.screen().frame_dump()
+    );
+
+    // The engine has already observed the full read and its exact hash. Change
+    // the file before the pending write exists; the approval must still fetch
+    // current disk bytes instead of trusting the transcript prior.
+    std::fs::write(&stale_path, "DISK_EXTERNAL\n").unwrap();
+    write_gate.release();
+
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(10), |screen| {
+            screen.contains("Permission required")
+                && screen.contains("-DISK_EXTERNAL")
+                && screen.contains("+PROPOSED")
+                && !screen.contains("-DISK_BEFORE")
+        }),
+        "overwrite approval used stale transcript/preview bytes:\n{}",
+        pty.screen().frame_dump()
+    );
+
+    pty.write(b"n");
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(8), |screen| {
+            screen.contains("Permission denied")
+                && screen.contains("ready")
+                && !screen.contains("Permission required")
+        }),
+        "denied turn did not return to ready: \n{}",
+        pty.screen().frame_dump()
+    );
+    assert_eq!(
+        std::fs::read(&stale_path).unwrap(),
+        b"DISK_EXTERNAL\n",
+        "denied write must not touch the externally changed file"
+    );
+
+    pty.write(CTRL_Q);
+    let report = pty.finish_report(Duration::from_secs(5));
+    assert!(report.status.success());
+    provider.assert_consumed();
+}

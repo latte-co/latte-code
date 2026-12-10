@@ -451,14 +451,12 @@ impl ToolRegistry {
         }
     }
     pub(crate) fn workspace_manifest(&self) -> Result<BTreeMap<String, String>, ToolError> {
-        const FULL_STREAM_HASH_CAP_BYTES: u64 = 16 * 1024 * 1024;
-        self.workspace_manifest_scan(None, true, FULL_STREAM_HASH_CAP_BYTES, false)?
+        self.workspace_manifest_scan(None, true)?
             .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))
     }
 
     pub(crate) fn workspace_manifest_lenient(&self) -> Result<BTreeMap<String, String>, ToolError> {
-        const FULL_STREAM_HASH_CAP_BYTES: u64 = 16 * 1024 * 1024;
-        self.workspace_manifest_scan(None, false, FULL_STREAM_HASH_CAP_BYTES, false)?
+        self.workspace_manifest_scan(None, false)?
             .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))
     }
 
@@ -466,15 +464,7 @@ impl ToolRegistry {
         &self,
         max_entries: Option<usize>,
     ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
-        const FULL_STREAM_HASH_CAP_BYTES: u64 = 16 * 1024 * 1024;
-        self.workspace_manifest_scan(max_entries, false, FULL_STREAM_HASH_CAP_BYTES, false)
-    }
-
-    pub(crate) fn workspace_metadata_manifest(
-        &self,
-    ) -> Result<BTreeMap<String, String>, ToolError> {
-        self.workspace_manifest_scan(None, false, 0, true)?
-            .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete metadata manifest")))
+        self.workspace_manifest_scan(max_entries, false)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -482,8 +472,6 @@ impl ToolRegistry {
         &self,
         max_entries: Option<usize>,
         fail_on_unreadable: bool,
-        stream_hash_cap_bytes: u64,
-        metadata_only: bool,
     ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
         let mut result = BTreeMap::new();
         for entry in WalkBuilder::new(self.workspace.root())
@@ -627,46 +615,38 @@ impl ToolRegistry {
             if max_entries.is_some_and(|limit| result.len() >= limit) {
                 return Ok(None);
             }
-            let file_hash = if metadata_only || before.len() > stream_hash_cap_bytes {
-                let modified_ns = before_modified
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(std::io::Error::other)?
-                    .as_nanos();
-                let tag = if metadata_only { "meta" } else { "oversized" };
-                format!(
-                    "{:x}",
-                    Sha256::digest(format!("{tag}:{}:{modified_ns}", before.len()).as_bytes())
-                )
-            } else {
-                let mut file = match fs::File::open(entry.path()) {
-                    Ok(file) => file,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        return Err(ToolError::WorkspaceUnstable(relative));
-                    }
-                    Err(err)
-                        if !fail_on_unreadable
-                            && err.kind() == std::io::ErrorKind::PermissionDenied =>
-                    {
-                        continue;
-                    }
-                    Err(err) => return Err(ToolError::Io(err)),
-                };
-                let mut hasher = Sha256::new();
-                match std::io::copy(&mut file, &mut hasher) {
-                    Ok(_) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        return Err(ToolError::WorkspaceUnstable(relative));
-                    }
-                    Err(err)
-                        if !fail_on_unreadable
-                            && err.kind() == std::io::ErrorKind::PermissionDenied =>
-                    {
-                        continue;
-                    }
-                    Err(err) => return Err(ToolError::Io(err)),
+            // Hash bytes for every regular file. Size and mtime are only
+            // stability checks: a same-size rewrite can preserve timestamps,
+            // so metadata alone is not a content identity for handoff or
+            // verification manifests.
+            let mut file = match fs::File::open(entry.path()) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ToolError::WorkspaceUnstable(relative));
                 }
-                format!("{:x}", hasher.finalize())
+                Err(err)
+                    if !fail_on_unreadable
+                        && err.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(ToolError::Io(err)),
             };
+            let mut hasher = Sha256::new();
+            match std::io::copy(&mut file, &mut hasher) {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ToolError::WorkspaceUnstable(relative));
+                }
+                Err(err)
+                    if !fail_on_unreadable
+                        && err.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(ToolError::Io(err)),
+            }
+            let file_hash = format!("{:x}", hasher.finalize());
             let after = match fs::metadata(entry.path()) {
                 Ok(meta) => meta,
                 Err(err) if is_skippable_manifest_io_error(&err) => {
