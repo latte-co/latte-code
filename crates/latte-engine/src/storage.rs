@@ -4688,7 +4688,7 @@ impl Storage {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_effect_observation_state_for_test(
         &self,
         effect_id: &str,

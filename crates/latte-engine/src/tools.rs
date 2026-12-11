@@ -502,7 +502,7 @@ impl ToolRegistry {
             .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn workspace_manifest_bounded(
         &self,
         max_entries: Option<usize>,

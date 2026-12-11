@@ -842,6 +842,302 @@ fn legacy_mode1_large_file_baseline_still_requires_verification() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn finalization_cancel_while_waiting_for_operation_gate_does_not_conflict() {
+    let scenario = Scenario::new();
+    let provider = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "hold-operation-gate",
+            "process",
+            &serde_json::json!({"shell": "/bin/sleep 30"}),
+        ),
+        ProviderReply::completion("second session final"),
+        ProviderReply::completion("first session final"),
+    ]);
+    scenario.write_config(provider.endpoint(), r#"["/bin/pwd"]"#);
+    let server = ServerChild::start(&scenario);
+    let workspace = server.create_workspace(&scenario);
+    let binding = server_binding(&scenario);
+    let create_session = |prompt: &str| {
+        let session_id = latte_core::SessionId::from_uuid(uuid::Uuid::now_v7()).to_string();
+        let command_id = latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()).to_string();
+        let (status, body) = server.request(
+            "POST",
+            &format!("/v1/workspaces/{workspace}/sessions"),
+            Some(&serde_json::json!({
+                "session_id": session_id,
+                "command_id": command_id,
+                "prompt": prompt,
+                "binding": binding,
+                "permission_mode": "full_auto",
+            })),
+            &[("Idempotency-Key", &command_id)],
+        );
+        assert_eq!(status, 202, "create session: {body:?}");
+        session_id
+    };
+
+    let first = create_session("hold the global operation gate");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut effect_started = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(connection) = rusqlite::Connection::open(scenario.database_path()) {
+            let status = connection.query_row(
+                "SELECT e.status FROM effects e \
+                 JOIN session_turns st ON st.turn_id = e.turn_id \
+                 WHERE st.session_id = ?1 ORDER BY e.rowid DESC LIMIT 1",
+                [&first],
+                |row| row.get::<_, String>(0),
+            );
+            if status.as_deref() == Ok("started") {
+                effect_started = true;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(effect_started, "first process never started");
+    // Let the first process acquire the workspace-wide operation gate.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+
+    let second = create_session("complete without tools");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut saw_final = false;
+    while std::time::Instant::now() < deadline {
+        let snapshot = server.snapshot(&second);
+        if snapshot["transcript"]["entries"]
+            .as_array()
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry["kind"] == "assistant" && entry["text"] == "second session final"
+                })
+            })
+        {
+            saw_final = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        saw_final,
+        "second session never committed its final message"
+    );
+    // The finalizer registers its cancellation token before waiting for the
+    // operation gate held by the first session.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+
+    let mut cancel_status = None;
+    for _ in 0..20 {
+        let current = server.snapshot(&second);
+        let session_revision = current["revision"].as_u64().unwrap();
+        let turn_revision = current["turns"][0]["turn_revision"].as_u64().unwrap();
+        let (status, body) = server.request(
+            "POST",
+            &format!("/v1/sessions/{second}/cancel"),
+            Some(&serde_json::json!({
+                "expected_session_revision": session_revision,
+                "expected_turn_revision": turn_revision,
+            })),
+            &[],
+        );
+        if status == 200 {
+            cancel_status = Some(status);
+            break;
+        }
+        assert_eq!(status, 409, "unexpected cancel response: {body:?}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(
+        cancel_status,
+        Some(200),
+        "finalizer cancel kept returning 409"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let snapshot = server.snapshot(&second);
+        if snapshot["lifecycle"] == "interrupted" {
+            break;
+        }
+        assert_ne!(
+            snapshot["lifecycle"], "ready",
+            "second session completed despite cancellation"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "finalizer did not settle after cancellation: {snapshot}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let first_snapshot = server.snapshot(&first);
+    let (cancel_status, cancel_body) = server.request(
+        "POST",
+        &format!("/v1/sessions/{first}/cancel"),
+        Some(&serde_json::json!({
+            "expected_session_revision": first_snapshot["revision"].as_u64().unwrap(),
+            "expected_turn_revision": first_snapshot["turns"][0]["turn_revision"].as_u64().unwrap(),
+        })),
+        &[],
+    );
+    assert_eq!(cancel_status, 200, "cleanup cancel failed: {cancel_body:?}");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn finalization_scan_cancellation_is_accepted_and_keeps_lease_alive() {
+    const SCAN_FILE_LEN: u64 = 4 * 1024 * 1024 * 1024;
+    let scenario = Scenario::new();
+    let scan_file = scenario.root().join("slow-scan.bin");
+    let completion_gate = ReplyGate::new();
+
+    let provider = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "slow-final-scan-noop",
+            "process",
+            &serde_json::json!({"shell": ":"}),
+        ),
+        ProviderReply::completion("late final message").gated(&completion_gate),
+    ]);
+    scenario.write_config(provider.endpoint(), r#"["/bin/pwd"]"#);
+    let server = ServerChild::start_with_env(&scenario, &[("LATTE_LEASE_TTL_MS", "1000")]);
+    let workspace = server.create_workspace(&scenario);
+    let binding = server_binding(&scenario);
+    let session_id = latte_core::SessionId::from_uuid(uuid::Uuid::now_v7()).to_string();
+    let command_id = latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()).to_string();
+    let (create_status, create_body) = server.request(
+        "POST",
+        &format!("/v1/workspaces/{workspace}/sessions"),
+        Some(&serde_json::json!({
+            "session_id": session_id,
+            "command_id": command_id,
+            "prompt": "finish with a slow workspace scan",
+            "binding": binding,
+            "permission_mode": "full_auto",
+        })),
+        &[("Idempotency-Key", &command_id)],
+    );
+    assert_eq!(create_status, 202, "create session: {create_body:?}");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while provider.requests().len() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "process never reached its second provider request"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // The process baseline is complete by the time the second provider request
+    // starts. Add the large file only now so it slows the finalization scan,
+    // not the pre-spawn baseline scan.
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(scan_file)
+        .unwrap();
+    file.set_len(SCAN_FILE_LEN).unwrap();
+    drop(file);
+    completion_gate.release();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut saw_final = false;
+    while std::time::Instant::now() < deadline {
+        let snapshot = server.snapshot(&session_id);
+        if snapshot["transcript"]["entries"]
+            .as_array()
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry["kind"] == "assistant" && entry["text"] == "late final message"
+                })
+            })
+        {
+            saw_final = true;
+            break;
+        }
+        assert_ne!(
+            snapshot["lifecycle"], "failed",
+            "session failed before final scan"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        saw_final,
+        "final assistant message was never committed: {}",
+        server.snapshot(&session_id)
+    );
+    // Observe an actual lease renewal while the multi-GB content hash is still
+    // running. Waiting longer than the TTL without renewal would lose the
+    // lease and move the session into recovery instead.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut baseline_expiry = None;
+    let mut renewed = false;
+    while std::time::Instant::now() < deadline {
+        let snapshot = server.snapshot(&session_id);
+        assert_eq!(
+            snapshot["lifecycle"], "running",
+            "final scan finished or lost its lease before renewal: {snapshot}"
+        );
+        if let Ok(connection) = rusqlite::Connection::open(scenario.database_path()) {
+            let expiry = connection.query_row(
+                "SELECT expires_at_ms FROM runtime_lease WHERE scope = 'session:' || ?1",
+                [&session_id],
+                |row| row.get::<_, i64>(0),
+            );
+            if let Ok(expiry) = expiry {
+                if let Some(previous) = baseline_expiry {
+                    if expiry > previous {
+                        renewed = true;
+                        break;
+                    }
+                } else {
+                    baseline_expiry = Some(expiry);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(renewed, "finalization did not renew its lease");
+
+    let current = server.snapshot(&session_id);
+    assert_eq!(
+        current["lifecycle"], "running",
+        "final scan finished before cancellation"
+    );
+    let (cancel_status, cancel_body) = server.request(
+        "POST",
+        &format!("/v1/sessions/{session_id}/cancel"),
+        Some(&serde_json::json!({
+            "expected_session_revision": current["revision"].as_u64().unwrap(),
+            "expected_turn_revision": current["turns"][0]["turn_revision"].as_u64().unwrap(),
+        })),
+        &[],
+    );
+    assert_eq!(
+        cancel_status, 200,
+        "final scan cancel was rejected: {cancel_body:?}"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let snapshot = server.snapshot(&session_id);
+        if snapshot["lifecycle"] == "interrupted" {
+            break;
+        }
+        assert_ne!(
+            snapshot["lifecycle"], "ready",
+            "session completed despite cancellation"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "scan cancellation did not settle: {snapshot}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    provider.assert_consumed();
+}
+
+#[test]
 fn pre_spawn_baseline_failure_does_not_report_existing_files_as_changed() {
     let scenario = Scenario::new();
     std::fs::write(scenario.root().join("existing.txt"), "already here\n").unwrap();
