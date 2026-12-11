@@ -842,6 +842,109 @@ fn legacy_mode1_large_file_baseline_still_requires_verification() {
 }
 
 #[test]
+fn pre_spawn_baseline_failure_does_not_report_existing_files_as_changed() {
+    let scenario = Scenario::new();
+    std::fs::write(scenario.root().join("existing.txt"), "already here\n").unwrap();
+    let tool_gate = ReplyGate::new();
+    let provider = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "pre-spawn-baseline-failure",
+            "process",
+            &serde_json::json!({"shell": "touch should_not_exist.txt"}),
+        )
+        .gated(&tool_gate),
+        ProviderReply::completion("completed without spawning the command"),
+    ]);
+    scenario.write_config(provider.endpoint(), r#"["/bin/pwd"]"#);
+    let server = ServerChild::start(&scenario);
+    let workspace = server.create_workspace(&scenario);
+    let binding = server_binding(&scenario);
+    let session_id = latte_core::SessionId::from_uuid(uuid::Uuid::now_v7()).to_string();
+    let command_id = latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()).to_string();
+    let (create_status, create_body) = server.request(
+        "POST",
+        &format!("/v1/workspaces/{workspace}/sessions"),
+        Some(&serde_json::json!({
+            "session_id": session_id,
+            "command_id": command_id,
+            "prompt": "run a command that must not start",
+            "binding": binding,
+            "permission_mode": "full_auto",
+        })),
+        &[("Idempotency-Key", &command_id)],
+    );
+    assert_eq!(create_status, 202, "create session: {create_body:?}");
+
+    let connection = rusqlite::Connection::open(scenario.database_path()).unwrap();
+    let turn_id: String = connection
+        .query_row(
+            "SELECT turn_id FROM session_turns WHERE session_id = ?1",
+            [&session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_lazy_baseline_persist \
+             BEFORE UPDATE OF manifest_json ON turn_baselines \
+             FOR EACH ROW \
+             WHEN OLD.captured = 0 AND NEW.captured = 4 \
+             BEGIN \
+               SELECT RAISE(FAIL, 'injected baseline persistence failure'); \
+             END;",
+        )
+        .unwrap();
+    drop(connection);
+
+    tool_gate.release();
+    let terminal = server.wait_for_terminal(&session_id);
+    assert_eq!(terminal["lifecycle"], "ready", "{terminal}");
+    assert!(
+        !scenario.root().join("should_not_exist.txt").exists(),
+        "process spawned after its baseline persistence failed"
+    );
+
+    let connection = rusqlite::Connection::open(scenario.database_path()).unwrap();
+    let (effect_status, post_evidence): (String, Option<String>) = connection
+        .query_row(
+            "SELECT status, post_evidence_json FROM effects \
+             WHERE turn_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            [&turn_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(effect_status, "observed_failed");
+    let evidence: serde_json::Value =
+        serde_json::from_str(&post_evidence.expect("certified failure evidence")).unwrap();
+    assert_eq!(evidence["payload"]["not_spawned"], true, "{evidence}");
+    drop(connection);
+
+    let shown = cli_show(&scenario, &server, &session_id);
+    assert!(
+        shown.status.success(),
+        "show failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&shown.stdout),
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let shown_json: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    let completion_entry = shown_json["data"]["session"]["transcript"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|entry| entry["kind"] == "completion")
+        .expect("completion entry");
+    let files_changed = completion_entry["payload"]["handoff"]["files_changed"]
+        .as_array()
+        .unwrap();
+    assert!(
+        files_changed.is_empty(),
+        "unspawned process fabricated changes from the uncaptured baseline: {completion_entry}"
+    );
+    provider.assert_consumed();
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn unix_process_cancel_interrupts_directly_and_unreadable_file_cannot_bypass_verification() {
     use std::os::unix::fs::PermissionsExt;

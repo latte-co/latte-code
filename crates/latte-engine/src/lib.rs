@@ -162,7 +162,7 @@ fn session_effect_stage_marker(
 /// Baseline capture and persistence finish before the process is spawned, so
 /// their failures cannot leave an external process effect uncertain.
 fn certified_baseline_scan_error(error: &ToolError) -> SessionEffectExecutionError {
-    SessionEffectExecutionError::Certified(format!(
+    SessionEffectExecutionError::CertifiedBeforeSpawn(format!(
         "workspace baseline scan failed before process spawn: {error}"
     ))
 }
@@ -511,6 +511,9 @@ pub struct SessionEffectObservedValue {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionEffectExecutionError {
     Certified(String),
+    /// Certified failure before a process was spawned. Unlike other certified
+    /// process failures, this proves the workspace could not have changed.
+    CertifiedBeforeSpawn(String),
     Uncertain(String),
 }
 
@@ -1488,6 +1491,24 @@ impl EngineHandle {
             std::thread::yield_now();
         }
     }
+
+    fn operation_permit_cancellable(
+        &self,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, StorageError> {
+        loop {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(StorageError::InvalidData("operation wait cancelled".into()));
+            }
+            if let Ok(permit) = Arc::clone(&self.operation_gate).try_acquire_owned() {
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(StorageError::InvalidData("operation wait cancelled".into()));
+                }
+                return Ok(permit);
+            }
+            std::thread::yield_now();
+        }
+    }
     #[cfg(test)]
     fn manifest_digest(&self) -> Result<String, ToolError> {
         use sha2::{Digest, Sha256};
@@ -1499,9 +1520,16 @@ impl EngineHandle {
     fn stable_completion_snapshot(
         &self,
         include_legacy: bool,
+        cancellation: Option<&CancellationToken>,
     ) -> Result<CompletionSnapshot, StorageError> {
+        let cancelled = || cancellation.is_some_and(CancellationToken::is_cancelled);
         for _ in 0..3 {
-            let first_manifest = match self.workspace_manifest() {
+            if cancelled() {
+                return Err(StorageError::InvalidData(
+                    "workspace completion snapshot cancelled".into(),
+                ));
+            }
+            let first_manifest = match self.tools.workspace_manifest_cancellable(true, &cancelled) {
                 Ok(value) => value,
                 Err(ToolError::WorkspaceUnstable(_)) => continue,
                 Err(error) => return Err(StorageError::InvalidData(error.to_string())),
@@ -1512,14 +1540,17 @@ impl EngineHandle {
             #[cfg(test)]
             self.turn_completion_hook(2);
             let (second_manifest, legacy_manifest) = if include_legacy {
-                let versions = match self.tools.workspace_manifest_exact_and_legacy(true) {
+                let versions = match self
+                    .tools
+                    .workspace_manifest_exact_and_legacy_cancellable(true, &cancelled)
+                {
                     Ok(value) => value,
                     Err(ToolError::WorkspaceUnstable(_)) => continue,
                     Err(error) => return Err(StorageError::InvalidData(error.to_string())),
                 };
                 (versions.exact, Some(versions.legacy))
             } else {
-                let manifest = match self.workspace_manifest() {
+                let manifest = match self.tools.workspace_manifest_cancellable(true, &cancelled) {
                     Ok(value) => value,
                     Err(ToolError::WorkspaceUnstable(_)) => continue,
                     Err(error) => return Err(StorageError::InvalidData(error.to_string())),
@@ -2522,14 +2553,43 @@ impl EngineHandle {
         lease: &Lease,
         now_ms: u64,
     ) -> Result<SessionCommitResponse, StorageError> {
+        self.commit_session_turn_update_inner(&request, lease, now_ms, None)
+    }
+
+    /// Cancellation-aware completion commit. Cancellation is checked before
+    /// the zero-change guard and again before the durable write.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn commit_session_turn_update_cancellable(
+        &self,
+        request: SessionCommitRequest,
+        lease: &Lease,
+        now_ms: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<SessionCommitResponse, StorageError> {
+        self.commit_session_turn_update_inner(&request, lease, now_ms, Some(cancellation))
+    }
+
+    fn commit_session_turn_update_inner(
+        &self,
+        request: &SessionCommitRequest,
+        lease: &Lease,
+        now_ms: u64,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<SessionCommitResponse, StorageError> {
+        let cancelled = || cancellation.is_some_and(CancellationToken::is_cancelled);
+        if cancelled() {
+            return Err(StorageError::InvalidData(
+                "session commit cancelled before write".into(),
+            ));
+        }
         if self.requires_verification()
             && matches!(&request.update, CommitSessionTurnUpdate::Complete { .. })
         {
             // When verification is configured, `VerificationNotRequired`
             // completion is legal only when the linked child recorded zero
             // workspace mutations.
-            let _operation = self.operation_permit();
-            let changes = self.session_turn_changes(request.turn_id)?;
+            let _operation = self.operation_permit_cancellable(cancellation)?;
+            let changes = self.session_turn_changes_inner(request.turn_id, cancellation)?;
             if !changes.files_changed.is_empty() {
                 return Err(StorageError::InvalidData(
                     "linked child changed the workspace; use verified completion".into(),
@@ -2542,34 +2602,21 @@ impl EngineHandle {
                 ));
             }
         }
+        if cancelled() {
+            return Err(StorageError::InvalidData(
+                "session commit cancelled before write".into(),
+            ));
+        }
         let response = self
             .storage
-            .commit_session_turn_update(&request, lease, now_ms)?;
+            .commit_session_turn_update(request, lease, now_ms)?;
         self.finish_session_response(response)
-    }
-
-    /// Async boundary for completion commits whose zero-change guard may need
-    /// to hash and diff the workspace.
-    pub async fn commit_session_turn_update_async(
-        &self,
-        request: SessionCommitRequest,
-        lease: &Lease,
-        now_ms: u64,
-    ) -> Result<SessionCommitResponse, StorageError> {
-        let engine = self.clone();
-        let lease = lease.clone();
-        tokio::task::spawn_blocking(move || {
-            engine.commit_session_turn_update(request, &lease, now_ms)
-        })
-        .await
-        .map_err(|error| {
-            StorageError::InvalidData(format!("session commit worker terminated: {error}"))
-        })?
     }
 
     fn targeted_session_verification_snapshot(
         &self,
         turn_id: TurnId,
+        cancellation: Option<&CancellationToken>,
     ) -> Result<(String, Vec<String>), StorageError> {
         let (baseline_state, file_mutations, mutating_process_ran) =
             self.storage.session_turn_mutation_summary(turn_id)?;
@@ -2588,7 +2635,7 @@ impl EngineHandle {
         if mutating_process_ran || baseline_captured {
             let legacy_baseline = baseline_state == storage::TurnBaselineState::LegacyContent;
             let (digest, current_manifest, legacy_manifest) =
-                self.stable_completion_snapshot(legacy_baseline)?;
+                self.stable_completion_snapshot(legacy_baseline, cancellation)?;
             if baseline_captured {
                 let paths = if legacy_baseline {
                     let legacy_manifest = legacy_manifest.ok_or_else(|| {
@@ -2646,27 +2693,34 @@ impl EngineHandle {
             .map(|changes| changes.files_changed)
     }
 
-    /// Async boundary for provider completion: filesystem hashing and `SQLite`
-    /// diffing stay off the async worker that renews the session lease.
-    pub async fn session_turn_changes_async(
-        &self,
-        turn_id: TurnId,
-    ) -> Result<SessionTurnChanges, StorageError> {
-        let engine = self.clone();
-        tokio::task::spawn_blocking(move || engine.session_turn_changes(turn_id))
-            .await
-            .map_err(|error| {
-                StorageError::InvalidData(format!(
-                    "session change worker terminated before completion: {error}"
-                ))
-            })?
-    }
-
     pub fn session_turn_changes(
         &self,
         turn_id: TurnId,
     ) -> Result<SessionTurnChanges, StorageError> {
+        self.session_turn_changes_inner(turn_id, None)
+    }
+
+    /// Cancellation-aware variant used by the async session finalizer.
+    pub fn session_turn_changes_cancellable(
+        &self,
+        turn_id: TurnId,
+        cancellation: &CancellationToken,
+    ) -> Result<SessionTurnChanges, StorageError> {
+        self.session_turn_changes_inner(turn_id, Some(cancellation))
+    }
+
+    fn session_turn_changes_inner(
+        &self,
+        turn_id: TurnId,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<SessionTurnChanges, StorageError> {
         const MAX_LAZY_POST_ENTRIES: usize = 16_384;
+        let cancelled = || cancellation.is_some_and(CancellationToken::is_cancelled);
+        if cancelled() {
+            return Err(StorageError::InvalidData(
+                "workspace change scan cancelled".into(),
+            ));
+        }
         let (baseline_state, file_mutations, mutating_process_ran) =
             self.storage.session_turn_mutation_summary(turn_id)?;
         let verification_required = baseline_requires_verification(
@@ -2703,8 +2757,16 @@ impl EngineHandle {
             storage::TurnBaselineState::LegacyContent => {
                 let manifests = self
                     .tools
-                    .workspace_manifest_exact_and_legacy(self.requires_verification())
+                    .workspace_manifest_exact_and_legacy_cancellable(
+                        self.requires_verification(),
+                        &cancelled,
+                    )
                     .map_err(|error| StorageError::InvalidData(error.to_string()))?;
+                if cancelled() {
+                    return Err(StorageError::InvalidData(
+                        "workspace change scan cancelled".into(),
+                    ));
+                }
                 for path in self.storage.session_changed_files_for_mode1(
                     turn_id,
                     &manifests.exact,
@@ -2719,21 +2781,27 @@ impl EngineHandle {
             }
             storage::TurnBaselineState::Captured | storage::TurnBaselineState::Uncaptured => {
                 if self.requires_verification() {
-                    self.workspace_manifest()
+                    self.tools
+                        .workspace_manifest_cancellable(true, &cancelled)
                         .map_err(|error| StorageError::InvalidData(error.to_string()))?
                 } else if let Some(manifest) = self
                     .tools
-                    .workspace_manifest_bounded(Some(MAX_LAZY_POST_ENTRIES))
+                    .workspace_manifest_bounded_cancellable(Some(MAX_LAZY_POST_ENTRIES), &cancelled)
                     .map_err(|error| StorageError::InvalidData(error.to_string()))?
                 {
                     manifest
                 } else {
                     self.tools
-                        .workspace_manifest_lenient()
+                        .workspace_manifest_lenient_cancellable(&cancelled)
                         .map_err(|error| StorageError::InvalidData(error.to_string()))?
                 }
             }
         };
+        if cancelled() {
+            return Err(StorageError::InvalidData(
+                "workspace change scan cancelled".into(),
+            ));
+        }
         for path in self.storage.session_changed_files(turn_id, &current)? {
             changed.insert(path);
         }
@@ -2748,11 +2816,13 @@ impl EngineHandle {
         turn_id: TurnId,
         cancellation: &CancellationToken,
     ) -> Result<(), SessionEffectExecutionError> {
+        let before_spawn =
+            |message: String| SessionEffectExecutionError::CertifiedBeforeSpawn(message);
         let captured = self
             .storage
             .is_turn_baseline_captured(turn_id)
             .map_err(|error| {
-                SessionEffectExecutionError::Certified(format!(
+                before_spawn(format!(
                     "workspace baseline state could not be read before process spawn: {error}"
                 ))
             })?;
@@ -2760,7 +2830,7 @@ impl EngineHandle {
             return Ok(());
         }
         if cancellation.is_cancelled() {
-            return Err(SessionEffectExecutionError::Certified(
+            return Err(before_spawn(
                 "process cancelled before workspace baseline capture".into(),
             ));
         }
@@ -2776,7 +2846,7 @@ impl EngineHandle {
         })
         .await
         .map_err(|error| {
-            SessionEffectExecutionError::Certified(format!(
+            before_spawn(format!(
                 "workspace baseline worker terminated before process spawn: {error}"
             ))
         })?;
@@ -2786,14 +2856,14 @@ impl EngineHandle {
             Err(error) => return Err(certified_baseline_scan_error(&error)),
         };
         if cancellation.is_cancelled() {
-            return Err(SessionEffectExecutionError::Certified(
+            return Err(before_spawn(
                 "process cancelled after workspace baseline capture".into(),
             ));
         }
         self.storage
             .store_lazy_turn_baseline(turn_id, &manifest)
             .map_err(|error| {
-                SessionEffectExecutionError::Certified(format!(
+                before_spawn(format!(
                     "workspace baseline could not be persisted before process spawn: {error}"
                 ))
             })
@@ -2811,8 +2881,52 @@ impl EngineHandle {
         lease: &Lease,
         now_ms: u64,
     ) -> Result<(), StorageError> {
+        self.record_session_verification_inner(
+            turn_id,
+            expected_revision,
+            effect_id,
+            output,
+            lease,
+            now_ms,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_session_verification_cancellable(
+        &self,
+        turn_id: TurnId,
+        expected_revision: u64,
+        effect_id: &latte_core::EffectId,
+        output: &ProcessOutput,
+        lease: &Lease,
+        now_ms: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<(), StorageError> {
+        self.record_session_verification_inner(
+            turn_id,
+            expected_revision,
+            effect_id,
+            output,
+            lease,
+            now_ms,
+            Some(cancellation),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_session_verification_inner(
+        &self,
+        turn_id: TurnId,
+        expected_revision: u64,
+        effect_id: &latte_core::EffectId,
+        output: &ProcessOutput,
+        lease: &Lease,
+        now_ms: u64,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(), StorageError> {
         let (workspace_manifest_digest, _) =
-            self.targeted_session_verification_snapshot(turn_id)?;
+            self.targeted_session_verification_snapshot(turn_id, cancellation)?;
         let effect_epoch = self.storage.effect_epoch(turn_id)?;
         let summary = serde_json::to_string(output)
             .map(|value| latte_core::redact_session_text(&value))
@@ -2850,16 +2964,54 @@ impl EngineHandle {
         lease: &Lease,
         now_ms: u64,
     ) -> Result<SessionSnapshot, StorageError> {
-        let _operation = self.operation_permit();
+        self.complete_session_verified_inner(
+            snapshot,
+            summary,
+            verification_effect_id,
+            lease,
+            now_ms,
+            None,
+        )
+    }
+
+    pub fn complete_session_verified_cancellable(
+        &self,
+        snapshot: &SessionSnapshot,
+        summary: String,
+        verification_effect_id: latte_core::EffectId,
+        lease: &Lease,
+        now_ms: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<SessionSnapshot, StorageError> {
+        self.complete_session_verified_inner(
+            snapshot,
+            summary,
+            verification_effect_id,
+            lease,
+            now_ms,
+            Some(cancellation),
+        )
+    }
+
+    fn complete_session_verified_inner(
+        &self,
+        snapshot: &SessionSnapshot,
+        summary: String,
+        verification_effect_id: latte_core::EffectId,
+        lease: &Lease,
+        now_ms: u64,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<SessionSnapshot, StorageError> {
+        let _operation = self.operation_permit_cancellable(cancellation)?;
         let turn_id = snapshot
             .active_turn_id
             .ok_or(StorageError::SessionActiveTurnMismatch)?;
         let expected_turn_revision = turn_revision(snapshot, verification_effect_id.as_str())
             .ok_or_else(|| StorageError::InvalidData("linked child is missing".into()))?;
         let (verified_manifest_digest, files_changed) =
-            self.targeted_session_verification_snapshot(turn_id)?;
-        self.commit_session_turn_update(
-            SessionCommitRequest {
+            self.targeted_session_verification_snapshot(turn_id, cancellation)?;
+        self.commit_session_turn_update_inner(
+            &SessionCommitRequest {
                 session_id: snapshot.session_id,
                 turn_id,
                 expected_session_revision: snapshot.session_revision,
@@ -2877,6 +3029,7 @@ impl EngineHandle {
             },
             lease,
             now_ms,
+            cancellation,
         )
         .map(|response| response.snapshot)
     }
@@ -3644,7 +3797,8 @@ impl EngineHandle {
     ) -> Result<TurnState, StorageError> {
         let _operation = self.operation_permit();
         self.reject_linked_turn(turn_id)?;
-        let (manifest_digest, current_manifest, _) = self.stable_completion_snapshot(false)?;
+        let (manifest_digest, current_manifest, _) =
+            self.stable_completion_snapshot(false, None)?;
         let (next, stored) = self.storage.complete_verified(
             turn_id,
             expected_revision,
@@ -10507,7 +10661,7 @@ mod tool_effect_tests {
             }
         });
         let (_, verification_changes) = engine
-            .targeted_session_verification_snapshot(legacy_turn)
+            .targeted_session_verification_snapshot(legacy_turn, None)
             .unwrap();
         engine.set_completion_hook(|_| {});
         assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -10583,10 +10737,204 @@ mod tool_effect_tests {
         ] {
             assert!(matches!(
                 certified_baseline_scan_error(&error),
-                SessionEffectExecutionError::Certified(message)
+                SessionEffectExecutionError::CertifiedBeforeSpawn(message)
                     if message.contains("failed before process spawn")
             ));
         }
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn certified_not_spawned_failure_is_not_a_mutating_process() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("existing.txt"), "already here\n").unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(dir.path())
+            .permission_mode(latte_core::PermissionMode::FullAuto)
+            .build()
+            .unwrap();
+        let ids = SystemIdSource::default();
+        let session_id = SessionId::from_uuid(ids.next_uuid_v7());
+        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+        let lease = engine.acquire_session_lease(session_id, 1, 30_000).unwrap();
+        let initial = engine
+            .create_session_v2(
+                session_id,
+                turn_id,
+                test_session_binding(),
+                "not spawned",
+                1,
+            )
+            .unwrap();
+        let running = engine
+            .commit_session_turn_update(
+                SessionCommitRequest {
+                    session_id,
+                    turn_id,
+                    expected_session_revision: initial.session_revision,
+                    expected_turn_revision: initial.turns[0].turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    request_id: None,
+                    effect_id: None,
+                    update: CommitSessionTurnUpdate::Start {
+                        source_key: "not-spawned:start-turn".into(),
+                    },
+                },
+                &lease,
+                2,
+            )
+            .unwrap()
+            .snapshot;
+        let effect_id: latte_core::EffectId = "eff-not-spawned".parse().unwrap();
+        let SessionEffectPrepareOutcome::Prepared(prepared) = engine
+            .prepare_or_reject_session_effect(
+                SessionEffectRequest {
+                    session_id,
+                    turn_id,
+                    expected_session_revision: running.session_revision,
+                    expected_turn_revision: running.turns[0].turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    source_key: "not-spawned:prepare".into(),
+                    authority: EffectAuthority {
+                        effect_id: effect_id.clone(),
+                        tool_call_id: "call-not-spawned".into(),
+                        name: "process".into(),
+                        input: json!({"shell": "touch should_not_exist.txt"}),
+                        attempt: 1,
+                    },
+                },
+                &lease,
+                3,
+            )
+            .unwrap()
+        else {
+            panic!("expected process preparation in FullAuto");
+        };
+        let started = engine
+            .start_session_effect(
+                SessionEffectStartRequest {
+                    session_id,
+                    turn_id,
+                    expected_session_revision: prepared.snapshot.session_revision,
+                    expected_turn_revision: prepared.snapshot.turns[0].turn_revision,
+                    command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                    source_key: "not-spawned:start-effect".into(),
+                    effect_id: effect_id.clone(),
+                },
+                prepared.operation_digest,
+                &lease,
+                4,
+            )
+            .unwrap();
+        engine
+            .observe_session_effect(
+                &started,
+                "not-spawned:observe".into(),
+                latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()),
+                SessionEffectObservedValue {
+                    success: false,
+                    result: json!({"error": "baseline persist failed"}).to_string(),
+                    payload: Some(json!({
+                        "error": "baseline persist failed",
+                        "not_spawned": true,
+                    })),
+                },
+                &lease,
+                5,
+            )
+            .unwrap();
+
+        let (baseline, _, mutating) = engine
+            .storage
+            .session_turn_mutation_summary(turn_id)
+            .unwrap();
+        assert_eq!(baseline, storage::TurnBaselineState::Uncaptured);
+        assert!(!mutating);
+        assert!(
+            engine
+                .session_turn_changed_files(turn_id)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!dir.path().join("should_not_exist.txt").exists());
+
+        engine
+            .storage
+            .set_effect_observation_state_for_test(effect_id.as_str(), "observed_failed", None)
+            .unwrap();
+        let (_, _, mutating) = engine
+            .storage
+            .session_turn_mutation_summary(turn_id)
+            .unwrap();
+        assert!(mutating, "ordinary observed failures stay conservative");
+        assert_eq!(
+            engine.session_turn_changed_files(turn_id).unwrap(),
+            vec!["existing.txt".to_owned()]
+        );
+
+        engine
+            .storage
+            .set_effect_observation_state_for_test(effect_id.as_str(), "started", None)
+            .unwrap();
+        let (_, _, mutating) = engine
+            .storage
+            .session_turn_mutation_summary(turn_id)
+            .unwrap();
+        assert!(mutating, "started effects remain uncertain");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_verification_completion_stops_waiting_for_operation_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(dir.path())
+            .build()
+            .unwrap();
+        let ids = SystemIdSource::default();
+        let session_id = SessionId::from_uuid(ids.next_uuid_v7());
+        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+        let lease = engine.acquire_session_lease(session_id, 1, 30_000).unwrap();
+        let snapshot = engine
+            .create_session_v2(
+                session_id,
+                turn_id,
+                test_session_binding(),
+                "cancelled gate wait",
+                1,
+            )
+            .unwrap();
+        let gate = Arc::clone(&engine.operation_gate)
+            .acquire_owned()
+            .await
+            .unwrap();
+        let worker_engine = engine.clone();
+        let worker_snapshot = snapshot.clone();
+        let worker_lease = lease.clone();
+        let cancellation = CancellationToken::new();
+        let worker_cancellation = cancellation.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            worker_engine.complete_session_verified_cancellable(
+                &worker_snapshot,
+                "must not wait forever".into(),
+                "eff-cancelled-verification".parse().unwrap(),
+                &worker_lease,
+                2,
+                &worker_cancellation,
+            )
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        cancellation.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), worker)
+            .await
+            .expect("cancellation did not interrupt the operation-gate wait")
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(StorageError::InvalidData(message))
+                if message == "operation wait cancelled"
+        ));
+        drop(gate);
     }
 
     #[tokio::test]
@@ -10613,13 +10961,20 @@ mod tool_effect_tests {
 
         let cancelled = CancellationToken::new();
         cancelled.cancel();
+        assert!(
+            engine
+                .session_turn_changes_cancellable(turn_id, &cancelled)
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
         let error = engine
             .ensure_process_baseline(turn_id, &cancelled)
             .await
             .unwrap_err();
         assert!(matches!(
             error,
-            SessionEffectExecutionError::Certified(message)
+            SessionEffectExecutionError::CertifiedBeforeSpawn(message)
                 if message.contains("cancelled before workspace baseline capture")
         ));
         assert!(!engine.storage.is_turn_baseline_captured(turn_id).unwrap());

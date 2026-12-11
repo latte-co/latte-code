@@ -485,8 +485,11 @@ impl ToolRegistry {
             .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))
     }
 
-    pub(crate) fn workspace_manifest_lenient(&self) -> Result<BTreeMap<String, String>, ToolError> {
-        self.workspace_manifest_scan(None, false, None, None)?
+    pub(crate) fn workspace_manifest_lenient_cancellable(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<BTreeMap<String, String>, ToolError> {
+        self.workspace_manifest_scan(None, false, None, Some(cancelled))?
             .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))
     }
 
@@ -499,23 +502,38 @@ impl ToolRegistry {
             .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))
     }
 
+    #[cfg(test)]
     pub(crate) fn workspace_manifest_bounded(
         &self,
         max_entries: Option<usize>,
     ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
-        self.workspace_manifest_scan(max_entries, false, None, None)
+        self.workspace_manifest_bounded_cancellable(max_entries, &|| false)
+    }
+
+    pub(crate) fn workspace_manifest_bounded_cancellable(
+        &self,
+        max_entries: Option<usize>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
+        self.workspace_manifest_scan(max_entries, false, None, Some(cancelled))
     }
 
     /// Returns current exact identities alongside the legacy mode-1 view.
     /// Mode 1 was used both for the historical mixed-hash format and for the
     /// first revision that hashed every file, so comparison needs both.
-    pub(crate) fn workspace_manifest_exact_and_legacy(
+    pub(crate) fn workspace_manifest_exact_and_legacy_cancellable(
         &self,
         fail_on_unreadable: bool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<WorkspaceManifestVersions, ToolError> {
         let mut oversized = BTreeMap::new();
         let exact = self
-            .workspace_manifest_scan(None, fail_on_unreadable, Some(&mut oversized), None)?
+            .workspace_manifest_scan(
+                None,
+                fail_on_unreadable,
+                Some(&mut oversized),
+                Some(cancelled),
+            )?
             .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))?;
         let mut legacy = exact.clone();
         legacy.extend(oversized);

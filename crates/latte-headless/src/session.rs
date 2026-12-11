@@ -4955,24 +4955,54 @@ impl SessionRuntimeService {
         view: &EffectView,
         lease: &Lease,
     ) -> Result<SessionSnapshot, SessionRuntimeError> {
+        let (active_guard, cancellation) =
+            ActiveCancellationGuard::register(&self.active, snapshot.session_id, None);
         let service = self.clone();
-        let snapshot = snapshot.clone();
-        let view = view.clone();
-        let lease = lease.clone();
-        tokio::task::spawn_blocking(move || service.finish_verification(&snapshot, &view, &lease))
-            .await
-            .map_err(|error| {
-                SessionRuntimeError::Effect(format!(
-                    "verification completion worker terminated: {error}"
-                ))
-            })?
+        let owned_snapshot = snapshot.clone();
+        let owned_view = view.clone();
+        let owned_lease = lease.clone();
+        let result = self
+            .await_blocking_with_lease(
+                lease,
+                snapshot,
+                "verification completion",
+                &active_guard,
+                &cancellation,
+                move |token| {
+                    service.finish_verification_inner(
+                        &owned_snapshot,
+                        &owned_view,
+                        &owned_lease,
+                        &token,
+                    )
+                },
+            )
+            .await;
+        let cancelled = cancellation.is_cancelled();
+        let _ = active_guard.finish();
+        match result {
+            Ok(Ok(completed)) => Ok(completed),
+            Ok(Err(_error)) if cancelled => self.interrupt_finalization(snapshot, lease),
+            Ok(Err(error)) | Err(error) => Err(error),
+        }
     }
 
+    #[cfg(test)]
     fn finish_verification(
         &self,
         snapshot: &SessionSnapshot,
         view: &EffectView,
         lease: &Lease,
+    ) -> Result<SessionSnapshot, SessionRuntimeError> {
+        self.finish_verification_inner(snapshot, view, lease, &CancellationToken::new())
+    }
+
+    fn finish_verification_inner(
+        &self,
+        snapshot: &SessionSnapshot,
+        view: &EffectView,
+        lease: &Lease,
+        cancellation: &CancellationToken,
     ) -> Result<SessionSnapshot, SessionRuntimeError> {
         let turn_id = snapshot
             .active_turn_id
@@ -4987,13 +5017,14 @@ impl SessionRuntimeService {
                     "verification observation is not a process result".into(),
                 )
             })?;
-        self.engine.record_session_verification(
+        self.engine.record_session_verification_cancellable(
             turn_id,
             turn_revision,
             &view.effect_id,
             &output,
             lease,
             now_ms(),
+            cancellation,
         )?;
         if !output.command_succeeded() {
             let detail = if output.stderr.trim().is_empty() {
@@ -5030,7 +5061,14 @@ impl SessionRuntimeService {
             })?
             .to_owned();
         self.engine
-            .complete_session_verified(snapshot, summary, view.effect_id.clone(), lease, now_ms())
+            .complete_session_verified_cancellable(
+                snapshot,
+                summary,
+                view.effect_id.clone(),
+                lease,
+                now_ms(),
+                cancellation,
+            )
             .map_err(Into::into)
     }
 
@@ -5320,33 +5358,10 @@ impl SessionRuntimeService {
                     .snapshot
             }
             Err(SessionEffectExecutionError::Certified(error)) => {
-                let result_json = serde_json::json!({"error": error}).to_string();
-                let turn_id = started
-                    .snapshot
-                    .active_turn_id
-                    .ok_or(SessionRuntimeError::InvalidState)?;
-                self.engine
-                    .observe_session_effect(
-                        &started,
-                        bounded_source_key(
-                            "effect-observe-failed",
-                            format!("{turn_id}:effect:{}:observe-failed", started.view.effect_id),
-                        ),
-                        SessionCommandId::from_uuid(Uuid::now_v7()),
-                        latte_engine::SessionEffectObservedValue {
-                            result: result_json.clone(),
-                            payload: Some(serde_json::json!({
-                                "provider_content": result_json,
-                                "tool_call_id": started.view.tool_call_id,
-                                "name": started.view.name,
-                                "error": error,
-                            })),
-                            success: false,
-                        },
-                        lease,
-                        now_ms(),
-                    )?
-                    .snapshot
+                self.observe_certified_effect(&started, &error, false, lease)?
+            }
+            Err(SessionEffectExecutionError::CertifiedBeforeSpawn(error)) => {
+                self.observe_certified_effect(&started, &error, true, lease)?
             }
             Err(SessionEffectExecutionError::Uncertain(_error)) => {
                 let turn_id = started
@@ -5386,6 +5401,47 @@ impl SessionRuntimeService {
             );
         }
         Ok(post_snapshot)
+    }
+
+    fn observe_certified_effect(
+        &self,
+        started: &SessionEffectStarted,
+        error: &str,
+        not_spawned: bool,
+        lease: &Lease,
+    ) -> Result<SessionSnapshot, SessionRuntimeError> {
+        let result_json = serde_json::json!({"error": error}).to_string();
+        let turn_id = started
+            .snapshot
+            .active_turn_id
+            .ok_or(SessionRuntimeError::InvalidState)?;
+        let mut payload = serde_json::json!({
+            "provider_content": result_json,
+            "tool_call_id": started.view.tool_call_id,
+            "name": started.view.name,
+            "error": error,
+        });
+        if not_spawned {
+            payload["not_spawned"] = serde_json::Value::Bool(true);
+        }
+        Ok(self
+            .engine
+            .observe_session_effect(
+                started,
+                bounded_source_key(
+                    "effect-observe-failed",
+                    format!("{turn_id}:effect:{}:observe-failed", started.view.effect_id),
+                ),
+                SessionCommandId::from_uuid(Uuid::now_v7()),
+                latte_engine::SessionEffectObservedValue {
+                    result: result_json.clone(),
+                    payload: Some(payload),
+                    success: false,
+                },
+                lease,
+                now_ms(),
+            )?
+            .snapshot)
     }
 
     /// Reads how many tool rounds one turn has already taken from the engine's
@@ -5858,7 +5914,6 @@ impl SessionRuntimeService {
         round: u32,
         overflow_retried: bool,
     ) -> Result<RoundFlow, SessionRuntimeError> {
-        let mut snapshot = snapshot;
         let session_id = snapshot.session_id;
         let turn_id = snapshot
             .active_turn_id
@@ -6235,12 +6290,39 @@ impl SessionRuntimeService {
                     },
                     lease,
                 )?;
-                let changes = Box::pin(self.engine.session_turn_changes_async(turn_id)).await?;
+                let (completion_guard, completion_cancellation) =
+                    ActiveCancellationGuard::register(&self.active, session_id, None);
+                let engine = self.engine.clone();
+                let scan_result = self
+                    .await_blocking_with_lease(
+                        lease,
+                        &appended,
+                        "session change scan",
+                        &completion_guard,
+                        &completion_cancellation,
+                        move |token| engine.session_turn_changes_cancellable(turn_id, &token),
+                    )
+                    .await;
+                let scan_result = match scan_result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let _ = completion_guard.finish();
+                        return Err(error);
+                    }
+                };
+                if completion_cancellation.is_cancelled() {
+                    let _ = completion_guard.finish();
+                    let interrupted = self.interrupt_finalization(&appended, lease)?;
+                    return Ok(RoundFlow::Done(interrupted));
+                }
+                let changes = scan_result?;
                 if !changes.files_changed.is_empty() || changes.verification_required {
                     if self.verification.is_some() {
+                        let _ = completion_guard.finish();
                         let verified = self.begin_verification(appended, message, lease).await?;
                         return Ok(RoundFlow::Done(verified));
                     } else if self.engine.requires_verification() {
+                        let _ = completion_guard.finish();
                         let failed = self.fail(
                             session_id,
                             turn_id,
@@ -6252,12 +6334,15 @@ impl SessionRuntimeService {
                         return Ok(RoundFlow::Done(failed));
                     }
                 }
-                snapshot = Box::pin(self.commit_async(
+                let request = SessionCommitRequest {
                     session_id,
                     turn_id,
-                    appended.session_revision,
-                    turn_revision,
-                    CommitSessionTurnUpdate::Complete {
+                    expected_session_revision: appended.session_revision,
+                    expected_turn_revision: turn_revision,
+                    command_id: SessionCommandId::from_uuid(Uuid::now_v7()),
+                    request_id: None,
+                    effect_id: None,
+                    update: CommitSessionTurnUpdate::Complete {
                         source_key: format!("{turn_id}:complete"),
                         handoff: latte_core::Handoff {
                             summary: message,
@@ -6265,10 +6350,43 @@ impl SessionRuntimeService {
                             evidence: Vec::new(),
                         },
                     },
-                    lease,
-                ))
-                .await?;
-                return Ok(RoundFlow::Done(snapshot));
+                };
+                let engine = self.engine.clone();
+                let work_lease = lease.lease.clone();
+                let commit_result = self
+                    .await_blocking_with_lease(
+                        lease,
+                        &appended,
+                        "session completion commit",
+                        &completion_guard,
+                        &completion_cancellation,
+                        move |token| {
+                            engine.commit_session_turn_update_cancellable(
+                                request,
+                                &work_lease,
+                                now_ms(),
+                                &token,
+                            )
+                        },
+                    )
+                    .await;
+                let commit_result = match commit_result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let _ = completion_guard.finish();
+                        return Err(error);
+                    }
+                };
+                let cancelled = completion_cancellation.is_cancelled();
+                let _ = completion_guard.finish();
+                match commit_result {
+                    Ok(response) => return Ok(RoundFlow::Done(response.snapshot)),
+                    Err(_error) if cancelled => {
+                        let interrupted = self.interrupt_finalization(&appended, lease)?;
+                        return Ok(RoundFlow::Done(interrupted));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
         };
         Ok(RoundFlow::Done(finished))
@@ -6419,34 +6537,57 @@ impl SessionRuntimeService {
             .map_err(Into::into)
     }
 
-    async fn commit_async(
+    async fn await_blocking_with_lease<F, T>(
         &self,
-        session_id: SessionId,
-        turn_id: TurnId,
-        expected_session_revision: u64,
-        expected_turn_revision: u64,
-        update: CommitSessionTurnUpdate,
+        lease: &Lease,
+        recovery_snapshot: &SessionSnapshot,
+        phase: &'static str,
+        active_guard: &ActiveCancellationGuard,
+        cancellation: &CancellationToken,
+        work: F,
+    ) -> Result<T, SessionRuntimeError>
+    where
+        F: FnOnce(CancellationToken) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let worker_cancellation = cancellation.clone();
+        let mut task = tokio::task::spawn_blocking(move || work(worker_cancellation));
+        let heartbeat = tokio::time::sleep(self.heartbeat_interval());
+        tokio::pin!(heartbeat);
+        loop {
+            tokio::select! {
+                result = &mut task => {
+                    return result.map_err(|error| {
+                        SessionRuntimeError::Effect(format!(
+                            "{phase} worker terminated: {error}"
+                        ))
+                    });
+                }
+                () = &mut heartbeat => {
+                    if self.engine.renew_lease(lease, now_ms(), self.authority_ttl()).is_err() {
+                        cancellation.cancel();
+                        let _ = task.await;
+                        let _ = active_guard.unregister_and_read_cancelled();
+                        return Err(self.recover_lease_loss(recovery_snapshot, lease, phase));
+                    }
+                    heartbeat
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + self.heartbeat_interval());
+                }
+            }
+        }
+    }
+
+    fn interrupt_finalization(
+        &self,
+        snapshot: &SessionSnapshot,
         lease: &Lease,
     ) -> Result<SessionSnapshot, SessionRuntimeError> {
-        let command_id = SessionCommandId::from_uuid(Uuid::now_v7());
-        self.engine
-            .commit_session_turn_update_async(
-                SessionCommitRequest {
-                    session_id,
-                    turn_id,
-                    expected_session_revision,
-                    expected_turn_revision,
-                    command_id,
-                    request_id: None,
-                    effect_id: None,
-                    update,
-                },
-                lease,
-                now_ms(),
-            )
-            .await
-            .map(|response| response.snapshot)
-            .map_err(Into::into)
+        let current = self.load_full(snapshot.session_id)?;
+        if current.lifecycle != SessionLifecycle::Running {
+            return Ok(current);
+        }
+        self.commit_provider_cancel(&current, lease)
     }
 
     fn acquire(&self, session_id: SessionId) -> Result<SessionLeaseGuard, SessionRuntimeError> {
@@ -12004,6 +12145,87 @@ mod tests {
             .unwrap();
         assert_eq!(cancelled.session_id, session_id);
         reg_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finalization_blocking_work_keeps_lease_and_accepts_cancellation() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(root.path())
+            .build()
+            .unwrap();
+        let service = scripted_service(root.path(), engine, vec![]).with_lease_ttl_ms(300);
+        let session_id = SessionId::from_uuid(Uuid::now_v7());
+        let turn_id = new_turn_id();
+        let initial = service
+            .engine
+            .create_session_v2(session_id, turn_id, binding(), "initial", 1)
+            .unwrap();
+        let lease = service.acquire(session_id).unwrap();
+        let running = service
+            .commit(
+                session_id,
+                turn_id,
+                initial.session_revision,
+                test_turn_revision(&initial),
+                CommitSessionTurnUpdate::Start {
+                    source_key: "finalization-cancel:start".into(),
+                },
+                &lease,
+            )
+            .unwrap();
+        let (active_guard, cancellation) =
+            ActiveCancellationGuard::register(&service.active, session_id, None);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let cancel_service = service.clone();
+        let cancel_snapshot = running.clone();
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let signalled = cancel_service.cancel_durable(
+                session_id,
+                cancel_snapshot.session_revision,
+                test_turn_revision(&cancel_snapshot),
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            release_tx.send(()).unwrap();
+            signalled
+        });
+
+        let work_lease = lease.lease.clone();
+        let result = service
+            .await_blocking_with_lease(
+                &work_lease,
+                &running,
+                "test finalization",
+                &active_guard,
+                &cancellation,
+                move |token| -> Result<(), latte_engine::StorageError> {
+                    release_rx.recv().unwrap();
+                    if token.is_cancelled() {
+                        Err(latte_engine::StorageError::InvalidData(
+                            "workspace change scan cancelled".into(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Ok(Err(latte_engine::StorageError::InvalidData(_)))
+        ));
+        let signalled = cancel_task.await.unwrap().unwrap();
+        assert_eq!(signalled.lifecycle, SessionLifecycle::Running);
+        assert!(active_guard.finish());
+
+        // The initial 300ms lease has expired by now. Heartbeats during the
+        // blocking finalizer must keep this fenced commit authoritative.
+        let interrupted = service
+            .interrupt_finalization(&running, &work_lease)
+            .unwrap();
+        assert_eq!(interrupted.lifecycle, SessionLifecycle::Interrupted);
     }
 
     #[tokio::test]

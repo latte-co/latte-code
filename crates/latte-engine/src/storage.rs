@@ -4592,7 +4592,7 @@ impl Storage {
             TurnBaselineState::Skipped
         };
         let mut stmt = conn.prepare(
-            "SELECT e.effect_id, e.status, c.descriptor_json \
+            "SELECT e.effect_id, e.status, c.descriptor_json, e.post_evidence_json \
              FROM effects e \
              JOIN session_effect_canonical c ON c.effect_id=e.effect_id AND c.turn_id=e.turn_id \
              WHERE e.turn_id=?1 AND e.status IN ('started','observed_success','observed_failed','unknown') \
@@ -4603,12 +4603,13 @@ impl Storage {
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
             ))
         })?;
         let mut file_mutations = Vec::new();
         let mut mutating_process_ran = false;
         for row in rows {
-            let (effect_id_raw, status, descriptor_raw) = row?;
+            let (effect_id_raw, status, descriptor_raw, post_evidence) = row?;
             if latte_core::EffectId::new(effect_id_raw)
                 .is_ok_and(|effect_id| effect_id.is_verification())
             {
@@ -4623,7 +4624,18 @@ impl Storage {
                     file_mutations.push(authority);
                 }
                 "process" if !crate::process::is_readonly_process_input(&authority.input) => {
-                    mutating_process_ran = true;
+                    let certified_without_spawn = status == "observed_failed"
+                        && post_evidence.as_deref().is_some_and(|json| {
+                            serde_json::from_str::<serde_json::Value>(json)
+                                .ok()
+                                .and_then(|value| {
+                                    value.get("payload")?.get("not_spawned")?.as_bool()
+                                })
+                                .unwrap_or(false)
+                        });
+                    if !certified_without_spawn {
+                        mutating_process_ran = true;
+                    }
                 }
                 _ => {}
             }
@@ -4673,6 +4685,26 @@ impl Storage {
             "UPDATE turn_baselines SET captured=-1 WHERE turn_id=?1 AND captured=0",
             [turn_id.to_string()],
         )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_effect_observation_state_for_test(
+        &self,
+        effect_id: &str,
+        status: &str,
+        post_evidence_json: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let conn = self.connection.lock().expect("storage mutex poisoned");
+        let updated = conn.execute(
+            "UPDATE effects SET status=?1, post_evidence_json=?2 WHERE effect_id=?3",
+            params![status, post_evidence_json, effect_id],
+        )?;
+        if updated != 1 {
+            return Err(StorageError::InvalidData(
+                "test effect did not exist".into(),
+            ));
+        }
         Ok(())
     }
 
