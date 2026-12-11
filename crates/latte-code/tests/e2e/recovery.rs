@@ -797,6 +797,11 @@ fn legacy_mode1_large_file_baseline_still_requires_verification() {
     )
     .unwrap();
     drop(file);
+    std::fs::write(
+        scenario.root().join("added-after-baseline.txt"),
+        "created after the legacy baseline\n",
+    )
+    .unwrap();
 
     completion_gate.release();
     let terminal = server.wait_for_terminal(&session_id);
@@ -824,6 +829,12 @@ fn legacy_mode1_large_file_baseline_still_requires_verification() {
             .iter()
             .any(|path| path.as_str() == Some("large.bin")),
         "unchanged legacy large file polluted final handoff: {completion_entry}"
+    );
+    assert!(
+        files_changed
+            .iter()
+            .any(|path| path.as_str() == Some("added-after-baseline.txt")),
+        "new file was omitted from the legacy-baseline handoff: {completion_entry}"
     );
     let evidence_count: i64 = rusqlite::Connection::open(scenario.database_path())
         .unwrap()
