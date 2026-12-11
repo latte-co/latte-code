@@ -684,7 +684,7 @@ fn orphaned_jsonl_symlink_in_session_bucket_fails_closed() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn legacy_mode1_large_file_baseline_does_not_pollute_final_handoff() {
+fn legacy_mode1_large_file_baseline_still_requires_verification() {
     const FILE_LEN: u64 = 16 * 1024 * 1024 + 1;
     const MODIFIED_SECS: u64 = 1_700_000_000;
     // SHA-256 of `oversized:16777217:1700000000000000000`, the historical
@@ -693,19 +693,20 @@ fn legacy_mode1_large_file_baseline_does_not_pollute_final_handoff() {
         "56e9fa6d4fc67deb3616b191bc63548a6342d72607ea8285effeeee94a249eaf";
 
     let scenario = Scenario::new();
-    let large_file = scenario.root().join("large.bin");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&large_file)
+    for name in ["large.bin", "rewritten.bin"] {
+        let large_file = scenario.root().join(name);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&large_file)
+            .unwrap();
+        file.set_len(FILE_LEN).unwrap();
+        file.set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(MODIFIED_SECS),
+        )
         .unwrap();
-    file.set_len(FILE_LEN).unwrap();
-    file.set_modified(
-        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(MODIFIED_SECS),
-    )
-    .unwrap();
-    drop(file);
+    }
 
     let completion_gate = ReplyGate::new();
     let provider = ScriptedProvider::start([
@@ -769,23 +770,33 @@ fn legacy_mode1_large_file_baseline_does_not_pollute_final_handoff() {
 
     let mut manifest: std::collections::BTreeMap<String, String> =
         serde_json::from_str(&manifest_json).unwrap();
-    let large_key = manifest
-        .keys()
-        .find(|key| {
-            serde_json::from_str::<Vec<String>>(key)
-                .is_ok_and(|components| components == ["large.bin"])
-        })
-        .cloned()
-        .expect("large.bin manifest entry");
-    manifest.insert(large_key, LEGACY_IDENTITY.to_owned());
+    assert_eq!(manifest.len(), 2, "expected two large-file entries");
+    for key in manifest.keys().cloned().collect::<Vec<_>>() {
+        manifest.insert(key, LEGACY_IDENTITY.to_owned());
+    }
     let connection = rusqlite::Connection::open(scenario.database_path()).unwrap();
     connection
         .execute(
             "UPDATE turn_baselines SET manifest_json = ?1, captured = 1 WHERE turn_id = ?2",
-            [serde_json::to_string(&manifest).unwrap(), turn_id],
+            [serde_json::to_string(&manifest).unwrap(), turn_id.clone()],
         )
         .unwrap();
     drop(connection);
+
+    // Preserve the legacy size/mtime identity for `rewritten.bin` while
+    // changing its bytes. `large.bin` remains untouched and proves the mixed
+    // legacy format to the comparison logic.
+    let rewritten = scenario.root().join("rewritten.bin");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&rewritten)
+        .unwrap();
+    std::io::Write::write_all(&mut file, &[1_u8]).unwrap();
+    file.set_modified(
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(MODIFIED_SECS),
+    )
+    .unwrap();
+    drop(file);
 
     completion_gate.release();
     let terminal = server.wait_for_terminal(&session_id);
@@ -805,11 +816,27 @@ fn legacy_mode1_large_file_baseline_does_not_pollute_final_handoff() {
         .rev()
         .find(|entry| entry["kind"] == "completion")
         .expect("completion entry");
-    let files_changed = &completion_entry["payload"]["handoff"]["files_changed"];
-    assert_eq!(
-        files_changed,
-        &serde_json::json!([]),
+    let files_changed = completion_entry["payload"]["handoff"]["files_changed"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !files_changed
+            .iter()
+            .any(|path| path.as_str() == Some("large.bin")),
         "unchanged legacy large file polluted final handoff: {completion_entry}"
+    );
+    let evidence_count: i64 = rusqlite::Connection::open(scenario.database_path())
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM evidence \
+             WHERE turn_id = ?1 AND id = 'session-verification:' || ?1",
+            [&turn_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        evidence_count, 1,
+        "uncertain legacy baseline must run and record configured verification: {completion_entry}"
     );
     provider.assert_consumed();
 }

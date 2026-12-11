@@ -159,16 +159,25 @@ fn session_effect_stage_marker(
     .to_string()
 }
 
-fn classify_baseline_scan_error(error: &ToolError, cancelled: bool) -> SessionEffectExecutionError {
-    if cancelled
-        && matches!(error, ToolError::Io(io) if io.kind() == std::io::ErrorKind::Interrupted)
-    {
-        SessionEffectExecutionError::Certified(
-            "process cancelled during workspace baseline capture".into(),
+/// Baseline capture and persistence finish before the process is spawned, so
+/// their failures cannot leave an external process effect uncertain.
+fn certified_baseline_scan_error(error: &ToolError) -> SessionEffectExecutionError {
+    SessionEffectExecutionError::Certified(format!(
+        "workspace baseline scan failed before process spawn: {error}"
+    ))
+}
+
+fn baseline_requires_verification(
+    configured: bool,
+    state: storage::TurnBaselineState,
+    mutating_process_ran: bool,
+) -> bool {
+    configured
+        && mutating_process_ran
+        && matches!(
+            state,
+            storage::TurnBaselineState::LegacyContent | storage::TurnBaselineState::Uncaptured
         )
-    } else {
-        SessionEffectExecutionError::Uncertain(error.to_string())
-    }
 }
 
 const PERMISSION_SUMMARY_CAP: usize = 360;
@@ -343,7 +352,11 @@ fn projection_window(mut entries: Vec<TranscriptEntry>, fallback_limit: usize) -
 }
 #[cfg(test)]
 type CompletionHook = Arc<std::sync::Mutex<Option<Arc<dyn Fn(u8) + Send + Sync>>>>;
-type CompletionSnapshot = (String, std::collections::BTreeMap<String, String>);
+type CompletionSnapshot = (
+    String,
+    std::collections::BTreeMap<String, String>,
+    Option<std::collections::BTreeMap<String, String>>,
+);
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub use tools::{ToolDescriptor, ToolError, ToolInvocation, ToolOutput};
@@ -499,6 +512,15 @@ pub struct SessionEffectObservedValue {
 pub enum SessionEffectExecutionError {
     Certified(String),
     Uncertain(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionTurnChanges {
+    pub files_changed: Vec<String>,
+    /// The baseline cannot prove that a mutating process left the workspace
+    /// unchanged, so configured verification must run even when the displayed
+    /// file list is empty.
+    pub verification_required: bool,
 }
 
 /// Verifier-produced evidence payload persisted under fenced run authority.
@@ -1474,7 +1496,10 @@ impl EngineHandle {
             serde_json::to_vec(&manifest).map_err(|error| ToolError::Input(error.to_string()))?;
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
-    fn stable_completion_snapshot(&self) -> Result<CompletionSnapshot, StorageError> {
+    fn stable_completion_snapshot(
+        &self,
+        include_legacy: bool,
+    ) -> Result<CompletionSnapshot, StorageError> {
         for _ in 0..3 {
             let first_manifest = match self.workspace_manifest() {
                 Ok(value) => value,
@@ -1486,16 +1511,26 @@ impl EngineHandle {
             self.turn_completion_hook(1);
             #[cfg(test)]
             self.turn_completion_hook(2);
-            let second_manifest = match self.workspace_manifest() {
-                Ok(value) => value,
-                Err(ToolError::WorkspaceUnstable(_)) => continue,
-                Err(error) => return Err(StorageError::InvalidData(error.to_string())),
+            let (second_manifest, legacy_manifest) = if include_legacy {
+                let versions = match self.tools.workspace_manifest_exact_and_legacy(true) {
+                    Ok(value) => value,
+                    Err(ToolError::WorkspaceUnstable(_)) => continue,
+                    Err(error) => return Err(StorageError::InvalidData(error.to_string())),
+                };
+                (versions.exact, Some(versions.legacy))
+            } else {
+                let manifest = match self.workspace_manifest() {
+                    Ok(value) => value,
+                    Err(ToolError::WorkspaceUnstable(_)) => continue,
+                    Err(error) => return Err(StorageError::InvalidData(error.to_string())),
+                };
+                (manifest, None)
             };
             let second = manifest_map_digest(&second_manifest)?;
             #[cfg(test)]
             self.turn_completion_hook(3);
             if first == second {
-                return Ok((second, second_manifest));
+                return Ok((second, second_manifest, legacy_manifest));
             }
         }
         Err(StorageError::InvalidData(
@@ -2494,9 +2529,16 @@ impl EngineHandle {
             // completion is legal only when the linked child recorded zero
             // workspace mutations.
             let _operation = self.operation_permit();
-            if !self.session_turn_changed_files(request.turn_id)?.is_empty() {
+            let changes = self.session_turn_changes(request.turn_id)?;
+            if !changes.files_changed.is_empty() {
                 return Err(StorageError::InvalidData(
                     "linked child changed the workspace; use verified completion".into(),
+                ));
+            }
+            if changes.verification_required {
+                return Err(StorageError::InvalidData(
+                    "linked child has an uncertain pre-process baseline; use verified completion"
+                        .into(),
                 ));
             }
         }
@@ -2504,6 +2546,25 @@ impl EngineHandle {
             .storage
             .commit_session_turn_update(&request, lease, now_ms)?;
         self.finish_session_response(response)
+    }
+
+    /// Async boundary for completion commits whose zero-change guard may need
+    /// to hash and diff the workspace.
+    pub async fn commit_session_turn_update_async(
+        &self,
+        request: SessionCommitRequest,
+        lease: &Lease,
+        now_ms: u64,
+    ) -> Result<SessionCommitResponse, StorageError> {
+        let engine = self.clone();
+        let lease = lease.clone();
+        tokio::task::spawn_blocking(move || {
+            engine.commit_session_turn_update(request, &lease, now_ms)
+        })
+        .await
+        .map_err(|error| {
+            StorageError::InvalidData(format!("session commit worker terminated: {error}"))
+        })?
     }
 
     fn targeted_session_verification_snapshot(
@@ -2525,17 +2586,18 @@ impl EngineHandle {
             storage::TurnBaselineState::Captured | storage::TurnBaselineState::LegacyContent
         );
         if mutating_process_ran || baseline_captured {
-            let (digest, current_manifest) = self.stable_completion_snapshot()?;
+            let legacy_baseline = baseline_state == storage::TurnBaselineState::LegacyContent;
+            let (digest, current_manifest, legacy_manifest) =
+                self.stable_completion_snapshot(legacy_baseline)?;
             if baseline_captured {
-                let paths = if baseline_state == storage::TurnBaselineState::LegacyContent {
-                    let manifests = self
-                        .tools
-                        .workspace_manifest_exact_and_legacy(true)
-                        .map_err(|error| StorageError::InvalidData(error.to_string()))?;
+                let paths = if legacy_baseline {
+                    let legacy_manifest = legacy_manifest.ok_or_else(|| {
+                        StorageError::InvalidData("missing legacy completion manifest".into())
+                    })?;
                     self.storage.session_changed_files_for_mode1(
                         turn_id,
-                        &manifests.exact,
-                        &manifests.legacy,
+                        &current_manifest,
+                        &legacy_manifest,
                     )?
                 } else {
                     self.storage
@@ -2576,14 +2638,42 @@ impl EngineHandle {
         ))
     }
 
-    /// Returns the exact files changed by this linked v2 child.
-    /// Pure read-only and file-tool turns resolve in O(1) from engine-owned
-    /// effect records without scanning the workspace tree; mutating `process`
-    /// turns diff against the lazy pre-process baseline.
+    /// Returns the files changed by this linked v2 child. Pure read-only and
+    /// file-tool turns resolve from engine-owned effect records; mutating
+    /// process turns diff against the lazy pre-process baseline.
     pub fn session_turn_changed_files(&self, turn_id: TurnId) -> Result<Vec<String>, StorageError> {
+        self.session_turn_changes(turn_id)
+            .map(|changes| changes.files_changed)
+    }
+
+    /// Async boundary for provider completion: filesystem hashing and `SQLite`
+    /// diffing stay off the async worker that renews the session lease.
+    pub async fn session_turn_changes_async(
+        &self,
+        turn_id: TurnId,
+    ) -> Result<SessionTurnChanges, StorageError> {
+        let engine = self.clone();
+        tokio::task::spawn_blocking(move || engine.session_turn_changes(turn_id))
+            .await
+            .map_err(|error| {
+                StorageError::InvalidData(format!(
+                    "session change worker terminated before completion: {error}"
+                ))
+            })?
+    }
+
+    pub fn session_turn_changes(
+        &self,
+        turn_id: TurnId,
+    ) -> Result<SessionTurnChanges, StorageError> {
         const MAX_LAZY_POST_ENTRIES: usize = 16_384;
         let (baseline_state, file_mutations, mutating_process_ran) =
             self.storage.session_turn_mutation_summary(turn_id)?;
+        let verification_required = baseline_requires_verification(
+            self.requires_verification(),
+            baseline_state,
+            mutating_process_ran,
+        );
         let mut changed = BTreeSet::new();
         for authority in &file_mutations {
             if let Some(raw_path) = authority.input.get("path").and_then(Value::as_str)
@@ -2599,10 +2689,16 @@ impl EngineHandle {
                         "incomplete turn baseline prevents computing process mutations".into(),
                     ));
                 }
-                return Ok(changed.into_iter().collect());
+                return Ok(SessionTurnChanges {
+                    files_changed: changed.into_iter().collect(),
+                    verification_required,
+                });
             }
             storage::TurnBaselineState::Uncaptured if !mutating_process_ran => {
-                return Ok(changed.into_iter().collect());
+                return Ok(SessionTurnChanges {
+                    files_changed: changed.into_iter().collect(),
+                    verification_required,
+                });
             }
             storage::TurnBaselineState::LegacyContent => {
                 let manifests = self
@@ -2616,7 +2712,10 @@ impl EngineHandle {
                 )? {
                     changed.insert(path);
                 }
-                return Ok(changed.into_iter().collect());
+                return Ok(SessionTurnChanges {
+                    files_changed: changed.into_iter().collect(),
+                    verification_required,
+                });
             }
             storage::TurnBaselineState::Captured | storage::TurnBaselineState::Uncaptured => {
                 if self.requires_verification() {
@@ -2638,7 +2737,10 @@ impl EngineHandle {
         for path in self.storage.session_changed_files(turn_id, &current)? {
             changed.insert(path);
         }
-        Ok(changed.into_iter().collect())
+        Ok(SessionTurnChanges {
+            files_changed: changed.into_iter().collect(),
+            verification_required,
+        })
     }
 
     async fn ensure_process_baseline(
@@ -2649,7 +2751,11 @@ impl EngineHandle {
         let captured = self
             .storage
             .is_turn_baseline_captured(turn_id)
-            .map_err(|error| SessionEffectExecutionError::Uncertain(error.to_string()))?;
+            .map_err(|error| {
+                SessionEffectExecutionError::Certified(format!(
+                    "workspace baseline state could not be read before process spawn: {error}"
+                ))
+            })?;
         if captured {
             return Ok(());
         }
@@ -2670,19 +2776,14 @@ impl EngineHandle {
         })
         .await
         .map_err(|error| {
-            SessionEffectExecutionError::Uncertain(format!(
-                "workspace baseline worker terminated before completion: {error}"
+            SessionEffectExecutionError::Certified(format!(
+                "workspace baseline worker terminated before process spawn: {error}"
             ))
         })?;
 
         let manifest = match manifest {
             Ok(manifest) => manifest,
-            Err(error) => {
-                return Err(classify_baseline_scan_error(
-                    &error,
-                    cancellation.is_cancelled(),
-                ));
-            }
+            Err(error) => return Err(certified_baseline_scan_error(&error)),
         };
         if cancellation.is_cancelled() {
             return Err(SessionEffectExecutionError::Certified(
@@ -2691,7 +2792,11 @@ impl EngineHandle {
         }
         self.storage
             .store_lazy_turn_baseline(turn_id, &manifest)
-            .map_err(|error| SessionEffectExecutionError::Uncertain(error.to_string()))
+            .map_err(|error| {
+                SessionEffectExecutionError::Certified(format!(
+                    "workspace baseline could not be persisted before process spawn: {error}"
+                ))
+            })
     }
 
     /// Persists the actual configured verification result under the linked
@@ -2733,6 +2838,7 @@ impl EngineHandle {
             now_ms,
         )
     }
+
     /// Atomically transitions a linked v2 child to completed only when its
     /// current engine-recorded verification evidence matches a stable current
     /// workspace manifest.
@@ -2774,6 +2880,7 @@ impl EngineHandle {
         )
         .map(|response| response.snapshot)
     }
+
     /// Validates policy and effect preconditions, then durably records a
     /// prepared v2 descriptor.  It never executes the descriptor.
     #[allow(clippy::too_many_lines)]
@@ -3537,7 +3644,7 @@ impl EngineHandle {
     ) -> Result<TurnState, StorageError> {
         let _operation = self.operation_permit();
         self.reject_linked_turn(turn_id)?;
-        let (manifest_digest, current_manifest) = self.stable_completion_snapshot()?;
+        let (manifest_digest, current_manifest, _) = self.stable_completion_snapshot(false)?;
         let (next, stored) = self.storage.complete_verified(
             turn_id,
             expected_revision,
@@ -10386,6 +10493,30 @@ mod tool_effect_tests {
             "legacy oversized identities must remain comparable after the content-hash migration: {changed:?}"
         );
 
+        // The verification digest and changed paths must come from the same
+        // stable scan. A mutation observed only after that scan must not leak
+        // into the handoff list from a third manifest read.
+        let late_path = dir.path().join("late.txt");
+        let hook_path = late_path.clone();
+        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_calls = Arc::clone(&hook_calls);
+        engine.set_completion_hook(move |stage| {
+            if stage == 3 {
+                observed_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::fs::write(&hook_path, "late mutation").unwrap();
+            }
+        });
+        let (_, verification_changes) = engine
+            .targeted_session_verification_snapshot(legacy_turn)
+            .unwrap();
+        engine.set_completion_hook(|_| {});
+        assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            verification_changes.is_empty(),
+            "verification handoff used a later scan: {verification_changes:?}"
+        );
+        std::fs::remove_file(late_path).unwrap();
+
         let exact_session = SessionId::from_uuid(ids.next_uuid_v7());
         let exact_turn = TurnId::from_uuid(ids.next_uuid_v7());
         engine
@@ -10424,29 +10555,38 @@ mod tool_effect_tests {
     }
 
     #[test]
-    fn baseline_scan_cancellation_classification_is_fail_closed() {
-        let interrupted = || {
-            ToolError::Io(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "scan cancelled",
-            ))
-        };
-        assert!(matches!(
-            classify_baseline_scan_error(&interrupted(), true),
-            SessionEffectExecutionError::Certified(message)
-                if message.contains("cancelled during workspace baseline capture")
+    fn uncertain_process_baselines_require_configured_verification() {
+        for state in [
+            storage::TurnBaselineState::LegacyContent,
+            storage::TurnBaselineState::Uncaptured,
+        ] {
+            assert!(baseline_requires_verification(true, state, true));
+            assert!(!baseline_requires_verification(false, state, true));
+            assert!(!baseline_requires_verification(true, state, false));
+        }
+        assert!(!baseline_requires_verification(
+            true,
+            storage::TurnBaselineState::Captured,
+            true
         ));
-        assert!(matches!(
-            classify_baseline_scan_error(&interrupted(), false),
-            SessionEffectExecutionError::Uncertain(_)
+    }
+
+    #[test]
+    fn baseline_scan_failures_before_spawn_are_certified() {
+        let interrupted = ToolError::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "scan cancelled",
         ));
-        assert!(matches!(
-            classify_baseline_scan_error(
-                &ToolError::WorkspaceUnstable("file changed".into()),
-                true
-            ),
-            SessionEffectExecutionError::Uncertain(_)
-        ));
+        for error in [
+            interrupted,
+            ToolError::WorkspaceUnstable("file changed".into()),
+        ] {
+            assert!(matches!(
+                certified_baseline_scan_error(&error),
+                SessionEffectExecutionError::Certified(message)
+                    if message.contains("failed before process spawn")
+            ));
+        }
     }
 
     #[tokio::test]

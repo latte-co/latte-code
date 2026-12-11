@@ -1608,7 +1608,7 @@ impl SessionRuntimeService {
             latte_core::CreateOutcome::Created(snapshot)
             | latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
         };
-        self.drain_mailbox(snapshot, runner).await
+        Box::pin(self.drain_mailbox(snapshot, runner)).await
     }
 
     /// Starts a new v2 conversation and signals `accept` at the durable-acceptance
@@ -1895,7 +1895,7 @@ impl SessionRuntimeService {
             latte_core::CreateOutcome::Created(snapshot)
             | latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
         };
-        self.drain_mailbox(snapshot, runner).await
+        Box::pin(self.drain_mailbox(snapshot, runner)).await
     }
 
     /// Accepts a follow-up submission and signals `accept` once the follow-up
@@ -2978,7 +2978,8 @@ impl SessionRuntimeService {
                 return Ok(after_effect);
             }
             if verification {
-                return self.finish_verification(&after_effect, &view, &lease);
+                return Box::pin(self.finish_verification_async(&after_effect, &view, &lease))
+                    .await;
             }
             let position = continuation.ok_or_else(|| {
                 SessionRuntimeError::Effect("provider tool continuation is missing".into())
@@ -4945,7 +4946,26 @@ impl SessionRuntimeService {
         if observed.lifecycle != SessionLifecycle::Running {
             return Ok(observed);
         }
-        self.finish_verification(&observed, &view, lease)
+        Box::pin(self.finish_verification_async(&observed, &view, lease)).await
+    }
+
+    async fn finish_verification_async(
+        &self,
+        snapshot: &SessionSnapshot,
+        view: &EffectView,
+        lease: &Lease,
+    ) -> Result<SessionSnapshot, SessionRuntimeError> {
+        let service = self.clone();
+        let snapshot = snapshot.clone();
+        let view = view.clone();
+        let lease = lease.clone();
+        tokio::task::spawn_blocking(move || service.finish_verification(&snapshot, &view, &lease))
+            .await
+            .map_err(|error| {
+                SessionRuntimeError::Effect(format!(
+                    "verification completion worker terminated: {error}"
+                ))
+            })?
     }
 
     fn finish_verification(
@@ -6215,8 +6235,8 @@ impl SessionRuntimeService {
                     },
                     lease,
                 )?;
-                let changed = self.engine.session_turn_changed_files(turn_id)?;
-                if !changed.is_empty() {
+                let changes = Box::pin(self.engine.session_turn_changes_async(turn_id)).await?;
+                if !changes.files_changed.is_empty() || changes.verification_required {
                     if self.verification.is_some() {
                         let verified = self.begin_verification(appended, message, lease).await?;
                         return Ok(RoundFlow::Done(verified));
@@ -6232,7 +6252,7 @@ impl SessionRuntimeService {
                         return Ok(RoundFlow::Done(failed));
                     }
                 }
-                snapshot = self.commit(
+                snapshot = Box::pin(self.commit_async(
                     session_id,
                     turn_id,
                     appended.session_revision,
@@ -6241,12 +6261,13 @@ impl SessionRuntimeService {
                         source_key: format!("{turn_id}:complete"),
                         handoff: latte_core::Handoff {
                             summary: message,
-                            files_changed: changed,
+                            files_changed: changes.files_changed,
                             evidence: Vec::new(),
                         },
                     },
                     lease,
-                )?;
+                ))
+                .await?;
                 return Ok(RoundFlow::Done(snapshot));
             }
         };
@@ -6394,6 +6415,36 @@ impl SessionRuntimeService {
                 lease,
                 now_ms(),
             )
+            .map(|response| response.snapshot)
+            .map_err(Into::into)
+    }
+
+    async fn commit_async(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        expected_session_revision: u64,
+        expected_turn_revision: u64,
+        update: CommitSessionTurnUpdate,
+        lease: &Lease,
+    ) -> Result<SessionSnapshot, SessionRuntimeError> {
+        let command_id = SessionCommandId::from_uuid(Uuid::now_v7());
+        self.engine
+            .commit_session_turn_update_async(
+                SessionCommitRequest {
+                    session_id,
+                    turn_id,
+                    expected_session_revision,
+                    expected_turn_revision,
+                    command_id,
+                    request_id: None,
+                    effect_id: None,
+                    update,
+                },
+                lease,
+                now_ms(),
+            )
+            .await
             .map(|response| response.snapshot)
             .map_err(Into::into)
     }
@@ -14638,7 +14689,7 @@ mod tests {
         let mut stale = ready.clone();
         stale.session_revision = ready.session_revision.wrapping_sub(1);
         let runner = service.ensure_runner(session_id);
-        let outcome = service.drain_mailbox(stale, runner).await;
+        let outcome = Box::pin(service.drain_mailbox(stale, runner)).await;
         assert!(
             outcome.is_err(),
             "the stale-revision follow-up must escape the drain"
@@ -14683,7 +14734,7 @@ mod tests {
         stale.session_revision = ready.session_revision.wrapping_sub(1);
         let mut runner = service.ensure_runner(session_id);
         runner.mark_closed();
-        let outcome = service.drain_mailbox(stale, runner).await;
+        let outcome = Box::pin(service.drain_mailbox(stale, runner)).await;
         assert!(outcome.is_err());
         assert!(
             service.mailboxes.lock().unwrap().get(&session_id).is_some(),
