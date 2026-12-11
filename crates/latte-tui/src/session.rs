@@ -7795,7 +7795,9 @@ fn pending_permission_synthetic_diff(model: &SessionUiModel) -> Option<ViewerFil
                     let banner = if disk_prior_available {
                         match classify_zero_line_diff_overwrite(&prior, prop_sha, prop_bytes) {
                             Some(true) => "── No line changes (identical content overwrite) ──",
-                            Some(false) => "── Line endings or trailing newline changed ──",
+                            Some(false) => {
+                                "── Byte content differs; visible line text is unchanged (exact difference unavailable) ──"
+                            }
                             None => {
                                 "── No visible line-text changes (exact line endings unavailable) ──"
                             }
@@ -22822,10 +22824,9 @@ mod tests {
         let fresh_write_diff =
             pending_permission_synthetic_diff(&dup_model).expect("fresh-write diff");
         assert!(
-            fresh_write_diff
-                .lines
-                .iter()
-                .any(|l| l.text.contains("Line endings or trailing newline changed")),
+            fresh_write_diff.lines.iter().any(|l| l
+                .text
+                .contains("Byte content differs; visible line text is unchanged")),
             "fresh old hash plus proposed hash must report an exact byte change: {:?}",
             fresh_write_diff.lines
         );
@@ -22888,11 +22889,10 @@ mod tests {
         );
         let lf_to_crlf_diff = pending_permission_synthetic_diff(&dup_model).expect("lf->crlf diff");
         assert!(
-            lf_to_crlf_diff
-                .lines
-                .iter()
-                .any(|l| l.text.contains("Line endings or trailing newline changed")),
-            "LF -> CRLF with redacted transcript payload must show line-ending change: {:?}",
+            lf_to_crlf_diff.lines.iter().any(|l| l
+                .text
+                .contains("Byte content differs; visible line text is unchanged")),
+            "LF -> CRLF with redacted transcript payload must report a certified byte difference: {:?}",
             lf_to_crlf_diff.lines
         );
 
@@ -23050,9 +23050,15 @@ mod tests {
         assert!(
             certified_forged_diff.lines.iter().any(|line| line
                 .text
-                .contains("Line endings or trailing newline changed")),
-            "top-level engine provenance must still certify the exact proposed length: {:?}",
+                .contains("Byte content differs; visible line text is unchanged")),
+            "a certified hash mismatch alone must not claim a specific line-ending change: {:?}",
             certified_forged_diff.lines
+        );
+        assert!(
+            !certified_forged_diff.lines.iter().any(|line| line
+                .text
+                .contains("Line endings or trailing newline changed")),
+            "the mismatch may be any byte change, not only CRLF or a trailing newline"
         );
 
         // 6. Cover `TranscriptKind::Assistant` `tool_calls` queue + `edit_file` reconstruction

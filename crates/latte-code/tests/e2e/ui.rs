@@ -3568,7 +3568,7 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
     // 2. Submit Turn 1:
     //    (a) `w-cold-live`: partial 1-line `read_file` forces `run_with_feedback_and_progress` to dispatch
     //        `FrameRendered` -> `ViewerLoadPreview`, rendering `-COLD_OLD_BODY` and `+COLD_NEW_BODY`!
-    //    (b) `w-cold-newline`: stripping trailing `\n` renders `Line endings or trailing newline changed` (NOT identical)!
+    //    (b) `w-cold-newline`: stripping trailing `\n` reports certified byte differences without claiming an exact change type (NOT identical)!
     //    (c) `w-notes` (after reusing `dup_ui` on `run.sh`!): still recovers `notes.txt` and shows `-OLD_LINE_01`!
     pty.write(b"overwrite notes.txt\r");
     assert!(
@@ -3584,7 +3584,7 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
     assert!(
         pty.wait_for_screen(Duration::from_secs(8), |screen| {
             screen.contains("Permission required")
-                && screen.contains("Line endings or trailing newline changed")
+                && screen.contains("Byte content differs; visible line text is unchanged")
                 && !screen.contains("identical content overwrite")
         }),
         "trailing newline removal falsely claimed identical content overwrite:\n{}",
@@ -3595,7 +3595,7 @@ fn vt100_overwrite_approval_diff_scroll_interrupted_compact_and_git_mode_diff() 
         pty.wait_for_screen(Duration::from_secs(8), |screen| {
             screen.contains("Permission required")
                 && screen.contains("crlf_only.txt")
-                && screen.contains("Line endings or trailing newline changed")
+                && screen.contains("Byte content differs; visible line text is unchanged")
                 && !screen.contains("identical content overwrite")
         }),
         "LF -> CRLF overwrite falsely claimed identical content overwrite:\n{}",

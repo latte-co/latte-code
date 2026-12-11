@@ -336,9 +336,18 @@ pub(crate) struct VerificationRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TurnBaselineState {
     Uncaptured,
+    /// Current format: every regular file is identified by its content hash.
     Captured,
+    /// Ambiguous mode 1: historical mixed identities or intermediate exact
+    /// content hashes. Large-file entries determine the compatible view.
+    LegacyContent,
     Skipped,
 }
+
+/// Current durable baseline format. Mode 1 covered both the historical mixed
+/// hash format and an intermediate exact-content format; mode 3 was
+/// metadata-only, and negative values are explicitly skipped.
+pub(crate) const TURN_BASELINE_EXACT_CONTENT_MODE: i64 = 4;
 
 #[derive(Clone, Debug)]
 pub(crate) struct MaterializingPrepared {
@@ -1427,7 +1436,7 @@ impl Storage {
         )?;
         if let Some(baseline) = baseline {
             tx.execute(
-                "INSERT INTO turn_baselines(turn_id,manifest_json,captured) VALUES(?1,?2,1)",
+                "INSERT INTO turn_baselines(turn_id,manifest_json,captured) VALUES(?1,?2,4)",
                 params![
                     state.turn_id.to_string(),
                     serde_json::to_string(baseline).map_err(invalid_json)?
@@ -1595,7 +1604,11 @@ impl Storage {
             params![
                 turn_id.to_string(),
                 serde_json::to_string(baseline).map_err(invalid_json)?,
-                i64::from(baseline_captured)
+                if baseline_captured {
+                    TURN_BASELINE_EXACT_CONTENT_MODE
+                } else {
+                    0
+                }
             ],
         )?;
         tx.execute(
@@ -2153,7 +2166,11 @@ impl Storage {
             params![
                 turn_id.to_string(),
                 serde_json::to_string(baseline).map_err(invalid_json)?,
-                i64::from(baseline_captured)
+                if baseline_captured {
+                    TURN_BASELINE_EXACT_CONTENT_MODE
+                } else {
+                    0
+                }
             ],
         )?;
         tx.execute(
@@ -2565,7 +2582,11 @@ impl Storage {
             params![
                 turn_id.to_string(),
                 serde_json::to_string(baseline).map_err(invalid_json)?,
-                i64::from(baseline_captured)
+                if baseline_captured {
+                    TURN_BASELINE_EXACT_CONTENT_MODE
+                } else {
+                    0
+                }
             ],
         )?;
         tx.execute(
@@ -4554,10 +4575,21 @@ impl Storage {
             // prove the absence of timestamp-preserving content rewrites, so
             // treat it as uncaptured for exact change enumeration.
             TurnBaselineState::Skipped
-        } else if captured_raw > 0 || !baseline.is_empty() {
+        } else if captured_raw == 1 {
+            // Mode 1 covers both historical `oversized:<len>:<mtime>`
+            // identities and intermediate exact-content hashes. The caller
+            // selects the compatible view using the fresh workspace manifests.
+            TurnBaselineState::LegacyContent
+        } else if captured_raw == TURN_BASELINE_EXACT_CONTENT_MODE
+            || (captured_raw == 0 && !baseline.is_empty())
+        {
             TurnBaselineState::Captured
-        } else {
+        } else if captured_raw == 0 {
             TurnBaselineState::Uncaptured
+        } else {
+            // Unknown future/partial formats must not be compared as if their
+            // entry encoding were compatible.
+            TurnBaselineState::Skipped
         };
         let mut stmt = conn.prepare(
             "SELECT e.effect_id, e.status, c.descriptor_json \
@@ -4616,7 +4648,7 @@ impl Storage {
         turn_id: TurnId,
         manifest: &std::collections::BTreeMap<String, String>,
     ) -> Result<(), StorageError> {
-        self.store_lazy_turn_baseline_with_mode(turn_id, manifest, 1)
+        self.store_lazy_turn_baseline_with_mode(turn_id, manifest, TURN_BASELINE_EXACT_CONTENT_MODE)
     }
 
     pub(crate) fn store_lazy_turn_baseline_with_mode(
@@ -4644,14 +4676,10 @@ impl Storage {
         Ok(())
     }
 
-    /// Computes the exact workspace paths changed since this linked child was
-    /// created.  The engine supplies the fresh manifest; the baseline never
-    /// leaves durable storage except as this checked display list.
-    pub(crate) fn session_changed_files(
+    fn turn_baseline_manifest(
         &self,
         turn_id: TurnId,
-        current_manifest: &std::collections::BTreeMap<String, String>,
-    ) -> Result<Vec<String>, StorageError> {
+    ) -> Result<std::collections::BTreeMap<String, String>, StorageError> {
         let conn = self.connection.lock().expect("storage mutex poisoned");
         let baseline_json: String = conn
             .query_row(
@@ -4663,8 +4691,53 @@ impl Storage {
             .ok_or_else(|| {
                 StorageError::InvalidData("linked child has no engine-owned baseline".into())
             })?;
-        let baseline: std::collections::BTreeMap<String, String> =
-            serde_json::from_str(&baseline_json).map_err(invalid_json)?;
+        serde_json::from_str(&baseline_json).map_err(invalid_json)
+    }
+
+    /// Computes changed paths against a current manifest whose identity
+    /// algorithm matches the durable baseline mode.
+    pub(crate) fn session_changed_files(
+        &self,
+        turn_id: TurnId,
+        current_manifest: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Vec<String>, StorageError> {
+        let baseline = self.turn_baseline_manifest(turn_id)?;
+        Self::changed_manifest_paths(&baseline, current_manifest)
+    }
+
+    /// Mode 1 covers both the historical mixed-hash manifest and an
+    /// intermediate exact-content format. An unchanged oversized entry that
+    /// matches only the legacy identity proves the former; otherwise exact
+    /// comparison preserves same-size/timestamp rewrite detection for the
+    /// latter. If no such witness exists, every still-present path is already
+    /// exact, and genuinely changed paths are reported either way.
+    pub(crate) fn session_changed_files_for_mode1(
+        &self,
+        turn_id: TurnId,
+        exact_manifest: &std::collections::BTreeMap<String, String>,
+        legacy_manifest: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Vec<String>, StorageError> {
+        let baseline = self.turn_baseline_manifest(turn_id)?;
+        let legacy_format = baseline.iter().any(|(key, baseline_identity)| {
+            match (exact_manifest.get(key), legacy_manifest.get(key)) {
+                (Some(exact_identity), Some(legacy_identity)) => {
+                    exact_identity != legacy_identity && baseline_identity == legacy_identity
+                }
+                _ => false,
+            }
+        });
+        let current_manifest = if legacy_format {
+            legacy_manifest
+        } else {
+            exact_manifest
+        };
+        Self::changed_manifest_paths(&baseline, current_manifest)
+    }
+
+    fn changed_manifest_paths(
+        baseline: &std::collections::BTreeMap<String, String>,
+        current_manifest: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Vec<String>, StorageError> {
         let mut changed = std::collections::BTreeSet::new();
         for key in baseline.keys().chain(current_manifest.keys()) {
             if baseline.get(key) != current_manifest.get(key) {
@@ -13164,7 +13237,7 @@ mod tests {
     }
 
     #[test]
-    fn uncaptured_and_legacy_metadata_baselines_are_skipped() {
+    fn baseline_modes_select_expected_comparison_semantics() {
         let store = Storage::memory().unwrap();
         let ids = SystemIdSource::default();
         let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
@@ -13175,11 +13248,37 @@ mod tests {
                 turn_id,
                 &session_binding(),
                 "/workspace",
-                "legacy metadata baseline",
+                "baseline modes",
                 &std::collections::BTreeMap::new(),
                 1,
             )
             .unwrap();
+
+        let cases = [
+            (0, TurnBaselineState::Uncaptured),
+            (-1, TurnBaselineState::Skipped),
+            (1, TurnBaselineState::LegacyContent),
+            (3, TurnBaselineState::Skipped),
+            (
+                TURN_BASELINE_EXACT_CONTENT_MODE,
+                TurnBaselineState::Captured,
+            ),
+            (2, TurnBaselineState::Skipped),
+        ];
+        for (mode, expected) in cases {
+            store
+                .connection
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE turn_baselines SET manifest_json='{}', captured=?1 WHERE turn_id=?2",
+                    params![mode, turn_id.to_string()],
+                )
+                .unwrap();
+            let (state, _, _) = store.session_turn_mutation_summary(turn_id).unwrap();
+            assert_eq!(state, expected, "captured mode {mode}");
+        }
+
         store
             .connection
             .lock()
@@ -13189,23 +13288,8 @@ mod tests {
                 [turn_id.to_string()],
             )
             .unwrap();
-
         store.mark_turn_baseline_skipped(turn_id).unwrap();
         let (state, _, _) = store.session_turn_mutation_summary(turn_id).unwrap();
-        assert_eq!(state, TurnBaselineState::Skipped);
-
-        store
-            .connection
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE turn_baselines SET manifest_json='{}', captured=3 WHERE turn_id=?1",
-                [turn_id.to_string()],
-            )
-            .unwrap();
-
-        let (state, _, _) = store.session_turn_mutation_summary(turn_id).unwrap();
-
         assert_eq!(state, TurnBaselineState::Skipped);
     }
 

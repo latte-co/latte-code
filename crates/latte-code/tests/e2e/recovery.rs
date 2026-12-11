@@ -1,6 +1,6 @@
 use super::{
     headless::{assert_tool_result_reached_provider, write_file_reply},
-    support::{ProviderReply, Scenario, ScriptedProvider, json},
+    support::{ProviderReply, ReplyGate, Scenario, ScriptedProvider, json},
 };
 
 /// A supervised `latte-code serve` child bound to an ephemeral loopback port.
@@ -680,6 +680,138 @@ fn orphaned_jsonl_symlink_in_session_bucket_fails_closed() {
     });
     assert_eq!(listed.status.code(), Some(70));
     assert_eq!(json(&listed)["error"]["code"], "internal");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn legacy_mode1_large_file_baseline_does_not_pollute_final_handoff() {
+    const FILE_LEN: u64 = 16 * 1024 * 1024 + 1;
+    const MODIFIED_SECS: u64 = 1_700_000_000;
+    // SHA-256 of `oversized:16777217:1700000000000000000`, the historical
+    // mode-1 identity for this fixed-size/mtime sparse file.
+    const LEGACY_IDENTITY: &str =
+        "56e9fa6d4fc67deb3616b191bc63548a6342d72607ea8285effeeee94a249eaf";
+
+    let scenario = Scenario::new();
+    let large_file = scenario.root().join("large.bin");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&large_file)
+        .unwrap();
+    file.set_len(FILE_LEN).unwrap();
+    file.set_modified(
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(MODIFIED_SECS),
+    )
+    .unwrap();
+    drop(file);
+
+    let completion_gate = ReplyGate::new();
+    let provider = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "legacy-baseline-noop",
+            "process",
+            &serde_json::json!({"shell": ":"}),
+        ),
+        ProviderReply::completion("completed without changing the large file")
+            .gated(&completion_gate),
+    ]);
+    scenario.write_config(provider.endpoint(), r#"["/bin/pwd"]"#);
+    let server = ServerChild::start(&scenario);
+    let workspace = server.create_workspace(&scenario);
+    let binding = server_binding(&scenario);
+    let session_id = latte_core::SessionId::from_uuid(uuid::Uuid::now_v7()).to_string();
+    let command_id = latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()).to_string();
+    let (create_status, create_body) = server.request(
+        "POST",
+        &format!("/v1/workspaces/{workspace}/sessions"),
+        Some(&serde_json::json!({
+            "session_id": session_id,
+            "command_id": command_id,
+            "prompt": "run a no-op shell command",
+            "binding": binding,
+            "permission_mode": "full_auto",
+        })),
+        &[("Idempotency-Key", &command_id)],
+    );
+    assert_eq!(create_status, 202, "create session: {create_body:?}");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let (turn_id, manifest_json) = loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "provider never reached the gated completion request"
+        );
+        if provider.requests().len() >= 2 {
+            let connection = rusqlite::Connection::open(scenario.database_path()).unwrap();
+            let row = connection.query_row(
+                "SELECT tb.turn_id, tb.manifest_json, tb.captured \
+                 FROM turn_baselines tb \
+                 JOIN session_turns st ON st.turn_id = tb.turn_id \
+                 WHERE st.session_id = ?1",
+                [&session_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            );
+            if let Ok((turn_id, manifest_json, captured)) = row {
+                assert_eq!(captured, 4, "new baseline must use exact content mode");
+                break (turn_id, manifest_json);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+
+    let mut manifest: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(&manifest_json).unwrap();
+    let large_key = manifest
+        .keys()
+        .find(|key| {
+            serde_json::from_str::<Vec<String>>(key)
+                .is_ok_and(|components| components == ["large.bin"])
+        })
+        .cloned()
+        .expect("large.bin manifest entry");
+    manifest.insert(large_key, LEGACY_IDENTITY.to_owned());
+    let connection = rusqlite::Connection::open(scenario.database_path()).unwrap();
+    connection
+        .execute(
+            "UPDATE turn_baselines SET manifest_json = ?1, captured = 1 WHERE turn_id = ?2",
+            [serde_json::to_string(&manifest).unwrap(), turn_id],
+        )
+        .unwrap();
+    drop(connection);
+
+    completion_gate.release();
+    let terminal = server.wait_for_terminal(&session_id);
+    assert_eq!(terminal["lifecycle"], "ready", "{terminal}");
+    let shown = cli_show(&scenario, &server, &session_id);
+    assert!(
+        shown.status.success(),
+        "show failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&shown.stdout),
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let shown_json: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    let completion_entry = shown_json["data"]["session"]["transcript"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|entry| entry["kind"] == "completion")
+        .expect("completion entry");
+    let files_changed = &completion_entry["payload"]["handoff"]["files_changed"];
+    assert_eq!(
+        files_changed,
+        &serde_json::json!([]),
+        "unchanged legacy large file polluted final handoff: {completion_entry}"
+    );
+    provider.assert_consumed();
 }
 
 #[test]

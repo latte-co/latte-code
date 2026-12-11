@@ -159,6 +159,18 @@ fn session_effect_stage_marker(
     .to_string()
 }
 
+fn classify_baseline_scan_error(error: &ToolError, cancelled: bool) -> SessionEffectExecutionError {
+    if cancelled
+        && matches!(error, ToolError::Io(io) if io.kind() == std::io::ErrorKind::Interrupted)
+    {
+        SessionEffectExecutionError::Certified(
+            "process cancelled during workspace baseline capture".into(),
+        )
+    } else {
+        SessionEffectExecutionError::Uncertain(error.to_string())
+    }
+}
+
 const PERMISSION_SUMMARY_CAP: usize = 360;
 
 fn summary_text(value: &str) -> String {
@@ -2508,14 +2520,28 @@ impl EngineHandle {
                 changed.insert(display);
             }
         }
-        let baseline_captured = baseline_state == storage::TurnBaselineState::Captured;
+        let baseline_captured = matches!(
+            baseline_state,
+            storage::TurnBaselineState::Captured | storage::TurnBaselineState::LegacyContent
+        );
         if mutating_process_ran || baseline_captured {
             let (digest, current_manifest) = self.stable_completion_snapshot()?;
             if baseline_captured {
-                for path in self
-                    .storage
-                    .session_changed_files(turn_id, &current_manifest)?
-                {
+                let paths = if baseline_state == storage::TurnBaselineState::LegacyContent {
+                    let manifests = self
+                        .tools
+                        .workspace_manifest_exact_and_legacy(true)
+                        .map_err(|error| StorageError::InvalidData(error.to_string()))?;
+                    self.storage.session_changed_files_for_mode1(
+                        turn_id,
+                        &manifests.exact,
+                        &manifests.legacy,
+                    )?
+                } else {
+                    self.storage
+                        .session_changed_files(turn_id, &current_manifest)?
+                };
+                for path in paths {
                     changed.insert(path);
                 }
             }
@@ -2578,6 +2604,20 @@ impl EngineHandle {
             storage::TurnBaselineState::Uncaptured if !mutating_process_ran => {
                 return Ok(changed.into_iter().collect());
             }
+            storage::TurnBaselineState::LegacyContent => {
+                let manifests = self
+                    .tools
+                    .workspace_manifest_exact_and_legacy(self.requires_verification())
+                    .map_err(|error| StorageError::InvalidData(error.to_string()))?;
+                for path in self.storage.session_changed_files_for_mode1(
+                    turn_id,
+                    &manifests.exact,
+                    &manifests.legacy,
+                )? {
+                    changed.insert(path);
+                }
+                return Ok(changed.into_iter().collect());
+            }
             storage::TurnBaselineState::Captured | storage::TurnBaselineState::Uncaptured => {
                 if self.requires_verification() {
                     self.workspace_manifest()
@@ -2601,21 +2641,59 @@ impl EngineHandle {
         Ok(changed.into_iter().collect())
     }
 
-    fn capture_lazy_turn_baseline(&self, turn_id: TurnId) -> Result<(), StorageError> {
-        if self.requires_verification() {
-            let manifest = self
-                .workspace_manifest()
-                .map_err(|error| StorageError::InvalidData(error.to_string()))?;
-            return self.storage.store_lazy_turn_baseline(turn_id, &manifest);
+    async fn ensure_process_baseline(
+        &self,
+        turn_id: TurnId,
+        cancellation: &CancellationToken,
+    ) -> Result<(), SessionEffectExecutionError> {
+        let captured = self
+            .storage
+            .is_turn_baseline_captured(turn_id)
+            .map_err(|error| SessionEffectExecutionError::Uncertain(error.to_string()))?;
+        if captured {
+            return Ok(());
         }
-        // Unverified large repositories still need content identities: an
-        // mtime/size fallback silently misses timestamp-preserving rewrites.
-        let manifest = self
-            .tools
-            .workspace_manifest_lenient()
-            .map_err(|error| StorageError::InvalidData(error.to_string()))?;
-        self.storage.store_lazy_turn_baseline(turn_id, &manifest)
+        if cancellation.is_cancelled() {
+            return Err(SessionEffectExecutionError::Certified(
+                "process cancelled before workspace baseline capture".into(),
+            ));
+        }
+
+        let engine = self.clone();
+        let scan_cancellation = cancellation.clone();
+        let manifest = tokio::task::spawn_blocking(move || {
+            engine
+                .tools
+                .workspace_manifest_cancellable(engine.requires_verification(), &|| {
+                    scan_cancellation.is_cancelled()
+                })
+        })
+        .await
+        .map_err(|error| {
+            SessionEffectExecutionError::Uncertain(format!(
+                "workspace baseline worker terminated before completion: {error}"
+            ))
+        })?;
+
+        let manifest = match manifest {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                return Err(classify_baseline_scan_error(
+                    &error,
+                    cancellation.is_cancelled(),
+                ));
+            }
+        };
+        if cancellation.is_cancelled() {
+            return Err(SessionEffectExecutionError::Certified(
+                "process cancelled after workspace baseline capture".into(),
+            ));
+        }
+        self.storage
+            .store_lazy_turn_baseline(turn_id, &manifest)
+            .map_err(|error| SessionEffectExecutionError::Uncertain(error.to_string()))
     }
+
     /// Persists the actual configured verification result under the linked
     /// child's current fenced revision/effect epoch.  This is deliberately
     /// separate from transcript output: a provider cannot fabricate it.
@@ -2975,13 +3053,6 @@ impl EngineHandle {
                 "canonical session effect digest mismatch".into(),
             ));
         }
-        if authority.name == "process"
-            && !authority.effect_id.is_verification()
-            && !process::is_readonly_process_input(&authority.input)
-            && !self.storage.is_turn_baseline_captured(request.turn_id)?
-        {
-            self.capture_lazy_turn_baseline(request.turn_id)?;
-        }
         let effect_stage_marker_json = session_effect_stage_marker(
             "started",
             &authority.effect_id,
@@ -3043,6 +3114,14 @@ impl EngineHandle {
             ));
         }
         if authority.name == "process" {
+            if !authority.effect_id.is_verification()
+                && !process::is_readonly_process_input(&authority.input)
+            {
+                let turn_id = started.snapshot.active_turn_id.ok_or_else(|| {
+                    SessionEffectExecutionError::Uncertain("started run is missing".into())
+                })?;
+                self.ensure_process_baseline(turn_id, cancellation).await?;
+            }
             self.execute_started_session_process(
                 authority,
                 turn_revision(&started.snapshot, authority.effect_id.as_str()).ok_or_else(
@@ -10071,7 +10150,7 @@ mod tool_effect_tests {
             else {
                 panic!("expected Prepared process in FullAuto on Unix");
             };
-            let _started_proc = large_engine
+            let started_proc = large_engine
                 .start_session_effect(
                     SessionEffectStartRequest {
                         session_id: large_session,
@@ -10087,6 +10166,14 @@ mod tool_effect_tests {
                     4,
                 )
                 .unwrap();
+            large_engine
+                .execute_started_session_effect(
+                    &started_proc,
+                    &large_lease,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
         }
         #[cfg(windows)]
         {
@@ -10099,7 +10186,10 @@ mod tool_effect_tests {
                 ),
                 "Windows process execution must remain fail-closed before Prepared"
             );
-            large_engine.capture_lazy_turn_baseline(large_turn).unwrap();
+            large_engine
+                .ensure_process_baseline(large_turn, &CancellationToken::new())
+                .await
+                .unwrap();
         }
         let mutated_path = large_dir.path().join("pkg_00/f_005.txt");
         let original_modified = std::fs::metadata(&mutated_path)
@@ -10242,5 +10332,168 @@ mod tool_effect_tests {
         }
 
         large_engine.release_lease(&large_lease).unwrap();
+    }
+
+    #[test]
+    fn mode1_large_file_baselines_support_legacy_and_exact_identities() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("large.bin");
+        let file_len = 16 * 1024 * 1024 + 1;
+        std::fs::write(&file, vec![7_u8; file_len]).unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(dir.path())
+            .permission_mode(latte_core::PermissionMode::FullAuto)
+            .build()
+            .unwrap();
+        let ids = SystemIdSource::default();
+        let session_id = SessionId::from_uuid(ids.next_uuid_v7());
+        let legacy_turn = TurnId::from_uuid(ids.next_uuid_v7());
+        engine
+            .create_session_v2(
+                session_id,
+                legacy_turn,
+                test_session_binding(),
+                "legacy large-file baseline",
+                1,
+            )
+            .unwrap();
+
+        let exact = engine.workspace_manifest().unwrap();
+        assert_eq!(exact.len(), 1);
+        let key = exact.keys().next().unwrap().clone();
+        let metadata = std::fs::metadata(&file).unwrap();
+        let modified = metadata.modified().unwrap();
+        let modified_ns = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let legacy_hash = format!(
+            "{:x}",
+            Sha256::digest(format!("oversized:{}:{modified_ns}", metadata.len()).as_bytes())
+        );
+        let mut legacy_baseline = exact.clone();
+        legacy_baseline.insert(key, legacy_hash);
+        engine
+            .storage
+            .store_lazy_turn_baseline_with_mode(legacy_turn, &legacy_baseline, 1)
+            .unwrap();
+
+        let changed = engine.session_turn_changed_files(legacy_turn).unwrap();
+        assert!(
+            changed.is_empty(),
+            "legacy oversized identities must remain comparable after the content-hash migration: {changed:?}"
+        );
+
+        let exact_session = SessionId::from_uuid(ids.next_uuid_v7());
+        let exact_turn = TurnId::from_uuid(ids.next_uuid_v7());
+        engine
+            .create_session_v2(
+                exact_session,
+                exact_turn,
+                test_session_binding(),
+                "exact mode1 large-file baseline",
+                1,
+            )
+            .unwrap();
+        engine
+            .storage
+            .store_lazy_turn_baseline_with_mode(exact_turn, &exact, 1)
+            .unwrap();
+        assert!(
+            engine
+                .session_turn_changed_files(exact_turn)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Mode 1 also covered the intermediate all-content-hash format. It
+        // must retain same-size/timestamp-preserving rewrite detection.
+        std::fs::write(&file, vec![8_u8; file_len]).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(
+            engine.session_turn_changed_files(exact_turn).unwrap(),
+            vec!["large.bin".to_owned()]
+        );
+    }
+
+    #[test]
+    fn baseline_scan_cancellation_classification_is_fail_closed() {
+        let interrupted = || {
+            ToolError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "scan cancelled",
+            ))
+        };
+        assert!(matches!(
+            classify_baseline_scan_error(&interrupted(), true),
+            SessionEffectExecutionError::Certified(message)
+                if message.contains("cancelled during workspace baseline capture")
+        ));
+        assert!(matches!(
+            classify_baseline_scan_error(&interrupted(), false),
+            SessionEffectExecutionError::Uncertain(_)
+        ));
+        assert!(matches!(
+            classify_baseline_scan_error(
+                &ToolError::WorkspaceUnstable("file changed".into()),
+                true
+            ),
+            SessionEffectExecutionError::Uncertain(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_baseline_capture_is_certified_and_leaves_no_partial_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file.txt"), "content\n").unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(dir.path())
+            .permission_mode(latte_core::PermissionMode::FullAuto)
+            .build()
+            .unwrap();
+        let ids = SystemIdSource::default();
+        let session_id = SessionId::from_uuid(ids.next_uuid_v7());
+        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+        engine
+            .create_session_v2(
+                session_id,
+                turn_id,
+                test_session_binding(),
+                "cancelled baseline capture",
+                1,
+            )
+            .unwrap();
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let error = engine
+            .ensure_process_baseline(turn_id, &cancelled)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SessionEffectExecutionError::Certified(message)
+                if message.contains("cancelled before workspace baseline capture")
+        ));
+        assert!(!engine.storage.is_turn_baseline_captured(turn_id).unwrap());
+
+        engine
+            .ensure_process_baseline(turn_id, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(engine.storage.is_turn_baseline_captured(turn_id).unwrap());
+        assert!(
+            engine
+                .session_turn_changed_files(turn_id)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

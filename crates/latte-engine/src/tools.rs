@@ -18,6 +18,12 @@ use std::{
 use thiserror::Error;
 
 const DEFAULT_CAP: usize = 64 * 1024;
+const LEGACY_STREAM_HASH_CAP_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) struct WorkspaceManifestVersions {
+    pub(crate) exact: BTreeMap<String, String>,
+    pub(crate) legacy: BTreeMap<String, String>,
+}
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ToolDescriptor {
@@ -82,6 +88,30 @@ impl From<PathError> for ToolError {
     fn from(value: PathError) -> Self {
         Self::Path(value.to_string())
     }
+}
+
+fn hash_reader_cancellable(
+    reader: &mut impl std::io::Read,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> std::io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        if cancelled.is_some_and(|is_cancelled| is_cancelled()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "workspace manifest scan cancelled",
+            ));
+        }
+        let count = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 trait Tool: Send + Sync {
@@ -451,12 +481,21 @@ impl ToolRegistry {
         }
     }
     pub(crate) fn workspace_manifest(&self) -> Result<BTreeMap<String, String>, ToolError> {
-        self.workspace_manifest_scan(None, true)?
+        self.workspace_manifest_scan(None, true, None, None)?
             .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))
     }
 
     pub(crate) fn workspace_manifest_lenient(&self) -> Result<BTreeMap<String, String>, ToolError> {
-        self.workspace_manifest_scan(None, false)?
+        self.workspace_manifest_scan(None, false, None, None)?
+            .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))
+    }
+
+    pub(crate) fn workspace_manifest_cancellable(
+        &self,
+        fail_on_unreadable: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<BTreeMap<String, String>, ToolError> {
+        self.workspace_manifest_scan(None, fail_on_unreadable, None, Some(cancelled))?
             .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))
     }
 
@@ -464,7 +503,23 @@ impl ToolRegistry {
         &self,
         max_entries: Option<usize>,
     ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
-        self.workspace_manifest_scan(max_entries, false)
+        self.workspace_manifest_scan(max_entries, false, None, None)
+    }
+
+    /// Returns current exact identities alongside the legacy mode-1 view.
+    /// Mode 1 was used both for the historical mixed-hash format and for the
+    /// first revision that hashed every file, so comparison needs both.
+    pub(crate) fn workspace_manifest_exact_and_legacy(
+        &self,
+        fail_on_unreadable: bool,
+    ) -> Result<WorkspaceManifestVersions, ToolError> {
+        let mut oversized = BTreeMap::new();
+        let exact = self
+            .workspace_manifest_scan(None, fail_on_unreadable, Some(&mut oversized), None)?
+            .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))?;
+        let mut legacy = exact.clone();
+        legacy.extend(oversized);
+        Ok(WorkspaceManifestVersions { exact, legacy })
     }
 
     #[allow(clippy::too_many_lines)]
@@ -472,6 +527,8 @@ impl ToolRegistry {
         &self,
         max_entries: Option<usize>,
         fail_on_unreadable: bool,
+        mut legacy_oversized: Option<&mut BTreeMap<String, String>>,
+        cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
         let mut result = BTreeMap::new();
         for entry in WalkBuilder::new(self.workspace.root())
@@ -483,6 +540,12 @@ impl ToolRegistry {
             .filter_entry(|entry| !is_ignored_walk_dir(entry.file_name().to_str()))
             .build()
         {
+            if cancelled.is_some_and(|is_cancelled| is_cancelled()) {
+                return Err(ToolError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "workspace manifest scan cancelled",
+                )));
+            }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(err)
@@ -616,9 +679,8 @@ impl ToolRegistry {
                 return Ok(None);
             }
             // Hash bytes for every regular file. Size and mtime are only
-            // stability checks: a same-size rewrite can preserve timestamps,
-            // so metadata alone is not a content identity for handoff or
-            // verification manifests.
+            // stability checks for new baselines: same-size rewrites can
+            // preserve timestamps, so metadata alone is not a content identity.
             let mut file = match fs::File::open(entry.path()) {
                 Ok(file) => file,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -632,9 +694,8 @@ impl ToolRegistry {
                 }
                 Err(err) => return Err(ToolError::Io(err)),
             };
-            let mut hasher = Sha256::new();
-            match std::io::copy(&mut file, &mut hasher) {
-                Ok(_) => {}
+            let file_hash = match hash_reader_cancellable(&mut file, cancelled) {
+                Ok(hash) => hash,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     return Err(ToolError::WorkspaceUnstable(relative));
                 }
@@ -645,8 +706,7 @@ impl ToolRegistry {
                     continue;
                 }
                 Err(err) => return Err(ToolError::Io(err)),
-            }
-            let file_hash = format!("{:x}", hasher.finalize());
+            };
             let after = match fs::metadata(entry.path()) {
                 Ok(meta) => meta,
                 Err(err) if is_skippable_manifest_io_error(&err) => {
@@ -656,6 +716,23 @@ impl ToolRegistry {
             };
             if before.len() != after.len() || before_modified != after.modified()? {
                 return Err(ToolError::WorkspaceUnstable(relative));
+            }
+            if let Some(legacy_oversized) = legacy_oversized.as_mut()
+                && before.len() > LEGACY_STREAM_HASH_CAP_BYTES
+            {
+                let modified_ns = before_modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(std::io::Error::other)?
+                    .as_nanos();
+                legacy_oversized.insert(
+                    relative.clone(),
+                    format!(
+                        "{:x}",
+                        Sha256::digest(
+                            format!("oversized:{}:{modified_ns}", before.len()).as_bytes()
+                        )
+                    ),
+                );
             }
             if result.insert(relative, file_hash).is_some() {
                 return Err(ToolError::WorkspaceUnsafe("duplicate manifest path".into()));
@@ -2240,6 +2317,32 @@ mod tests {
             result,
             Err(ToolError::Git(message)) if message.contains("unsupported on this platform")
         ));
+    }
+
+    #[test]
+    fn cancellable_file_hash_stops_between_read_chunks() {
+        struct CancelAfterFirstRead<'a> {
+            inner: std::io::Cursor<Vec<u8>>,
+            token: &'a crate::process::CancellationToken,
+        }
+        impl std::io::Read for CancelAfterFirstRead<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let count = std::io::Read::read(&mut self.inner, buffer)?;
+                if count > 0 {
+                    self.token.cancel();
+                }
+                Ok(count)
+            }
+        }
+
+        let token = crate::process::CancellationToken::new();
+        let mut reader = CancelAfterFirstRead {
+            inner: std::io::Cursor::new(vec![0_u8; 128 * 1024]),
+            token: &token,
+        };
+        let error = hash_reader_cancellable(&mut reader, Some(&|| token.is_cancelled()))
+            .expect_err("cancellation must stop hashing before EOF");
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
     }
 
     #[cfg(unix)]
