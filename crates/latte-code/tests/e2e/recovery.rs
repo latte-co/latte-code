@@ -1138,6 +1138,104 @@ fn finalization_scan_cancellation_is_accepted_and_keeps_lease_alive() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn skipped_baseline_blocks_mutating_but_not_readonly_process_turns() {
+    let scenario = Scenario::new();
+    let provider = ScriptedProvider::start([
+        ProviderReply::tool_call(
+            "skipped-baseline-mutating",
+            "process",
+            &serde_json::json!({"shell": ":"}),
+        ),
+        ProviderReply::completion("mutating turn must not complete"),
+        ProviderReply::tool_call(
+            "skipped-baseline-readonly",
+            "process",
+            &serde_json::json!({"argv": ["/bin/pwd"]}),
+        ),
+        ProviderReply::completion("readonly turn may complete without a baseline diff"),
+    ]);
+    scenario.write_config(provider.endpoint(), r#"["/bin/pwd"]"#);
+    let server = ServerChild::start(&scenario);
+    let workspace = server.create_workspace(&scenario);
+    let binding = server_binding(&scenario);
+    let create_session = |prompt: &str| {
+        let session_id = latte_core::SessionId::from_uuid(uuid::Uuid::now_v7()).to_string();
+        let command_id = latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()).to_string();
+        let (status, body) = server.request(
+            "POST",
+            &format!("/v1/workspaces/{workspace}/sessions"),
+            Some(&serde_json::json!({
+                "session_id": session_id,
+                "command_id": command_id,
+                "prompt": prompt,
+                "binding": binding,
+                "permission_mode": "full_auto",
+            })),
+            &[("Idempotency-Key", &command_id)],
+        );
+        assert_eq!(status, 202, "create session: {body:?}");
+        session_id
+    };
+    let mark_baseline_skipped = |mode: i64| {
+        let connection = rusqlite::Connection::open(scenario.database_path()).unwrap();
+        connection
+            .execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS skip_lazy_baseline;\
+                 CREATE TRIGGER skip_lazy_baseline \
+                 AFTER UPDATE OF manifest_json ON turn_baselines \
+                 FOR EACH ROW WHEN OLD.captured = 0 AND NEW.captured = 4 \
+                 BEGIN \
+                   UPDATE turn_baselines SET captured = {mode} WHERE turn_id = NEW.turn_id; \
+                 END;"
+            ))
+            .unwrap();
+    };
+
+    let mark_new_baseline_skipped = |mode: i64| {
+        let connection = rusqlite::Connection::open(scenario.database_path()).unwrap();
+        connection
+            .execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS skip_lazy_baseline;\
+                 DROP TRIGGER IF EXISTS skip_new_baseline;\
+                 CREATE TRIGGER skip_new_baseline \
+                 AFTER INSERT ON turn_baselines \
+                 FOR EACH ROW WHEN NEW.captured = 0 \
+                 BEGIN \
+                   UPDATE turn_baselines SET captured = {mode} WHERE turn_id = NEW.turn_id; \
+                 END;"
+            ))
+            .unwrap();
+    };
+
+    mark_baseline_skipped(-1);
+    let mutating = create_session("run a mutating process with a skipped baseline");
+    let terminal = server.wait_for_terminal(&mutating);
+    assert!(
+        matches!(
+            terminal["lifecycle"].as_str(),
+            Some("failed" | "interrupted")
+        ),
+        "mutating process completed with a skipped baseline: {terminal}"
+    );
+    assert!(
+        terminal["transcript"]["entries"]
+            .as_array()
+            .is_none_or(|entries| entries.iter().all(|entry| entry["kind"] != "completion")),
+        "skipped baseline produced a completion handoff: {terminal}"
+    );
+
+    mark_new_baseline_skipped(7);
+    let readonly = create_session("run a readonly process with an unknown baseline mode");
+    let terminal = server.wait_for_terminal(&readonly);
+    assert_eq!(
+        terminal["lifecycle"], "ready",
+        "readonly process should not require a mutating-process baseline diff: {terminal}"
+    );
+    provider.assert_consumed();
+}
+
+#[test]
 fn pre_spawn_baseline_failure_does_not_report_existing_files_as_changed() {
     let scenario = Scenario::new();
     std::fs::write(scenario.root().join("existing.txt"), "already here\n").unwrap();
@@ -1420,16 +1518,20 @@ fn unix_process_cancel_interrupts_directly_and_unreadable_file_cannot_bypass_ver
         );
     }
 
-    // 3. Large unverified workspace (> 4,096 files): a mutating `process` turn must NOT hand off
+    // 3. Large unverified workspace (> 16,384 files): a mutating `process` turn must NOT hand off
     //    an incomplete `files_changed` list. The shell rewrite keeps both length and mtime.
+    //    An unreadable file also exercises the lenient scan used when the bounded pass overflows.
     let large_scen = Scenario::new();
-    for bucket in 0..42_u32 {
+    for bucket in 0..170_u32 {
         let dir = large_scen.root().join(format!("mod_{bucket:02}"));
         std::fs::create_dir_all(&dir).unwrap();
         for idx in 0..100_u32 {
             std::fs::write(dir.join(format!("item_{idx:03}.txt")), "seed\n").unwrap();
         }
     }
+    let locked_path = large_scen.root().join("locked-baseline.txt");
+    std::fs::write(&locked_path, "unreadable without verification\n").unwrap();
+    std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o000)).unwrap();
     let preserved_mtime =
         std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
     let timestamp_ref = large_scen.root().join("mod_00/timestamp_ref.txt");
@@ -1451,7 +1553,7 @@ fn unix_process_cancel_interrupts_directly_and_unreadable_file_cannot_bypass_ver
                 "shell": "printf 'SHLL\\n' > mod_00/item_001.txt && touch -r mod_00/timestamp_ref.txt mod_00/item_001.txt && printf 'new\\n' > large_shell_new.txt"
             }),
         ),
-        ProviderReply::completion("Completed shell mutation in >4,096-file unverified repo."),
+        ProviderReply::completion("Completed shell mutation in >16,384-file unverified repo."),
     ]);
     std::fs::create_dir_all(large_scen.home().join(".latte")).unwrap();
     std::fs::write(
@@ -1468,6 +1570,7 @@ fn unix_process_cancel_interrupts_directly_and_unreadable_file_cannot_bypass_ver
             cmd.env("TEST_OPENAI_KEY", "large-secret");
         },
     );
+    std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert!(
         large_out.status.success(),
         "large unverified run failed: stdout={} stderr={}",
@@ -1491,7 +1594,7 @@ fn unix_process_cancel_interrupts_directly_and_unreadable_file_cannot_bypass_ver
     assert_eq!(
         files_changed,
         vec!["large_shell_new.txt", "mod_00/item_001.txt"],
-        "large unverified repo (>4,096 files) handed off incomplete files_changed: {completion_entry}"
+        "large unverified repo (>16,384 files) handed off incomplete files_changed: {completion_entry}"
     );
     large_provider.assert_consumed();
 
