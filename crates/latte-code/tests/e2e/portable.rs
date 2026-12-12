@@ -10060,6 +10060,113 @@ fn final_binary_cli_run_with_unauthorized_workspace_response_fails() {
 }
 
 #[test]
+fn final_binary_cli_remote_status_without_typed_error_uses_http_status_fallback() {
+    let scenario = Scenario::new();
+    scenario.write_config("http://127.0.0.1:1", r#"["true"]"#);
+    for (status, expected_code) in [
+        (404, "not_found"),
+        (400, "usage"),
+        (409, "conflict"),
+        (422, "idempotency_mismatch"),
+    ] {
+        let (url, _handle) = start_healthy_mock_server(move |_method, _path| {
+            (status, "application/json".into(), "{}".into())
+        });
+        let output = scenario.output(
+            &["--json", "list", "--server", &url, "--token", "dummy"],
+            |_| {},
+        );
+        assert!(
+            !output.status.success(),
+            "status {status} unexpectedly succeeded"
+        );
+        assert_eq!(
+            json(&output)["error"]["code"],
+            expected_code,
+            "status {status}: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn final_binary_cli_rejects_malformed_snapshot_context_and_compact_responses() {
+    let scenario = Scenario::new();
+    let provider = ScriptedProvider::start([ProviderReply::completion("seed snapshot")]);
+    scenario.write_config(provider.endpoint(), r#"["true"]"#);
+    let seed = scenario.output(&["--json", "run", "seed snapshot"], |cmd| {
+        cmd.env("TEST_OPENAI_KEY", "secret");
+    });
+    assert!(seed.status.success());
+    let valid_snapshot = json(&seed)["data"]["session"].clone();
+    let session_id = "01900000-0000-7000-8000-000000000001";
+    let cases = [
+        ("show", serde_json::json!({}), "missing snapshot"),
+        (
+            "show",
+            serde_json::json!({"snapshot":42}),
+            "invalid snapshot",
+        ),
+        ("context", serde_json::json!({}), "missing usage"),
+        (
+            "context",
+            serde_json::json!({"usage":42}),
+            "invalid context usage",
+        ),
+        ("compact", serde_json::json!({}), "missing snapshot"),
+        (
+            "compact",
+            serde_json::json!({"snapshot":{}}),
+            "missing state",
+        ),
+        (
+            "compact",
+            serde_json::json!({"snapshot":42,"state":{}}),
+            "invalid snapshot",
+        ),
+        (
+            "compact",
+            serde_json::json!({"snapshot":valid_snapshot,"state":42}),
+            "invalid compact state",
+        ),
+    ];
+    for (command, response, expected) in cases {
+        let response_body = response.clone();
+        let (url, _handle) = start_healthy_mock_server(move |method, path| {
+            if method == "POST" && path == "/v1/workspaces" {
+                (
+                    200,
+                    "application/json".into(),
+                    r#"{"workspace_id":"ws-1"}"#.into(),
+                )
+            } else {
+                (200, "application/json".into(), response_body.to_string())
+            }
+        });
+        let output = scenario.output(
+            &[
+                "--json",
+                command,
+                session_id,
+                "--server",
+                url.as_str(),
+                "--token",
+                "dummy",
+            ],
+            |_| {},
+        );
+        assert!(!output.status.success(), "{command} unexpectedly succeeded");
+        let body = json(&output);
+        let message = body["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains(expected),
+            "{command} response {response}: expected {expected:?}, got {message:?}"
+        );
+    }
+}
+
+#[test]
 fn final_binary_cli_run_with_server_error_workspace_response_fails() {
     // POST /v1/workspaces returns 500 → map_error_status → Internal.
     let (url, _handle) = start_healthy_mock_server(|_method, _path| {
@@ -12410,6 +12517,8 @@ fn final_binary_reconciles_materializing_rows_fork_lineage_and_orphaned_lifecycl
     let reconciled_cancelled_sid = uuid::Uuid::now_v7().to_string();
     let cancelled_turn = uuid::Uuid::now_v7().to_string();
     let cancelled_eff = format!("session-effect:{cancelled_turn}:1:0:call_e1");
+    let runtime_reconciled_turn = uuid::Uuid::now_v7().to_string();
+    let runtime_reconciled_eff = format!("session-effect:{runtime_reconciled_turn}:1:0:call_e2");
     write_orphan(
         &reconciled_cancelled_sid,
         1_700_000_005_000,
@@ -12440,6 +12549,27 @@ fn final_binary_reconciles_materializing_rows_fork_lineage_and_orphaned_lifecycl
                 "run cancelled while waiting",
                 Some(serde_json::json!({"status": "reconciled", "effect_id": cancelled_eff})),
                 "ef2",
+            ),
+            entry_line(
+                4,
+                Some(&runtime_reconciled_turn),
+                1_700_000_005_004,
+                "user",
+                "continue after cancellation",
+                None,
+                "eu2",
+            ),
+            entry_line(
+                5,
+                Some(&runtime_reconciled_turn),
+                1_700_000_005_005,
+                "failure",
+                "unknown effect acknowledged failed; turn aborted",
+                Some(serde_json::json!({
+                    "status": "reconciled",
+                    "effect_id": runtime_reconciled_eff,
+                })),
+                "ef3",
             ),
         ],
     );
@@ -12555,9 +12685,47 @@ fn final_binary_reconciles_materializing_rows_fork_lineage_and_orphaned_lifecycl
 
     let cancelled_shown = scenario.output(&["--json", "show", &reconciled_cancelled_sid], |_| {});
     assert!(cancelled_shown.status.success());
+    let cancelled_session = json(&cancelled_shown)["data"]["session"].clone();
+    assert_eq!(cancelled_session["turns"][0]["failure_code"], "cancelled");
+    assert_eq!(cancelled_session["turns"].as_array().unwrap().len(), 2);
+    assert_ne!(
+        cancelled_session["turns"][1]["failure_code"], "cancelled",
+        "the second turn exercises reconciled-but-not-user-cancelled admission"
+    );
+
+    // A reconstructed snapshot may not have `latest_turn_id` populated. The
+    // idle gate must then select the newest turn by ordinal for both its
+    // cancelled-fast-path and the explicit reconciled-transcript check.
+    rusqlite::Connection::open(scenario.database_path())
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET latest_turn_id=NULL WHERE session_id=?1",
+            [&reconciled_cancelled_sid],
+        )
+        .unwrap();
+    // Keep the explicit compact probe on the idle-guard/disabled path rather
+    // than issuing a summary request for the two reconstructed turns.
+    std::fs::create_dir_all(scenario.root().join(".latte")).unwrap();
+    std::fs::write(
+        scenario.root().join(".latte/latte-code.jsonc"),
+        r"{session:{compaction:{enabled:false}}}",
+    )
+    .unwrap();
+
+    let reconciled_compact =
+        scenario.output(&["--json", "compact", &reconciled_cancelled_sid], |cmd| {
+            cmd.env("TEST_OPENAI_KEY", "matrix-secret");
+        });
+    assert!(
+        reconciled_compact.status.success(),
+        "compact on a runtime-reconciled session failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&reconciled_compact.stdout),
+        String::from_utf8_lossy(&reconciled_compact.stderr)
+    );
+    let compact_body = json(&reconciled_compact);
     assert_eq!(
-        json(&cancelled_shown)["data"]["session"]["turns"][0]["failure_code"],
-        "cancelled"
+        compact_body["data"]["compact"]["nothing_to_compact"]["reason"], "disabled",
+        "unexpected compact result: {compact_body}"
     );
 
     let unknown_shown = scenario.output(&["--json", "show", &unknown_sid], |_| {});
@@ -12566,6 +12734,11 @@ fn final_binary_reconciles_materializing_rows_fork_lineage_and_orphaned_lifecycl
         json(&unknown_shown)["data"]["session"]["lifecycle"],
         "reconciliation_required"
     );
+    let unknown_compact = scenario.output(&["--json", "compact", &unknown_sid], |cmd| {
+        cmd.env("TEST_OPENAI_KEY", "matrix-secret");
+    });
+    assert_eq!(unknown_compact.status.code(), Some(1));
+    assert_eq!(json(&unknown_compact)["error"]["code"], "conflict");
     let unknown_db_count: i64 = rusqlite::Connection::open(scenario.database_path())
         .unwrap()
         .query_row(

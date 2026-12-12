@@ -322,7 +322,7 @@ fn final_tui_executes_every_read_only_tool_and_persists_the_ordered_round() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn typed_read_only_tool_failures_are_bounded_and_do_not_reenter_provider() {
+fn typed_tool_failures_are_bounded_and_do_not_reenter_provider() {
     for (name, input, expected) in [
         (
             "read_file",
@@ -343,6 +343,21 @@ fn typed_read_only_tool_failures_are_bounded_and_do_not_reenter_provider() {
             "search",
             serde_json::json!({"query": "[", "regex": true}),
             "invalid regex",
+        ),
+        (
+            "search",
+            serde_json::json!({"query": "needle", "glob": "["}),
+            "invalid glob",
+        ),
+        (
+            "list_directory",
+            serde_json::json!({"path": ".", "glob": "["}),
+            "invalid glob",
+        ),
+        (
+            "write_file",
+            serde_json::json!({"path": "existing.txt", "content": "new contents"}),
+            "fresh read snapshot required",
         ),
         (
             "search",
@@ -388,6 +403,9 @@ fn typed_read_only_tool_failures_are_bounded_and_do_not_reenter_provider() {
         let scenario = Scenario::new();
         if name == "list_directory" && input["path"] == "not-a-directory" {
             std::fs::write(scenario.root().join("not-a-directory"), "file").unwrap();
+        }
+        if name == "write_file" {
+            std::fs::write(scenario.root().join("existing.txt"), "before\n").unwrap();
         }
         let provider = ScriptedProvider::start([ProviderReply::tool_call(
             &format!("{name}-failure"),
