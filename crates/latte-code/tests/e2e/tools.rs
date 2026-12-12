@@ -473,6 +473,45 @@ fn typed_tool_failures_are_bounded_and_do_not_reenter_provider() {
     }
 }
 
+#[test]
+fn oversized_write_file_is_certified_and_never_creates_the_target() {
+    let scenario = Scenario::new();
+    let target = scenario.root().join("too-large.txt");
+    let content = "x".repeat(16 * 1024 * 1024 + 1);
+    let provider = ScriptedProvider::start([ProviderReply::tool_call(
+        "oversized-write",
+        "write_file",
+        &serde_json::json!({
+            "path": "too-large.txt",
+            "content": content,
+            "create_intent": true,
+        }),
+    )]);
+    scenario.write_config(provider.endpoint(), r#"["/usr/bin/true"]"#);
+
+    let output = scenario.output(&["--json", "run", "attempt oversized write"], |command| {
+        command.env("TEST_OPENAI_KEY", "secret");
+    });
+    assert!(
+        !output.status.success(),
+        "oversized write unexpectedly succeeded: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let transcript = json(&output)["data"]["session"]["transcript"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["text"].as_str().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        transcript.contains("exceeds 16 MiB"),
+        "missing size-limit error: {transcript}"
+    );
+    assert!(!target.exists(), "rejected oversized write created a file");
+}
+
 #[cfg(unix)]
 #[test]
 fn final_cli_rejects_symlink_escape_before_provider_transport_or_workspace_mutation() {
@@ -486,6 +525,7 @@ fn final_cli_rejects_symlink_escape_before_provider_transport_or_workspace_mutat
         .join("outside-e2e-secret.txt");
     std::fs::write(&outside, "must-not-be-read\n").unwrap();
     symlink(&outside, scenario.root().join("escape-link")).unwrap();
+    symlink(&outside, scenario.root().join("Cargo.toml")).unwrap();
     let input = serde_json::json!({"path": "escape-link"});
     let provider = ScriptedProvider::start([
         ProviderReply::tool_call("symlink-escape", "read_file", &input),
@@ -530,6 +570,29 @@ fn final_cli_rejects_symlink_escape_before_provider_transport_or_workspace_mutat
     assert_eq!(
         std::fs::read_to_string(outside).unwrap(),
         "must-not-be-read\n"
+    );
+
+    let focus_output = scenario.output(
+        &["--json", "run", "--focus", "escape-link", "focus escape"],
+        |command| {
+            command.env("TEST_OPENAI_KEY", "secret");
+        },
+    );
+    assert!(
+        !focus_output.status.success(),
+        "an escaping focus symlink must be rejected before provider I/O"
+    );
+    assert!(
+        json(&focus_output)["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("focus")),
+        "unexpected focus error: {}",
+        String::from_utf8_lossy(&focus_output.stdout)
+    );
+    assert_eq!(
+        provider.requests().len(),
+        2,
+        "rejected focus must not issue another provider request"
     );
 }
 
