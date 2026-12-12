@@ -16,7 +16,6 @@ const TUI_READY: &[u8] = b"\x1b[>3u";
 const F10: &[u8] = b"\x1b[21~";
 const CTRL_A: &[u8] = b"\x1b[97;5u";
 const CTRL_C: &[u8] = b"\x1b[99;5u";
-const CTRL_R: &[u8] = b"\x1b[114;5u";
 const SHIFT_ENTER: &[u8] = b"\x1b[13;2u";
 const ENTER: &[u8] = b"\x1b[13u";
 const MOUSE_SCROLL_UP: &[u8] = b"\x1b[<64;10;10M";
@@ -240,10 +239,10 @@ fn tui_runs_inside_a_real_pty_and_restores_terminal_modes() {
     assert!(terminal.contains("\u{1b}[>3u"));
     assert!(terminal.contains("\u{1b}[?1049h"));
     assert!(
-        !terminal.contains("\u{1b}[?1000h"),
-        "mouse capture defaults off so native terminal copy/selection works"
+        terminal.contains("\u{1b}[?1000h") && terminal.contains("\u{1b}[?1000l"),
+        "mouse capture defaults on and restores transactionally on exit"
     );
-    assert!(!terminal.contains("\u{1b}[?1006h"));
+    assert!(terminal.contains("\u{1b}[?1006h") && terminal.contains("\u{1b}[?1006l"));
     assert!(terminal.contains("\u{1b}[?1049l"));
     assert!(terminal.contains("\u{1b}[<1u"));
 }
@@ -353,7 +352,7 @@ fn tui_wrong_model_request_is_durable_retryable_and_never_restores_the_prompt() 
     assert!(pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
     pty.write(b"wrong-model-visible-sentinel\r");
     assert!(provider.wait_for_calls(1, Duration::from_secs(5)));
-    assert!(pty.wait_for_output(b"! Failed", Duration::from_secs(5)));
+    assert!(pty.wait_for_output("✕ Failed".as_bytes(), Duration::from_secs(5)));
     let engine = latte_engine::EngineBuilder::new()
         .workspace_root(scenario.root())
         .database_path(scenario.database_path())
@@ -485,7 +484,9 @@ fn tui_model_picker_switches_provider_and_model_for_the_next_child() {
     // with the completed card from that exact projection before opening the
     // picker; this label is emitted contiguously by Ratatui's delta renderer.
     assert!(
-        pty.wait_for_output(b"Completed", Duration::from_secs(5)),
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.contains("Ready for follow-up")
+        }),
         "alpha completion was durable but not rendered: {}",
         String::from_utf8_lossy(&pty.output())
     );
@@ -1210,7 +1211,9 @@ fn completed_tui_session_accepts_a_follow_up_as_an_immutable_child_with_history(
     assert!(pty.wait_for_output(TUI_READY, Duration::from_secs(5)));
     pty.write(b"first prompt\r");
     assert!(provider.wait_for_calls(1, Duration::from_secs(5)));
-    assert!(pty.wait_for_output(b"Completed", Duration::from_secs(5)));
+    assert!(pty.wait_for_screen(Duration::from_secs(5), |screen| {
+        screen.contains("Ready for follow-up")
+    }));
 
     let engine = latte_engine::EngineBuilder::new()
         .workspace_root(scenario.root())
@@ -1281,7 +1284,9 @@ fn tui_resumes_the_newest_500_cards_and_reconciles_a_follow_up_after_the_boundar
     first.write(b"oldest bounded-tail prompt\r");
     assert!(provider.wait_for_calls(1, Duration::from_secs(5)));
     assert!(
-        first.wait_for_output(b"Completed", Duration::from_secs(5)),
+        first.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.contains("Ready for follow-up")
+        }),
         "first turn did not complete: {}",
         String::from_utf8_lossy(&first.output())
     );
@@ -1503,7 +1508,9 @@ fn permission_card_requires_exact_keys_and_resolves_once() {
     deny_pty.write(format!("/resume {denied_session_id}\r").as_bytes());
     assert!(deny_pty.wait_for_output(b"Permission required", Duration::from_secs(5)));
     deny_pty.write(b"d");
-    assert!(deny_pty.wait_for_output(b"permission denied", Duration::from_secs(5)));
+    assert!(deny_pty.wait_for_screen(Duration::from_secs(5), |screen| {
+        screen.contains("Permission denied")
+    }));
     assert!(!denied_scenario.root().join("new.txt").exists());
     deny_pty.write(b"retry after denial");
     deny_pty.write(SHIFT_ENTER);
@@ -1634,7 +1641,7 @@ fn ctrl_c_cancels_the_active_process_group_before_the_second_press_exits() {
     assert_eq!(sessions.len(), 1);
     assert_eq!(
         sessions[0].lifecycle,
-        latte_core::SessionLifecycle::ReconciliationRequired
+        latte_core::SessionLifecycle::Interrupted
     );
     let effect_ids = sessions[0]
         .transcript
@@ -1653,7 +1660,7 @@ fn ctrl_c_cancels_the_active_process_group_before_the_second_press_exits() {
     assert_eq!(effect_ids.len(), 1);
     assert_eq!(
         engine.effect_status(&effect_ids[0]).unwrap(),
-        latte_engine::EffectStatus::Unknown
+        latte_engine::EffectStatus::ObservedFailed
     );
     assert_eq!(
         sessions[0]
@@ -1668,9 +1675,10 @@ fn ctrl_c_cancels_the_active_process_group_before_the_second_press_exits() {
                         .and_then(|payload| payload.get("tool_call_id"))
                         .and_then(serde_json::Value::as_str)
                         == Some("tui-cancel-process")
+                    && entry.text.contains("cancelled")
             })
             .count(),
-        0
+        1
     );
     assert!(!sessions[0].transcript.entries.iter().any(|entry| {
         entry.kind == latte_core::TranscriptKind::Assistant && entry.text == "done"
@@ -1681,40 +1689,10 @@ fn ctrl_c_cancels_the_active_process_group_before_the_second_press_exits() {
     let mut restarted = PtySession::spawn(restart_command);
     assert!(restarted.wait_for_output(TUI_READY, Duration::from_secs(5)));
     restarted.write(format!("/resume {}\r", sessions[0].session_id).as_bytes());
-    assert!(restarted.wait_for_output(b"Reconciliation", Duration::from_secs(5)));
-    restarted.write(CTRL_R);
     assert!(
-        restarted.wait_for_screen_text("Ctrl+A confirm failed", Duration::from_secs(5)),
-        "reconciliation confirmation did not open:\n{}",
+        restarted.wait_for_screen_text("Interrupted", Duration::from_secs(5)),
+        "restarted session should resume directly in Interrupted ready-to-send state:\n{}",
         restarted.screen().frame_dump()
-    );
-
-    let before_enter = restarted.output().len();
-    restarted.write(b"\r");
-    assert!(restarted.wait_for_growth(before_enter, Duration::from_secs(5)));
-    assert_eq!(
-        engine.effect_status(&effect_ids[0]).unwrap(),
-        latte_engine::EffectStatus::Unknown
-    );
-    assert_eq!(
-        crate::e2e_suite::support::list_engine_sessions(&engine).unwrap()[0].lifecycle,
-        latte_core::SessionLifecycle::ReconciliationRequired
-    );
-
-    restarted.write(CTRL_A);
-    assert!(
-        wait_until(Duration::from_secs(5), || {
-            engine
-                .effect_status(&effect_ids[0])
-                .is_ok_and(|status| status == latte_engine::EffectStatus::ObservedFailed)
-                && crate::e2e_suite::support::list_engine_sessions(&engine).is_ok_and(|sessions| {
-                    sessions.len() == 1
-                        && sessions[0].lifecycle == latte_core::SessionLifecycle::Failed
-                        && sessions[0].pending.is_none()
-                })
-        }),
-        "unknown effect was not reconciled exactly once: {}",
-        String::from_utf8_lossy(&restarted.output())
     );
     assert_eq!(provider.requests().len(), 1);
     restarted.write(F10);
@@ -2686,12 +2664,12 @@ fn tui_command_palette_slash_tab_draft_model_start_and_unconfigured_submission()
     );
 
     // Wait until post-mutation verification (`/usr/bin/true`) finishes and renders the
-    // final `VERIFIED` handoff block, then close `pty` cleanly.
+    // final `Changed` / `✓ verification` handoff block, then close `pty` cleanly.
     assert!(wait_for_screen_text(
         &pty,
         40,
         120,
-        "VERIFIED",
+        "Changed",
         Duration::from_secs(5)
     ));
     pty.write(F10);
@@ -2716,7 +2694,7 @@ fn tui_command_palette_slash_tab_draft_model_start_and_unconfigured_submission()
         &pty2,
         40,
         120,
-        "VERIFIED",
+        "Changed",
         Duration::from_secs(5)
     ));
     pty2.write(b"\x1b[112;5u");
@@ -3121,7 +3099,7 @@ fn tui_constrained_implicit_entry_sequenced_mode_and_large_permission_diff() {
         &uncfg_pty,
         16,
         80,
-        "directory:",
+        "Not configured",
         Duration::from_secs(5)
     ));
 
@@ -3641,7 +3619,7 @@ fn tui_expanded_tool_cards_reconciliation_tiny_viewports_and_progress_streaming(
         &nav_pty,
         28,
         120,
-        "Select provider / model",
+        "Filter provider or model",
         Duration::from_secs(5)
     ));
     nav_db
@@ -4466,13 +4444,13 @@ fn tui_welcome_error_restore_exact_title_disambiguation_and_queued_follow_up() {
         pty_screen_text(&pty.output(), 28, 120)
     );
     pty.write(b"\x1b");
-    assert!(wait_for_screen_text(
-        &pty,
-        28,
-        120,
-        "Describe an outcome",
-        Duration::from_secs(5)
-    ));
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            !screen.contains("Enter resume · Esc close")
+        }),
+        "session picker did not close after missing-title search:\n{}",
+        pty.screen().frame_dump()
+    );
 
     pty.write(b"/resume shared-exact-title\r");
     assert!(
@@ -4487,13 +4465,13 @@ fn tui_welcome_error_restore_exact_title_disambiguation_and_queued_follow_up() {
         pty_screen_text(&pty.output(), 28, 120)
     );
     pty.write(b"\x1b");
-    assert!(wait_for_screen_text(
-        &pty,
-        28,
-        120,
-        "Describe an outcome",
-        Duration::from_secs(5)
-    ));
+    assert!(
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            !screen.contains("Enter resume · Esc close")
+        }),
+        "session picker did not close after ambiguous-title search:\n{}",
+        pty.screen().frame_dump()
+    );
 
     // 2. Simulate a create-session storage failure on the idle welcome screen so
     //    `SubmissionError` restores the prompt and `render_welcome` shows the red banner!
@@ -4851,7 +4829,7 @@ fn tui_queued_follow_up_enforces_expected_permission_mode_and_chains_versioned_s
     pty.write(b"/mode full-auto\r");
     assert!(
         pty.wait_for_screen(Duration::from_secs(10), |screen| {
-            screen.contains("mode:  Ask") && screen.contains("Ready for follow-up · mock")
+            screen.contains("Ready for follow-up · mock · Ask")
         }),
         "TUI must preserve newer v7 Ask snapshot over v6 FullAuto receipt:\n{}",
         pty.screen().frame_dump()

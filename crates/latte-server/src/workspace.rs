@@ -85,6 +85,7 @@ impl WorkspaceInstance {
                         latte_core::SessionTransientProgress::ProviderAttempt {
                             turn_id, ..
                         }
+                        | latte_core::SessionTransientProgress::ThinkingDelta { turn_id, .. }
                         | latte_core::SessionTransientProgress::AssistantDelta {
                             turn_id, ..
                         }
@@ -147,6 +148,19 @@ impl WorkspaceInstance {
         // retained suffix can never be silently hidden by a raw newest-N
         // page. Sessions without a summary card get the ordinary tail.
         self.engine.session_snapshot_projection_v2(session_id, 500)
+    }
+
+    /// Loads up to `limit` transcript entries strictly older than
+    /// `before_sequence` (or the newest tail when `None`) for upward history
+    /// pagination.
+    pub fn transcript_before(
+        &self,
+        session_id: latte_core::SessionId,
+        before_sequence: Option<u64>,
+        limit: usize,
+    ) -> Result<latte_core::TranscriptPage, latte_engine::StorageError> {
+        self.engine
+            .session_transcript_before_v2(session_id, before_sequence, limit)
     }
 
     /// Lists the durable sessions bound to this workspace, newest transcript

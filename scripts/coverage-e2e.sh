@@ -39,4 +39,4 @@ if [[ "${child_count}" -eq 0 ]]; then
   exit 1
 fi
 
-cargo llvm-cov report --fail-under-lines 90
+cargo llvm-cov report --fail-under-lines 90 --show-missing-lines

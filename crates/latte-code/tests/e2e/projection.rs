@@ -249,13 +249,13 @@ fn rich_completed_projection_renders_tool_pair_failure_and_handoff_evidence() {
     assert!(status.success());
     assert!(
         output
-            .windows(b"CHANGED".len())
-            .any(|value| value == b"CHANGED")
+            .windows(b"Changed".len())
+            .any(|value| value == b"Changed")
     );
     assert!(
         output
-            .windows(b"VERIFIED".len())
-            .any(|value| value == b"VERIFIED")
+            .windows(b"unit tests".len())
+            .any(|value| value == b"unit tests")
     );
 }
 

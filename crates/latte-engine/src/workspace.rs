@@ -1,10 +1,12 @@
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
 };
 use thiserror::Error;
+
+pub(crate) const MAX_READ_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub(crate) enum PathError {
@@ -143,8 +145,42 @@ impl WorkspacePath {
         Ok(target)
     }
     pub(crate) fn read_with_identity(path: &Path) -> Result<(Vec<u8>, FileIdentity), PathError> {
-        let data = fs::read(path)?;
-        let meta = fs::metadata(path)?;
+        let pre_meta = fs::metadata(path)?;
+        if !pre_meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("path is not a regular file: {}", path.display()),
+            )
+            .into());
+        }
+        if pre_meta.len() > MAX_READ_FILE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "file size ({} bytes) exceeds 16 MiB read_file limit",
+                    pre_meta.len()
+                ),
+            )
+            .into());
+        }
+        let file = fs::File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("path is not a regular file: {}", path.display()),
+            )
+            .into());
+        }
+        let mut data = Vec::with_capacity(usize::try_from(meta.len().min(65_536)).unwrap_or(0));
+        file.take(MAX_READ_FILE_BYTES + 1).read_to_end(&mut data)?;
+        if u64::try_from(data.len()).unwrap_or(u64::MAX) > MAX_READ_FILE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file exceeds 16 MiB read_file limit",
+            )
+            .into());
+        }
         let modified_ns = meta
             .modified()?
             .duration_since(std::time::UNIX_EPOCH)
@@ -167,7 +203,7 @@ impl WorkspacePath {
         input: &str,
         data: &[u8],
         create: bool,
-    ) -> Result<(), PathError> {
+    ) -> Result<FileIdentity, PathError> {
         self.validate_mutation_support()?;
         self.atomic_replace_with(input, data, create, || {})
     }
@@ -178,11 +214,18 @@ impl WorkspacePath {
         data: &[u8],
         create: bool,
         after_parent_open: impl FnOnce(),
-    ) -> Result<(), PathError> {
+    ) -> Result<FileIdentity, PathError> {
         use cap_std::{
             ambient_authority,
             fs::{Dir, OpenOptions},
         };
+        if u64::try_from(data.len()).unwrap_or(u64::MAX) > MAX_READ_FILE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("file size ({} bytes) exceeds 16 MiB limit", data.len()),
+            )
+            .into());
+        }
         let target = self.mutation(input, create)?;
         let relative = target
             .strip_prefix(&self.root)
@@ -208,6 +251,13 @@ impl WorkspacePath {
                 if meta.file_type().is_symlink() {
                     return Err(PathError::Symlink(input.into()));
                 }
+                if !meta.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("target exists and is not a regular file: {input}"),
+                    )
+                    .into());
+                }
                 Some(meta)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -231,7 +281,19 @@ impl WorkspacePath {
             let _ = parent.remove_file(&temp);
             return Err(error.into());
         }
-        Ok(())
+        let modified_ns = parent
+            .metadata(name)
+            .and_then(|meta| meta.modified())
+            .or_else(|_| file.metadata().and_then(|meta| meta.modified()))?
+            .into_std()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(std::io::Error::other)?
+            .as_nanos();
+        Ok(FileIdentity {
+            hash: format!("{:x}", Sha256::digest(data)),
+            size: u64::try_from(data.len()).unwrap_or(u64::MAX),
+            modified_ns,
+        })
     }
     #[cfg(not(any(unix, windows)))]
     pub(crate) fn atomic_replace(
@@ -239,7 +301,7 @@ impl WorkspacePath {
         _input: &str,
         _data: &[u8],
         _create: bool,
-    ) -> Result<(), PathError> {
+    ) -> Result<FileIdentity, PathError> {
         Err(PathError::UnsupportedSafePathOperation)
     }
 }
@@ -343,5 +405,43 @@ mod tests {
             "# 中文目录\n"
         );
         assert!(root.path().join("git~draft/notes.md").is_file());
+    }
+
+    #[test]
+    fn read_with_identity_and_atomic_replace_reject_fifos_and_oversized_files() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = WorkspacePath::new(root.path()).unwrap();
+
+        let fifo = root.path().join("live.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let fifo_err = WorkspacePath::read_with_identity(&fifo).unwrap_err();
+        assert!(
+            fifo_err.to_string().contains("not a regular file"),
+            "{fifo_err}"
+        );
+        let replace_fifo_err = workspace
+            .atomic_replace("live.fifo", b"overwrite", false)
+            .unwrap_err();
+        assert!(
+            replace_fifo_err.to_string().contains("not a regular file"),
+            "{replace_fifo_err}"
+        );
+
+        let oversized = root.path().join("oversized.bin");
+        fs::File::create(&oversized)
+            .unwrap()
+            .set_len(MAX_READ_FILE_BYTES + 1)
+            .unwrap();
+        let over_err = WorkspacePath::read_with_identity(&oversized).unwrap_err();
+        assert!(
+            over_err.to_string().contains("exceeds 16 MiB"),
+            "{over_err}"
+        );
     }
 }

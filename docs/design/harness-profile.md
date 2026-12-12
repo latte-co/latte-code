@@ -115,7 +115,7 @@ pub struct SystemPromptSpec {
 Current budgets are **byte-exact** (`wire_bytes`, `session.rs:1241`), enabling deterministic `fail-closed` enforcement. Exact token counting requires per-model tokenizers, which carry heavy dependencies and introduce non-determinism. v1 decision:
 
 - **Byte budgets remain authoritative**: all hard boundaries (rejection, truncation) continue to execute in bytes for reproducible behavior.
-- **Token estimation drives decisions and display**: `TokenEstimateParams` (such as a bytes-per-token coefficient declared per profile) drives compaction trigger evaluation and "remaining budget" visibility. Estimated values never enter `fail-closed` gates.
+- **Token estimation and observed-usage calibration drive decisions and display**: `TokenEstimateParams` (such as a bytes-per-token coefficient declared per profile), combined with observed `ProviderUsage.input_tokens` / `wire_bytes` token density recorded per session, drives compaction trigger evaluation and "remaining budget" visibility. Estimated values never enter `fail-closed` gates.
 
 This satisfies the first step of the roadmap's "explainable token budgets" (visible and explainable) while deferring exact tokenization to a future version that genuinely requires it.
 
@@ -136,7 +136,7 @@ Resolution takes `SessionProviderBinding` and merges three layers field by field
 1. **Built-in catalog** (in-code constant table). v1 has a single entry: `generic-openai-chat` -- moving the values of `SessionHistoryPolicy::default()` and the existing `system_prompt()` verbatim to guarantee zero-behavior-change migration.
 2. **Application config `session` section** (passed as the base when constructing `ProfileCatalog`). Override rule (`layer_budget`): fields in the base that **equal historical defaults** do not override the built-in -- they continue tracking the built-in profile's values; only fields explicitly modified by the user override the built-in. This keeps built-in profile budgets "live": when built-in budgets are tuned in the future, uncustomized configs automatically follow instead of being silently masked by config defaults (which would turn the built-in layer into dead code and swallow v2 per-profile budgets under a global blanket override).
    Known boundary: users who **explicitly set a field to its default value** will also follow future built-in changes; distinguishing the two requires tracking per-field explicit presence in the config layer, which v1 omits and defers to the `profiles` override section (Layer 3).
-3. **Provider config model options**. `context_window` maps to a tightening upper bound on `context_cap_bytes` (`tokens * bytes_per_token`, tightening only, never loosening; the derivation coefficient belongs to the built-in profile).
+3. **Provider config model options**. `context_window` maps to a tightening upper bound on both `context_cap_bytes` and `max_input_bytes` (`tokens * bytes_per_token`, tightening only, never loosening; `reserved_output_bytes` tightens proportionally from declared `max_tokens` or a bounded fraction of the derived cap so small-window models retain a valid positive input budget).
 
 An optional top-level `profiles` config section (overriding `ContextPolicy` / prompt slots by `(provider, model)` or `profile_id`, with `deny_unknown_fields`) belongs to v2, at which point field-presence semantics will replace Layer 2's "equals default" heuristic.
 

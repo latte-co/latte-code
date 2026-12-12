@@ -333,6 +333,22 @@ pub(crate) struct VerificationRecord {
     pub summary: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TurnBaselineState {
+    Uncaptured,
+    /// Current format: every regular file is identified by its content hash.
+    Captured,
+    /// Ambiguous mode 1: historical mixed identities or intermediate exact
+    /// content hashes. Large-file entries determine the compatible view.
+    LegacyContent,
+    Skipped,
+}
+
+/// Current durable baseline format. Mode 1 covered both the historical mixed
+/// hash format and an intermediate exact-content format; mode 3 was
+/// metadata-only, and negative values are explicitly skipped.
+pub(crate) const TURN_BASELINE_EXACT_CONTENT_MODE: i64 = 4;
+
 #[derive(Clone, Debug)]
 pub(crate) struct MaterializingPrepared {
     pub user_entry: TranscriptEntry,
@@ -994,6 +1010,17 @@ impl Storage {
             }
             tx.commit()?;
         }
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_file_snapshots(\
+             scope TEXT NOT NULL,\
+             path TEXT NOT NULL,\
+             hash TEXT NOT NULL,\
+             size INTEGER NOT NULL,\
+             modified_ns TEXT NOT NULL,\
+             updated_at_ms INTEGER NOT NULL,\
+             PRIMARY KEY(scope, path)\
+             );",
+        )?;
         let integrity: String =
             connection.pragma_query_value(None, "integrity_check", |row| row.get(0))?;
         if integrity != "ok" {
@@ -1409,7 +1436,7 @@ impl Storage {
         )?;
         if let Some(baseline) = baseline {
             tx.execute(
-                "INSERT INTO turn_baselines(turn_id,manifest_json,captured) VALUES(?1,?2,1)",
+                "INSERT INTO turn_baselines(turn_id,manifest_json,captured) VALUES(?1,?2,4)",
                 params![
                     state.turn_id.to_string(),
                     serde_json::to_string(baseline).map_err(invalid_json)?
@@ -1577,7 +1604,11 @@ impl Storage {
             params![
                 turn_id.to_string(),
                 serde_json::to_string(baseline).map_err(invalid_json)?,
-                i64::from(baseline_captured)
+                if baseline_captured {
+                    TURN_BASELINE_EXACT_CONTENT_MODE
+                } else {
+                    0
+                }
             ],
         )?;
         tx.execute(
@@ -2135,7 +2166,11 @@ impl Storage {
             params![
                 turn_id.to_string(),
                 serde_json::to_string(baseline).map_err(invalid_json)?,
-                i64::from(baseline_captured)
+                if baseline_captured {
+                    TURN_BASELINE_EXACT_CONTENT_MODE
+                } else {
+                    0
+                }
             ],
         )?;
         tx.execute(
@@ -2463,22 +2498,6 @@ impl Storage {
                 actual: current_mode,
             });
         }
-        if lifecycle != "ready"
-            || tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM session_active_turns WHERE session_id=?1)",
-                [session_id.to_string()],
-                |row| row.get::<_, bool>(0),
-            )?
-        {
-            return Err(StorageError::InvalidData(
-                "follow-up requires a ready session with no active child".into(),
-            ));
-        }
-        if latest.is_none() && fork_parent.is_none() {
-            return Err(StorageError::InvalidData(
-                "follow-up session has no completed child".into(),
-            ));
-        }
         let parent_state = latest
             .as_ref()
             .map(|parent| {
@@ -2491,16 +2510,46 @@ impl Storage {
                 .and_then(|state| serde_json::from_str::<TurnState>(&state).map_err(invalid_json))
             })
             .transpose()?;
+        let parent_is_continuable_failed = match (&latest, &parent_state) {
+            (Some(tid), Some(parent)) => is_continuable_failed_turn(&tx, tid, parent)?,
+            _ => false,
+        };
+        let lifecycle_accepts = matches!(lifecycle.as_str(), "ready" | "interrupted")
+            || (lifecycle == "failed" && parent_is_continuable_failed);
+        if !lifecycle_accepts
+            || tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_active_turns WHERE session_id=?1)",
+                [session_id.to_string()],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(StorageError::InvalidData(
+                "follow-up requires a ready session (or interrupted/cancelled/reconciled session) with no active child"
+                    .into(),
+            ));
+        }
+        if latest.is_none() && fork_parent.is_none() {
+            return Err(StorageError::InvalidData(
+                "follow-up session has no completed child".into(),
+            ));
+        }
         if parent_state.as_ref().is_some_and(|parent| {
-            parent.status != TurnStatus::Completed
-                && !(parent.status == TurnStatus::Failed
+            let can_follow = matches!(
+                parent.status,
+                TurnStatus::Completed | TurnStatus::Interrupted
+            ) || parent_is_continuable_failed
+                || (parent.status == TurnStatus::Failed
                     && parent.failure.as_ref().is_some_and(|failure| {
                         failure.retryability == Retryability::Retryable
-                            || failure.code == FailureCode::PermissionDenied
-                    }))
+                            || matches!(
+                                failure.code,
+                                FailureCode::PermissionDenied | FailureCode::Cancelled
+                            )
+                    }));
+            !can_follow
         }) {
             return Err(StorageError::InvalidData(
-                "follow-up parent must be completed, retryably failed, or permission-denied".into(),
+                "follow-up parent must be completed, interrupted, cancelled, reconciled, retryably failed, or permission-denied".into(),
             ));
         }
         let ordinal: u64 = from_i64(tx.query_row(
@@ -2533,7 +2582,11 @@ impl Storage {
             params![
                 turn_id.to_string(),
                 serde_json::to_string(baseline).map_err(invalid_json)?,
-                i64::from(baseline_captured)
+                if baseline_captured {
+                    TURN_BASELINE_EXACT_CONTENT_MODE
+                } else {
+                    0
+                }
             ],
         )?;
         tx.execute(
@@ -2706,11 +2759,25 @@ impl Storage {
         if !authoritative {
             return Err(StorageError::LeaseLost);
         }
-        let (revision, sequence, lifecycle, current_binding): (i64, i64, String, String) = tx
+        let (revision, sequence, lifecycle, current_binding, latest_turn): (
+            i64,
+            i64,
+            String,
+            String,
+            Option<String>,
+        ) = tx
             .query_row(
-                "SELECT revision,last_seq,lifecycle,binding_json FROM sessions WHERE session_id=?1",
+                "SELECT revision,last_seq,lifecycle,binding_json,latest_turn_id FROM sessions WHERE session_id=?1",
                 [session_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .optional()?
             .ok_or(StorageError::SessionNotFound(session_id))?;
@@ -2721,7 +2788,25 @@ impl Storage {
                 actual: revision,
             });
         }
-        if lifecycle != "ready"
+        let latest_continuable_failed = match latest_turn.as_ref() {
+            Some(tid) => {
+                let state = tx
+                    .query_row(
+                        "SELECT state_json FROM turns WHERE turn_id=?1",
+                        [tid],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(StorageError::from)
+                    .and_then(|raw| {
+                        serde_json::from_str::<TurnState>(&raw).map_err(invalid_json)
+                    })?;
+                is_continuable_failed_turn(&tx, tid, &state)?
+            }
+            None => false,
+        };
+        let lifecycle_accepts = matches!(lifecycle.as_str(), "ready" | "interrupted")
+            || (lifecycle == "failed" && latest_continuable_failed);
+        if !lifecycle_accepts
             || tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM session_active_turns WHERE session_id=?1)",
                 [session_id.to_string()],
@@ -2729,7 +2814,8 @@ impl Storage {
             )?
         {
             return Err(StorageError::InvalidData(
-                "model switching requires a ready session with no active child".into(),
+                "model switching requires a ready session (or interrupted/cancelled/reconciled session) with no active child"
+                    .into(),
             ));
         }
         let current_binding: SessionProviderBinding =
@@ -2813,6 +2899,95 @@ impl Storage {
     ) -> Result<SessionSnapshot, StorageError> {
         let conn = self.connection.lock().expect("storage mutex poisoned");
         current_session_snapshot(&conn, session_id, limit)
+    }
+
+    pub(crate) fn session_transcript_before_v2(
+        &self,
+        session_id: latte_core::SessionId,
+        before_sequence: Option<u64>,
+        limit: usize,
+    ) -> Result<TranscriptPage, StorageError> {
+        let conn = self.connection.lock().expect("storage mutex poisoned");
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id=?1 AND lifecycle <> 'materializing')",
+            [session_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StorageError::SessionNotFound(session_id));
+        }
+        let Some(before) = before_sequence else {
+            return session_transcript_tail(&conn, session_id, limit);
+        };
+        let bounded_limit = limit.clamp(1, SESSION_PROJECTION_TRANSCRIPT_LIMIT);
+        let mut newest_first = conn
+            .prepare(
+                "SELECT entry_json FROM conversation_outbox WHERE session_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3",
+            )?
+            .query_map(
+                params![
+                    session_id.to_string(),
+                    to_i64(before)?,
+                    i64::try_from(bounded_limit + 1)
+                        .map_err(|_| StorageError::InvalidData("page limit overflow".into()))?
+                ],
+                |row| row.get::<_, String>(0),
+            )?
+            .map(|row| {
+                row.map_err(StorageError::from)
+                    .and_then(|json| serde_json::from_str(&json).map_err(invalid_json))
+            })
+            .collect::<Result<Vec<TranscriptEntry>, StorageError>>()?;
+        let has_more = newest_first.len() > bounded_limit;
+        newest_first.truncate(bounded_limit);
+        newest_first.reverse();
+        let next_after = newest_first.last().map(|entry| entry.sequence);
+        Ok(TranscriptPage {
+            entries: newest_first,
+            next_after,
+            has_more,
+        })
+    }
+
+    pub(crate) fn save_file_snapshot(
+        &self,
+        scope: &str,
+        path: &str,
+        hash: &str,
+        size: u64,
+        modified_ns: u128,
+        now_ms: u64,
+    ) {
+        let Ok(size_i64) = to_i64(size) else {
+            return;
+        };
+        let Ok(now_i64) = to_i64(now_ms) else {
+            return;
+        };
+        let conn = self.connection.lock().expect("storage mutex poisoned");
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO session_file_snapshots(scope,path,hash,size,modified_ns,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![scope, path, hash, size_i64, modified_ns.to_string(), now_i64],
+        );
+    }
+
+    pub(crate) fn load_file_snapshot(
+        &self,
+        scope: &str,
+        path: &str,
+    ) -> Option<(String, u64, u128)> {
+        let conn = self.connection.lock().expect("storage mutex poisoned");
+        let (hash, size_raw, mod_raw): (String, i64, String) = conn
+            .query_row(
+                "SELECT hash,size,modified_ns FROM session_file_snapshots WHERE scope=?1 AND path=?2",
+                params![scope, path],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .ok()??;
+        let size = from_i64(size_raw).ok()?;
+        let modified_ns = mod_raw.parse::<u128>().ok()?;
+        Some((hash, size, modified_ns))
     }
 
     /// Snapshot whose transcript is the complete *projection window* rather
@@ -4381,7 +4556,7 @@ impl Storage {
     pub(crate) fn session_turn_mutation_summary(
         &self,
         turn_id: TurnId,
-    ) -> Result<(bool, Vec<crate::EffectAuthority>, bool), StorageError> {
+    ) -> Result<(TurnBaselineState, Vec<crate::EffectAuthority>, bool), StorageError> {
         let conn = self.connection.lock().expect("storage mutex poisoned");
         let (baseline_json, captured_raw): (String, i64) = conn
             .query_row(
@@ -4395,9 +4570,29 @@ impl Storage {
             })?;
         let baseline: std::collections::BTreeMap<String, String> =
             serde_json::from_str(&baseline_json).map_err(invalid_json)?;
-        let baseline_captured = captured_raw != 0 || !baseline.is_empty();
+        let baseline_state = if captured_raw < 0 || captured_raw == 3 {
+            // Mode 3 was the legacy size+mtime metadata baseline. It cannot
+            // prove the absence of timestamp-preserving content rewrites, so
+            // treat it as uncaptured for exact change enumeration.
+            TurnBaselineState::Skipped
+        } else if captured_raw == 1 {
+            // Mode 1 covers both historical `oversized:<len>:<mtime>`
+            // identities and intermediate exact-content hashes. The caller
+            // selects the compatible view using the fresh workspace manifests.
+            TurnBaselineState::LegacyContent
+        } else if captured_raw == TURN_BASELINE_EXACT_CONTENT_MODE
+            || (captured_raw == 0 && !baseline.is_empty())
+        {
+            TurnBaselineState::Captured
+        } else if captured_raw == 0 {
+            TurnBaselineState::Uncaptured
+        } else {
+            // Unknown future/partial formats must not be compared as if their
+            // entry encoding were compatible.
+            TurnBaselineState::Skipped
+        };
         let mut stmt = conn.prepare(
-            "SELECT e.effect_id, e.status, c.descriptor_json \
+            "SELECT e.effect_id, e.status, c.descriptor_json, e.post_evidence_json \
              FROM effects e \
              JOIN session_effect_canonical c ON c.effect_id=e.effect_id AND c.turn_id=e.turn_id \
              WHERE e.turn_id=?1 AND e.status IN ('started','observed_success','observed_failed','unknown') \
@@ -4408,12 +4603,13 @@ impl Storage {
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
             ))
         })?;
         let mut file_mutations = Vec::new();
         let mut mutating_process_ran = false;
         for row in rows {
-            let (effect_id_raw, status, descriptor_raw) = row?;
+            let (effect_id_raw, status, descriptor_raw, post_evidence) = row?;
             if latte_core::EffectId::new(effect_id_raw)
                 .is_ok_and(|effect_id| effect_id.is_verification())
             {
@@ -4428,12 +4624,23 @@ impl Storage {
                     file_mutations.push(authority);
                 }
                 "process" if !crate::process::is_readonly_process_input(&authority.input) => {
-                    mutating_process_ran = true;
+                    let certified_without_spawn = status == "observed_failed"
+                        && post_evidence.as_deref().is_some_and(|json| {
+                            serde_json::from_str::<serde_json::Value>(json)
+                                .ok()
+                                .and_then(|value| {
+                                    value.get("payload")?.get("not_spawned")?.as_bool()
+                                })
+                                .unwrap_or(false)
+                        });
+                    if !certified_without_spawn {
+                        mutating_process_ran = true;
+                    }
                 }
                 _ => {}
             }
         }
-        Ok((baseline_captured, file_mutations, mutating_process_ran))
+        Ok((baseline_state, file_mutations, mutating_process_ran))
     }
 
     pub(crate) fn is_turn_baseline_captured(&self, turn_id: TurnId) -> Result<bool, StorageError> {
@@ -4453,23 +4660,58 @@ impl Storage {
         turn_id: TurnId,
         manifest: &std::collections::BTreeMap<String, String>,
     ) -> Result<(), StorageError> {
+        self.store_lazy_turn_baseline_with_mode(turn_id, manifest, TURN_BASELINE_EXACT_CONTENT_MODE)
+    }
+
+    pub(crate) fn store_lazy_turn_baseline_with_mode(
+        &self,
+        turn_id: TurnId,
+        manifest: &std::collections::BTreeMap<String, String>,
+        captured_mode: i64,
+    ) -> Result<(), StorageError> {
         let encoded = serde_json::to_string(manifest).map_err(invalid_json)?;
         let conn = self.connection.lock().expect("storage mutex poisoned");
         conn.execute(
-            "UPDATE turn_baselines SET manifest_json=?1, captured=1 WHERE turn_id=?2 AND captured=0",
-            params![encoded, turn_id.to_string()],
+            "UPDATE turn_baselines SET manifest_json=?1, captured=?2 WHERE turn_id=?3 AND captured=0",
+            params![encoded, captured_mode, turn_id.to_string()],
         )?;
         Ok(())
     }
 
-    /// Computes the exact workspace paths changed since this linked child was
-    /// created.  The engine supplies the fresh manifest; the baseline never
-    /// leaves durable storage except as this checked display list.
-    pub(crate) fn session_changed_files(
+    #[cfg(test)]
+    pub(crate) fn mark_turn_baseline_skipped(&self, turn_id: TurnId) -> Result<(), StorageError> {
+        let conn = self.connection.lock().expect("storage mutex poisoned");
+        conn.execute(
+            "UPDATE turn_baselines SET captured=-1 WHERE turn_id=?1 AND captured=0",
+            [turn_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_effect_observation_state_for_test(
+        &self,
+        effect_id: &str,
+        status: &str,
+        post_evidence_json: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let conn = self.connection.lock().expect("storage mutex poisoned");
+        let updated = conn.execute(
+            "UPDATE effects SET status=?1, post_evidence_json=?2 WHERE effect_id=?3",
+            params![status, post_evidence_json, effect_id],
+        )?;
+        if updated != 1 {
+            return Err(StorageError::InvalidData(
+                "test effect did not exist".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn turn_baseline_manifest(
         &self,
         turn_id: TurnId,
-        current_manifest: &std::collections::BTreeMap<String, String>,
-    ) -> Result<Vec<String>, StorageError> {
+    ) -> Result<std::collections::BTreeMap<String, String>, StorageError> {
         let conn = self.connection.lock().expect("storage mutex poisoned");
         let baseline_json: String = conn
             .query_row(
@@ -4481,8 +4723,53 @@ impl Storage {
             .ok_or_else(|| {
                 StorageError::InvalidData("linked child has no engine-owned baseline".into())
             })?;
-        let baseline: std::collections::BTreeMap<String, String> =
-            serde_json::from_str(&baseline_json).map_err(invalid_json)?;
+        serde_json::from_str(&baseline_json).map_err(invalid_json)
+    }
+
+    /// Computes changed paths against a current manifest whose identity
+    /// algorithm matches the durable baseline mode.
+    pub(crate) fn session_changed_files(
+        &self,
+        turn_id: TurnId,
+        current_manifest: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Vec<String>, StorageError> {
+        let baseline = self.turn_baseline_manifest(turn_id)?;
+        Self::changed_manifest_paths(&baseline, current_manifest)
+    }
+
+    /// Mode 1 covers both the historical mixed-hash manifest and an
+    /// intermediate exact-content format. An unchanged oversized entry that
+    /// matches only the legacy identity proves the former; otherwise exact
+    /// comparison preserves same-size/timestamp rewrite detection for the
+    /// latter. If no such witness exists, every still-present path is already
+    /// exact, and genuinely changed paths are reported either way.
+    pub(crate) fn session_changed_files_for_mode1(
+        &self,
+        turn_id: TurnId,
+        exact_manifest: &std::collections::BTreeMap<String, String>,
+        legacy_manifest: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Vec<String>, StorageError> {
+        let baseline = self.turn_baseline_manifest(turn_id)?;
+        let legacy_format = baseline.iter().any(|(key, baseline_identity)| {
+            match (exact_manifest.get(key), legacy_manifest.get(key)) {
+                (Some(exact_identity), Some(legacy_identity)) => {
+                    exact_identity != legacy_identity && baseline_identity == legacy_identity
+                }
+                _ => false,
+            }
+        });
+        let current_manifest = if legacy_format {
+            legacy_manifest
+        } else {
+            exact_manifest
+        };
+        Self::changed_manifest_paths(&baseline, current_manifest)
+    }
+
+    fn changed_manifest_paths(
+        baseline: &std::collections::BTreeMap<String, String>,
+        current_manifest: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Vec<String>, StorageError> {
         let mut changed = std::collections::BTreeSet::new();
         for key in baseline.keys().chain(current_manifest.keys()) {
             if baseline.get(key) != current_manifest.get(key) {
@@ -7494,6 +7781,31 @@ fn session_snapshot(
         },
         focus,
     })
+}
+
+fn is_continuable_failed_turn(
+    tx: &rusqlite::Transaction<'_>,
+    turn_id: &str,
+    state: &TurnState,
+) -> Result<bool, StorageError> {
+    if state.status != TurnStatus::Failed {
+        return Ok(false);
+    }
+    if state.failure.as_ref().is_some_and(|failure| {
+        failure.code == FailureCode::Cancelled
+            || (failure.code == FailureCode::RuntimeFailed
+                && failure
+                    .message
+                    .ends_with("acknowledged failed; turn aborted"))
+    }) {
+        return Ok(true);
+    }
+    tx.query_row(
+        r#"SELECT EXISTS(SELECT 1 FROM effects WHERE turn_id=?1 AND post_evidence_json='{"reconciliation":"acknowledged_failed"}')"#,
+        [turn_id],
+        |row| row.get::<_, bool>(0),
+    )
+    .map_err(StorageError::from)
 }
 
 fn current_session_snapshot(
@@ -12954,6 +13266,63 @@ mod tests {
         let allowed = commit_linked(&store, &ids, &ask_lease, &ask, ask_turn, CommitSessionTurnUpdate::ResolvePermission { source_key: "ask:allow".into(), request_id: "ask-matrix".into(), allow: true, rebound_operation_digest: None }, 34).snapshot;
         store.connection.lock().unwrap().execute("UPDATE pending_permissions SET turn_revision=999 WHERE effect_id='ask-matrix'", []).unwrap(); assert!(start_ask(&allowed, "ask:stale").unwrap_err().to_string().contains("stale, mismatched, or consumed"));
         store.connection.lock().unwrap().execute("DELETE FROM pending_permissions WHERE effect_id='ask-matrix'", []).unwrap(); assert!(start_ask(&allowed, "ask:missing-auth").unwrap_err().to_string().contains("no durable allow authorization")); { let conn = store.connection.lock().unwrap(); conn.execute("UPDATE effects SET status='unknown' WHERE effect_id='ask-matrix'", []).unwrap(); conn.execute("DELETE FROM session_active_turns WHERE session_id=?1", [ask_session.to_string()]).unwrap(); conn.execute("UPDATE sessions SET lifecycle='reconciliation_required',latest_turn_id=?1 WHERE session_id=?2", params![ask_turn.to_string(), ask_session.to_string()]).unwrap(); } assert!(store.commit_session_turn_update(&SessionCommitRequest { session_id: ask_session, turn_id: ask_turn, expected_session_revision: allowed.session_revision, expected_turn_revision: allowed.turns[0].turn_revision, command_id: latte_core::SessionCommandId::from_uuid(ids.next_uuid_v7()), request_id: None, effect_id: None, update: CommitSessionTurnUpdate::ReconcileUnknownEffect { source_key: "ask:invalid-recovered".into(), effect_id: "ask-matrix".parse().unwrap(), effect_stage_marker_json: "{}".into() } }, &ask_lease, 36).unwrap_err().to_string().contains("requires an interrupted child"));
+    }
+
+    #[test]
+    fn baseline_modes_select_expected_comparison_semantics() {
+        let store = Storage::memory().unwrap();
+        let ids = SystemIdSource::default();
+        let session_id = latte_core::SessionId::from_uuid(ids.next_uuid_v7());
+        let turn_id = TurnId::from_uuid(ids.next_uuid_v7());
+        store
+            .create_session_v2(
+                session_id,
+                turn_id,
+                &session_binding(),
+                "/workspace",
+                "baseline modes",
+                &std::collections::BTreeMap::new(),
+                1,
+            )
+            .unwrap();
+
+        let cases = [
+            (0, TurnBaselineState::Uncaptured),
+            (-1, TurnBaselineState::Skipped),
+            (1, TurnBaselineState::LegacyContent),
+            (3, TurnBaselineState::Skipped),
+            (
+                TURN_BASELINE_EXACT_CONTENT_MODE,
+                TurnBaselineState::Captured,
+            ),
+            (2, TurnBaselineState::Skipped),
+        ];
+        for (mode, expected) in cases {
+            store
+                .connection
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE turn_baselines SET manifest_json='{}', captured=?1 WHERE turn_id=?2",
+                    params![mode, turn_id.to_string()],
+                )
+                .unwrap();
+            let (state, _, _) = store.session_turn_mutation_summary(turn_id).unwrap();
+            assert_eq!(state, expected, "captured mode {mode}");
+        }
+
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turn_baselines SET manifest_json='{}', captured=0 WHERE turn_id=?1",
+                [turn_id.to_string()],
+            )
+            .unwrap();
+        store.mark_turn_baseline_skipped(turn_id).unwrap();
+        let (state, _, _) = store.session_turn_mutation_summary(turn_id).unwrap();
+        assert_eq!(state, TurnBaselineState::Skipped);
     }
 
     #[test]

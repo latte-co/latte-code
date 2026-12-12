@@ -745,11 +745,6 @@ impl EngineHandle {
         )
         .await
         {
-            Ok(output) if output.termination == ProcessTermination::Cancelled => {
-                Err(SessionEffectExecutionError::Uncertain(
-                    "process cancelled after its external outcome may have happened".into(),
-                ))
-            }
             Ok(output) => {
                 let succeeded = output.command_succeeded();
                 let result = serde_json::to_string(&output).unwrap_or_else(|_| "{}".into());
@@ -760,10 +755,15 @@ impl EngineHandle {
                     "termination": output.termination,
                 });
                 if !succeeded {
-                    payload["error"] = serde_json::Value::String(format!(
-                        "process exited with {:?} ({:?})",
-                        output.exit_code, output.termination
-                    ));
+                    let reason = if output.termination == ProcessTermination::Cancelled {
+                        "process cancelled".to_owned()
+                    } else {
+                        format!(
+                            "process exited with {:?} ({:?})",
+                            output.exit_code, output.termination
+                        )
+                    };
+                    payload["error"] = serde_json::Value::String(reason);
                 }
                 Ok(SessionEffectObservedValue {
                     result,
@@ -1882,6 +1882,7 @@ async fn drain(
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)]
 async fn supervise(
     i: &ProcessInvocation<'_>,
     cwd: &std::path::Path,
@@ -1940,6 +1941,7 @@ async fn supervise(
         ]);
     }
     command.envs(i.env);
+    command.kill_on_drop(true);
     command.as_std_mut().process_group(0);
     let mut child = command
         .spawn()
@@ -1947,6 +1949,7 @@ async fn supervise(
     let pid = child
         .id()
         .ok_or_else(|| ProcessError::Supervision("missing child pid".into()))?;
+    let mut group_guard = ProcessGroupDropGuard::new(pid);
     let stdout = child
         .stdout
         .take()
@@ -1965,6 +1968,7 @@ async fn supervise(
         ()=cancel.cancelled()=>{termination=ProcessTermination::Cancelled;terminate_and_reap(pid,&mut child,i.grace_ms,probe_override).await?},
         ()=&mut deadline=>{termination=ProcessTermination::TimedOut;terminate_and_reap(pid,&mut child,i.grace_ms,probe_override).await?}
     };
+    group_guard.disarm();
     let join_bound = Duration::from_millis(i.grace_ms.saturating_add(2_000));
     let (stdout, stdout_truncated) = timeout(join_bound, out_task)
         .await
@@ -1985,6 +1989,35 @@ async fn supervise(
         termination,
     })
 }
+#[cfg(unix)]
+struct ProcessGroupDropGuard {
+    pid: u32,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl ProcessGroupDropGuard {
+    const fn new(pid: u32) -> Self {
+        Self { pid, armed: true }
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupDropGuard {
+    fn drop(&mut self) {
+        use nix::sys::signal::{Signal, killpg};
+        if self.armed
+            && let Ok(pgid) = group_pid(self.pid)
+        {
+            let _ = killpg(pgid, Signal::SIGKILL);
+        }
+    }
+}
+
 #[cfg(unix)]
 fn group_pid(pid: u32) -> Result<nix::unistd::Pid, ProcessError> {
     Ok(nix::unistd::Pid::from_raw(i32::try_from(pid).map_err(
@@ -3174,6 +3207,41 @@ mod tests {
         assert_eq!(parsed.exit_code, Some(7));
         assert!(!parsed.stdout.is_empty(), "PATH should be inherited");
 
+        // Pre-spawn cancellation returns Certified; live mid-run cancellation returns ObservedValue(success = false, "process cancelled").
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+        let cancelled_proc = EffectAuthority {
+            effect_id: "cancelled-proc".parse().unwrap(),
+            tool_call_id: "call-cancelled-proc".into(),
+            name: "process".into(),
+            input: serde_json::json!({"argv":["/bin/sleep","5"]}),
+            attempt: 1,
+        };
+        assert!(matches!(
+            engine
+                .execute_started_session_process(&cancelled_proc, 0, &lease, &pre_cancel)
+                .await,
+            Err(SessionEffectExecutionError::Certified(_))
+        ));
+
+        let live_cancel = CancellationToken::new();
+        let live_cancel_trigger = live_cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            live_cancel_trigger.cancel();
+        });
+        let obs_cancel = engine
+            .execute_started_session_process(&cancelled_proc, 0, &lease, &live_cancel)
+            .await
+            .unwrap();
+        assert!(!obs_cancel.success);
+        assert_eq!(
+            obs_cancel.payload.as_ref().unwrap()["error"],
+            "process cancelled"
+        );
+        let parsed_cancel: ProcessOutput = serde_json::from_str(&obs_cancel.result).unwrap();
+        assert_eq!(parsed_cancel.termination, ProcessTermination::Cancelled);
+
         // Readonly classifier helper.
         assert!(is_readonly_process_input(
             &serde_json::json!({"argv":["pwd"]})
@@ -3870,5 +3938,26 @@ mod tests {
         let (pinned_bytes, _) =
             read_bounded_open_git_file(pinned_reader, 8, None, 16, "index").unwrap();
         assert_eq!(pinned_bytes, b"v1-exact");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_group_drop_guard_kills_orphaned_group_when_armed() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30 & wait"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert_eq!(group_probe(pid, None).unwrap(), GroupProbe::Present);
+        {
+            let _guard = ProcessGroupDropGuard::new(pid);
+        }
+        let _ = child.wait();
+        assert!(
+            await_group_absent(pid, 2_000, None).await.unwrap(),
+            "orphaned process group did not exit within 2s after SIGKILL"
+        );
     }
 }

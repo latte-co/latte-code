@@ -46,7 +46,9 @@ fn chunked_stream_resize_follow_up_and_input_complete_one_durable_session() {
     pty.resize(18, 68);
     assert!(pty.wait_for_growth(before_resize, INSTRUMENTED_WAIT));
     assert!(
-        pty.wait_for_output(b"Completed", INSTRUMENTED_WAIT),
+        pty.wait_for_screen(INSTRUMENTED_WAIT, |screen| {
+            screen.contains("Ready for follow-up")
+        }),
         "stream completion was not rendered after resize: {}",
         String::from_utf8_lossy(&pty.output())
     );
@@ -55,7 +57,7 @@ fn chunked_stream_resize_follow_up_and_input_complete_one_durable_session() {
     assert!(
         pty.wait_for_screen(INSTRUMENTED_WAIT, |screen| {
             screen.size() == (36, 108)
-                && screen.contains("Overview")
+                && screen.contains("Changes")
                 && screen.contains("Ready for follow-up")
         }),
         "expanded 36x108 viewport did not redraw:\n{}",
@@ -211,7 +213,9 @@ fn edit_observed_failure_reaches_provider_then_verifies_without_mutation() {
     pty.write(CTRL_A);
     assert!(provider.wait_for_calls(2, Duration::from_secs(5)));
     assert!(
-        pty.wait_for_output(b"Completed", Duration::from_secs(5)),
+        pty.wait_for_screen(Duration::from_secs(5), |screen| {
+            screen.contains("Ready for follow-up")
+        }),
         "observed failure recovery was not rendered: {}",
         String::from_utf8_lossy(&pty.output())
     );

@@ -12,7 +12,7 @@
 //!    builtin budget only where it differs from the config-layer default
 //!    (`layer_budget`); untouched fields keep following the builtin;
 //! 3. the model's declared `context_window`, which can only *tighten* the
-//!    repository-context cap.
+//!    repository-context cap and input budget.
 //!
 //! Resolution is fail-closed: an unknown provider type with no matching
 //! built-in profile is an error, never a silent fallback. Profiles carry no
@@ -263,6 +263,7 @@ impl ProfileCatalog {
                 prompts: builtin.prompts,
                 tools: builtin.tools,
             },
+            declared_context_window: None,
         })
     }
 
@@ -283,13 +284,30 @@ impl ProfileCatalog {
         // tighten the repository-context cap.
         let mut context = layer_budget(&builtin.context, &self.base);
         // A declared context window may only tighten the repository-context
-        // cap; a larger window never widens the configured budget.
-        if let Some(window) = self.registry.as_ref().and_then(|registry| {
+        // cap and input budget; a larger window never widens configured caps.
+        let declared_context_window = self.registry.as_ref().and_then(|registry| {
             registry.model_context_window(&binding.provider_name, &binding.model)
-        }) {
-            let derived_cap =
-                (window as usize).saturating_mul(context.token_estimate.bytes_per_token);
+        });
+        if let Some(window) = declared_context_window {
+            let bpt = context.token_estimate.bytes_per_token;
+            let derived_cap = (window as usize).saturating_mul(bpt);
             context.context_cap_bytes = context.context_cap_bytes.min(derived_cap);
+            // Tighten the hard input byte budget only when the declared window
+            // is large enough (>= 1,024 tokens / 4,096 bytes) to accommodate
+            // the built-in system prompt header plus a user prompt; smaller
+            // synthetic windows (e.g. `context_window: 1` fixtures) still
+            // tighten `context_cap_bytes` without making the base prompt head unsendable.
+            if derived_cap >= 4_096 && derived_cap < context.max_input_bytes {
+                context.max_input_bytes = derived_cap;
+                let model_max_tokens = self.registry.as_ref().and_then(|registry| {
+                    registry.model_max_tokens(&binding.provider_name, &binding.model)
+                });
+                let max_safe_reserve = (derived_cap / 5).max(1).min(derived_cap - 1);
+                let desired_reserve = model_max_tokens
+                    .map_or(max_safe_reserve, |mt| (mt as usize).saturating_mul(bpt))
+                    .min(max_safe_reserve);
+                context.reserved_output_bytes = context.reserved_output_bytes.min(desired_reserve);
+            }
         }
         let tools = self
             .registry
@@ -313,6 +331,7 @@ impl ProfileCatalog {
                 prompts,
                 tools,
             },
+            declared_context_window,
         })
     }
 }
@@ -321,6 +340,7 @@ impl ProfileCatalog {
 #[derive(Clone, Debug)]
 pub struct ResolvedProfile {
     profile: HarnessProfile,
+    declared_context_window: Option<u32>,
 }
 
 impl ResolvedProfile {
@@ -328,6 +348,12 @@ impl ResolvedProfile {
     #[must_use]
     pub fn profile(&self) -> &HarnessProfile {
         &self.profile
+    }
+
+    /// The model's explicitly declared context window (in tokens), if any.
+    #[must_use]
+    pub const fn declared_context_window(&self) -> Option<u32> {
+        self.declared_context_window
     }
 
     /// The loop-facing history policy projected from the profile.
@@ -477,19 +503,36 @@ mod tests {
     #[test]
     fn declared_context_window_only_tightens_the_context_cap() {
         let registry = registry(
-            "{version:1,default_model:'main/small',providers:{main:{type:'openai-chat',models:{small:{options:{context_window:1024}},large:{options:{context_window:1000000}}},endpoint:'https://x',api_key:{source:'env',name:'K'}}}}",
+            "{version:1,default_model:'main/small',providers:{main:{type:'openai-chat',models:{small:{options:{context_window:1024}},mid:{options:{context_window:128000,max_tokens:16384}},large:{options:{context_window:1000000}}},endpoint:'https://x',api_key:{source:'env',name:'K'}}}}",
         );
         let catalog = catalog(ContextPolicy::default(), registry);
         let small = catalog
             .resolve(&binding("openai-chat", "small"))
             .expect("resolves");
-        // 1024 tokens * 4 bytes/token = 4096 < 64 KiB default: tightened.
+        // 1024 tokens * 4 bytes/token = 4096 < 128 KiB default: tightened,
+        // and input/output budget tightens proportionally without violating validation.
         assert_eq!(small.history_policy().context_cap_bytes, 4096);
+        assert_eq!(small.history_policy().max_input_bytes, 4096);
+        assert_eq!(small.history_policy().reserved_output_bytes, 819);
+        assert_eq!(small.declared_context_window(), Some(1024));
+
+        let mid = catalog
+            .resolve(&binding("openai-chat", "mid"))
+            .expect("resolves");
+        assert_eq!(mid.declared_context_window(), Some(128_000));
+        assert_eq!(mid.history_policy().max_input_bytes, 128_000 * 4);
+        assert_eq!(mid.history_policy().reserved_output_bytes, 16_384 * 4);
+        assert_eq!(
+            mid.profile().context.request_budget_bytes(),
+            (128_000 - 16_384) * 4
+        );
+
         let large = catalog
             .resolve(&binding("openai-chat", "large"))
             .expect("resolves");
-        // 1_000_000 tokens * 4 > 128 KiB default: cap stays, never widens.
+        // 1_000_000 tokens * 4 > 1.5 MiB default: caps stay, never widen.
         assert_eq!(large.history_policy().context_cap_bytes, 128 * 1024);
+        assert_eq!(large.history_policy().max_input_bytes, 1536 * 1024);
     }
 
     #[test]

@@ -6,52 +6,11 @@
 //! here.
 
 use ratatui::{
-    Frame,
-    layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Paragraph},
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-
-/// Unified Latte Dark palette tokens shared between Latte Code and Latte Lens.
-pub mod palette {
-    use ratatui::style::Color;
-
-    // Surfaces
-    pub const CANVAS: Color = Color::Rgb(0x18, 0x18, 0x18);
-    pub const PANE: Color = Color::Rgb(0x14, 0x14, 0x14);
-    pub const WELL: Color = Color::Rgb(0x12, 0x12, 0x12);
-    pub const COMPOSER: Color = Color::Rgb(0x20, 0x20, 0x20);
-    pub const USER_CARD: Color = Color::Rgb(0x24, 0x24, 0x24);
-    pub const HOVER: Color = Color::Rgb(0x2a, 0x2a, 0x2a);
-
-    // Borders & dividers
-    pub const HAIRLINE: Color = Color::Rgb(0x29, 0x29, 0x29);
-    pub const BORDER: Color = Color::Rgb(0x36, 0x36, 0x36);
-    pub const OAT_FOCUS: Color = Color::Rgb(0xc8, 0xa8, 0x82);
-
-    // Ink hierarchy
-    pub const TEXT: Color = Color::Rgb(0xec, 0xec, 0xec);
-    pub const TEXT_SOFT: Color = Color::Rgb(0xb4, 0xb4, 0xb4);
-    pub const MUTED: Color = Color::Rgb(0x7e, 0x7e, 0x7e);
-    pub const FAINT: Color = Color::Rgb(0x5c, 0x5c, 0x5c);
-
-    // Semantic accents (aligned with latte-lens::theme::LATTE_DARK)
-    pub const LATTE: Color = Color::Rgb(0xd0, 0x9a, 0x69);
-    pub const LATTE_BRIGHT: Color = Color::Rgb(0xe2, 0xb8, 0x8f);
-    pub const SUCCESS: Color = Color::Rgb(0x86, 0xb8, 0x6f);
-    pub const WARNING: Color = Color::Rgb(0xd7, 0xba, 0x7d);
-    pub const DANGER: Color = Color::Rgb(0xd7, 0x6d, 0x77);
-    pub const INFO: Color = Color::Rgb(0x7f, 0xb7, 0xd7);
-    pub const LAVENDER: Color = Color::Rgb(0xc7, 0x92, 0xea);
-
-    // Subtle diff surface washes
-    pub const DIFF_ADD_BG: Color = Color::Rgb(0x18, 0x26, 0x19);
-    pub const DIFF_DEL_BG: Color = Color::Rgb(0x29, 0x19, 0x1b);
-    pub const DIFF_HUNK_BG: Color = Color::Rgb(0x19, 0x21, 0x28);
-}
 
 /// Semantic syntax highlight category projected from `latte-lens`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,24 +26,6 @@ pub enum ViewerHighlightKind {
     Operator,
     Heading,
     Accent,
-}
-
-impl ViewerHighlightKind {
-    /// Maps a semantic highlight kind to its Latte Dark foreground color.
-    #[must_use]
-    pub const fn color(self) -> Color {
-        match self {
-            Self::Plain => palette::TEXT,
-            Self::Keyword => palette::LAVENDER,
-            Self::String => palette::SUCCESS,
-            Self::Comment => palette::MUTED,
-            Self::Number => palette::LATTE,
-            Self::Function => palette::INFO,
-            Self::Type => palette::WARNING,
-            Self::Operator => palette::TEXT_SOFT,
-            Self::Heading | Self::Accent => palette::LATTE_BRIGHT,
-        }
-    }
 }
 
 /// Byte-range highlight span within one preview source line.
@@ -119,16 +60,6 @@ impl ViewerGitStatus {
             Self::Conflicted => "!",
         }
     }
-
-    /// Semantic Latte Dark color for this status badge.
-    #[must_use]
-    pub const fn color(self) -> Color {
-        match self {
-            Self::Added | Self::Untracked => palette::SUCCESS,
-            Self::Modified | Self::Renamed => palette::WARNING,
-            Self::Deleted | Self::Conflicted => palette::DANGER,
-        }
-    }
 }
 
 /// One node in the bounded workspace file tree.
@@ -143,7 +74,7 @@ pub struct ViewerTreeEntry {
 }
 
 /// Read-only syntax-highlighted preview for a single relative workspace file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ViewerFilePreview {
     pub path: String,
     pub lines: Vec<String>,
@@ -151,6 +82,12 @@ pub struct ViewerFilePreview {
     pub truncated: bool,
     pub show_line_numbers: bool,
     pub unsupported_reason: Option<String>,
+    /// Exact raw UTF-8 file text when `!truncated && unsupported_reason.is_none()`,
+    /// used to distinguish byte-identical overwrites from trailing-newline or CRLF changes.
+    pub raw_text: Option<String>,
+    /// Exact lowercase hexadecimal SHA-256 digest of `raw_text` bytes from the same
+    /// bounded regular-file read when `!truncated && unsupported_reason.is_none()`.
+    pub raw_sha256: Option<String>,
 }
 
 /// Line-count statistics projected from `latte-lens` (`git diff --numstat`).
@@ -163,6 +100,7 @@ pub struct ViewerDiffStat {
 
 impl ViewerDiffStat {
     /// Formats a compact right-aligned badge (` bin`, ` +a -d`, or empty).
+    #[cfg(test)]
     #[must_use]
     pub fn format_badge(self) -> String {
         if self.binary {
@@ -595,354 +533,16 @@ pub fn horizontal_slice(line: &str, h_scroll: usize, width: usize) -> String {
     out
 }
 
-/// Builds syntax-highlighted Ratatui spans for a display-column window of one
-/// source line.
-#[must_use]
-pub fn highlighted_line_spans(
-    line: &str,
-    highlights: &[ViewerHighlightSpan],
-    h_scroll: usize,
-    width: usize,
-    bg: Color,
-) -> Vec<Span<'static>> {
-    if width == 0 || line.is_empty() {
-        return Vec::new();
-    }
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut col = 0usize;
-    let end_col = h_scroll.saturating_add(width);
-    let mut current_text = String::new();
-    let mut current_kind = ViewerHighlightKind::Plain;
-
-    for (byte_idx, grapheme) in line.grapheme_indices(true) {
-        let expanded = if grapheme == "\t" { "    " } else { grapheme };
-        let g_width = UnicodeWidthStr::width(expanded).max(usize::from(expanded == " "));
-        let next_col = col.saturating_add(g_width);
-        if next_col <= h_scroll {
-            col = next_col;
-            continue;
-        }
-        if col >= end_col {
-            break;
-        }
-        let kind = highlights
-            .iter()
-            .find(|span| byte_idx >= span.start && byte_idx < span.end)
-            .map_or(ViewerHighlightKind::Plain, |span| span.kind);
-
-        let piece = if col < h_scroll {
-            let pad = next_col.saturating_sub(h_scroll).min(end_col - h_scroll);
-            " ".repeat(pad)
-        } else if next_col <= end_col {
-            expanded.to_string()
-        } else {
-            break;
-        };
-
-        if !current_text.is_empty() && kind != current_kind {
-            spans.push(Span::styled(
-                std::mem::take(&mut current_text),
-                Style::default().fg(current_kind.color()).bg(bg),
-            ));
-        }
-        current_kind = kind;
-        current_text.push_str(&piece);
-        col = next_col;
-    }
-
-    if !current_text.is_empty() {
-        spans.push(Span::styled(
-            current_text,
-            Style::default().fg(current_kind.color()).bg(bg),
-        ));
-    }
-    spans
-}
-
-/// Descriptor for one tab in [`render_tab_bar`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TabItem<'a> {
-    pub label: &'a str,
-    pub badge: Option<usize>,
-    pub active: bool,
-}
-
-/// Screen rectangles produced by [`render_tab_bar`] for mouse hit-testing.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TabBarHitboxes {
-    pub tabs: Vec<Rect>,
-    pub close_button: Option<Rect>,
-}
-
-/// Renders a quiet single-row tab bar with optional right-aligned `×` close
-/// trigger, returning exact hitboxes for mouse interaction.
-pub fn render_tab_bar(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    tabs: &[TabItem<'_>],
-    show_close: bool,
-    bg: Color,
-) -> TabBarHitboxes {
-    let mut hitboxes = TabBarHitboxes::default();
-    if area.width == 0 || area.height == 0 {
-        return hitboxes;
-    }
-    let bar_area = Rect::new(area.x, area.y, area.width, 1);
-    frame.render_widget(Block::default().style(Style::default().bg(bg)), bar_area);
-
-    let close_cols: u16 = if show_close && area.width >= 6 { 3 } else { 0 };
-    let usable_right = area.right().saturating_sub(close_cols);
-    let total_wide: usize = tabs
-        .iter()
-        .map(|tab| {
-            let badge_w = tab
-                .badge
-                .filter(|&c| c > 0)
-                .map_or(0, |c| 1 + c.to_string().len());
-            UnicodeWidthStr::width(tab.label) + badge_w + 3
-        })
-        .sum();
-    let compact = total_wide + 1 > usize::from(usable_right.saturating_sub(area.x));
-    let mut x = area.x.saturating_add(1);
-    let mut spans = vec![Span::styled(" ", Style::default().bg(bg))];
-
-    for tab in tabs {
-        let label = match (tab.badge, compact) {
-            (Some(count), true) if count > 0 => format!(" {}{count}", tab.label),
-            (Some(count), false) if count > 0 => format!(" {} {count} ", tab.label),
-            (_, true | false) => format!(" {} ", tab.label),
-        };
-        let label_cols = u16::try_from(UnicodeWidthStr::width(label.as_str())).unwrap_or(u16::MAX);
-        if x.saturating_add(label_cols) > usable_right {
-            break;
-        }
-        let style = if tab.active {
-            Style::default()
-                .fg(palette::TEXT)
-                .bg(palette::HOVER)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(palette::MUTED).bg(bg)
-        };
-        spans.push(Span::styled(label, style));
-        hitboxes.tabs.push(Rect::new(x, area.y, label_cols, 1));
-        x = x.saturating_add(label_cols);
-        if !compact && x < usable_right {
-            spans.push(Span::styled(" ", Style::default().bg(bg)));
-            x = x.saturating_add(1);
+fn strip_ascii_prefix<'a>(text: &'a str, prefixes: &[&str]) -> &'a str {
+    for &prefix in prefixes {
+        if let Some(head) = text.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+            && let Some(rest) = text.get(prefix.len()..)
+        {
+            return rest.trim();
         }
     }
-
-    let tabs_width = usable_right.saturating_sub(area.x);
-    if tabs_width > 0 {
-        frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
-            Rect::new(area.x, area.y, tabs_width, 1),
-        );
-    }
-
-    if close_cols > 0 {
-        let close_rect = Rect::new(usable_right, area.y, close_cols, 1);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                " × ",
-                Style::default().fg(palette::MUTED).bg(bg),
-            )))
-            .style(Style::default().bg(bg)),
-            close_rect,
-        );
-        hitboxes.close_button = Some(close_rect);
-    }
-
-    hitboxes
-}
-
-/// Renders a recessed `#121212` syntax-highlighted source preview well with
-/// line numbers and horizontal scroll support.
-pub fn render_code_well(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    preview: &ViewerFilePreview,
-    v_scroll: u16,
-    h_scroll: u16,
-) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    frame.render_widget(
-        Block::default().style(Style::default().bg(palette::WELL)),
-        area,
-    );
-
-    if let Some(reason) = &preview.unsupported_reason {
-        let line = Line::from(Span::styled(
-            format!(" {reason}"),
-            Style::default().fg(palette::MUTED).bg(palette::WELL),
-        ));
-        frame.render_widget(
-            Paragraph::new(vec![line]).style(Style::default().bg(palette::WELL)),
-            area,
-        );
-        return;
-    }
-
-    if preview.lines.is_empty() {
-        let line = Line::from(Span::styled(
-            " (empty file)",
-            Style::default().fg(palette::MUTED).bg(palette::WELL),
-        ));
-        frame.render_widget(
-            Paragraph::new(vec![line]).style(Style::default().bg(palette::WELL)),
-            area,
-        );
-        return;
-    }
-
-    let total_lines = preview.lines.len();
-    let num_digits = total_lines.to_string().len().max(2);
-    let gutter_cols = if preview.show_line_numbers {
-        num_digits.saturating_add(3)
-    } else {
-        1
-    };
-    let code_cols = usize::from(area.width).saturating_sub(gutter_cols);
-    let visible_rows = usize::from(area.height);
-    let start_line = usize::from(v_scroll).min(total_lines.saturating_sub(1));
-    let h_offset = usize::from(h_scroll);
-
-    let mut rendered = Vec::with_capacity(visible_rows);
-    for idx in start_line..total_lines.min(start_line.saturating_add(visible_rows)) {
-        let mut spans = Vec::new();
-        if preview.show_line_numbers {
-            spans.push(Span::styled(
-                format!(" {:>width$}  ", idx + 1, width = num_digits),
-                Style::default().fg(palette::FAINT).bg(palette::WELL),
-            ));
-        } else {
-            spans.push(Span::styled(" ", Style::default().bg(palette::WELL)));
-        }
-        let line_highlights = preview.highlights.get(idx).map_or(&[][..], Vec::as_slice);
-        spans.extend(highlighted_line_spans(
-            &preview.lines[idx],
-            line_highlights,
-            h_offset,
-            code_cols,
-            palette::WELL,
-        ));
-        rendered.push(Line::from(spans));
-    }
-
-    if preview.truncated && rendered.len() < visible_rows {
-        rendered.push(Line::from(Span::styled(
-            " … preview truncated (bounded by Latte Lens safety limit)",
-            Style::default().fg(palette::MUTED).bg(palette::WELL),
-        )));
-    }
-
-    frame.render_widget(
-        Paragraph::new(rendered).style(Style::default().bg(palette::WELL)),
-        area,
-    );
-}
-
-/// Renders a recessed `#121212` annotated unified diff well with dual old/new
-/// line numbers and `▎` left accents strictly on `+`/`-` diff lines.
-pub fn render_diff_well(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    diff: &ViewerFileDiff,
-    v_scroll: u16,
-    h_scroll: u16,
-) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    frame.render_widget(
-        Block::default().style(Style::default().bg(palette::WELL)),
-        area,
-    );
-
-    if diff.lines.is_empty() {
-        let line = Line::from(Span::styled(
-            " No uncommitted changes for this file.",
-            Style::default().fg(palette::MUTED).bg(palette::WELL),
-        ));
-        frame.render_widget(
-            Paragraph::new(vec![line]).style(Style::default().bg(palette::WELL)),
-            area,
-        );
-        return;
-    }
-
-    let max_num = diff
-        .lines
-        .iter()
-        .filter_map(|line| line.old_line.max(line.new_line))
-        .max()
-        .unwrap_or(0);
-    let num_digits = if max_num == 0 {
-        0
-    } else {
-        max_num.to_string().len().max(2)
-    };
-    let show_dual_numbers = num_digits > 0 && usize::from(area.width) >= num_digits * 2 + 12;
-    let gutter_cols = if show_dual_numbers {
-        num_digits * 2 + 4
-    } else {
-        2
-    };
-    let code_cols = usize::from(area.width).saturating_sub(gutter_cols);
-    let visible_rows = usize::from(area.height);
-    let total_lines = diff.lines.len();
-    let start_line = usize::from(v_scroll).min(total_lines.saturating_sub(1));
-    let h_offset = usize::from(h_scroll);
-
-    let mut rendered = Vec::with_capacity(visible_rows);
-    for line in &diff.lines[start_line..total_lines.min(start_line.saturating_add(visible_rows))] {
-        let (bar, bar_fg, fg, bg) = match line.kind {
-            ViewerDiffLineKind::Added => {
-                ("▎", palette::SUCCESS, palette::TEXT, palette::DIFF_ADD_BG)
-            }
-            ViewerDiffLineKind::Removed => (
-                "▎",
-                palette::DANGER,
-                palette::TEXT_SOFT,
-                palette::DIFF_DEL_BG,
-            ),
-            ViewerDiffLineKind::Hunk => (" ", palette::INFO, palette::INFO, palette::DIFF_HUNK_BG),
-            ViewerDiffLineKind::Metadata => (" ", palette::MUTED, palette::MUTED, palette::WELL),
-            ViewerDiffLineKind::Context => (" ", palette::FAINT, palette::TEXT_SOFT, palette::WELL),
-        };
-
-        let mut spans = vec![Span::styled(bar, Style::default().fg(bar_fg).bg(bg))];
-        if show_dual_numbers {
-            let old_s = line
-                .old_line
-                .map_or_else(|| " ".repeat(num_digits), |n| format!("{n:>num_digits$}"));
-            let new_s = line
-                .new_line
-                .map_or_else(|| " ".repeat(num_digits), |n| format!("{n:>num_digits$}"));
-            spans.push(Span::styled(
-                format!("{old_s} {new_s} "),
-                Style::default().fg(palette::FAINT).bg(bg),
-            ));
-        } else {
-            spans.push(Span::styled(" ", Style::default().bg(bg)));
-        }
-
-        let sliced = horizontal_slice(&line.text, h_offset, code_cols);
-        let pad = code_cols.saturating_sub(UnicodeWidthStr::width(sliced.as_str()));
-        spans.push(Span::styled(
-            format!("{sliced}{}", " ".repeat(pad)),
-            Style::default().fg(fg).bg(bg),
-        ));
-        rendered.push(Line::from(spans));
-    }
-
-    frame.render_widget(
-        Paragraph::new(rendered).style(Style::default().bg(palette::WELL)),
-        area,
-    );
+    text
 }
 
 /// Cleans raw internal tool names and verbose invocation summaries into calm,
@@ -952,19 +552,17 @@ pub fn clean_tool_label_and_summary(name: &str, summary: &str) -> (String, Strin
     let normalized = summary.split_whitespace().collect::<Vec<_>>().join(" ");
     match name {
         "process" | "Bash" | "bash" => {
-            let trimmed = normalized
-                .strip_prefix("Run shell command:")
-                .or_else(|| normalized.strip_prefix("Run command:"))
-                .map_or(normalized.as_str(), str::trim);
+            let trimmed = strip_ascii_prefix(
+                &normalized,
+                &["Run shell command:", "Run command:", "Run argv:", "Bash "],
+            );
             let trimmed = trimmed
                 .strip_suffix("(cwd: .)")
                 .map_or(trimmed, str::trim_end);
             ("Bash".into(), trimmed.to_owned())
         }
         "read_file" | "Read" => {
-            let trimmed = normalized
-                .strip_prefix("Read ")
-                .map_or(normalized.as_str(), str::trim);
+            let trimmed = strip_ascii_prefix(&normalized, &["Read file ", "Read "]);
             ("Read".into(), trimmed.to_owned())
         }
         "read_project_manifest" => {
@@ -978,11 +576,61 @@ pub fn clean_tool_label_and_summary(name: &str, summary: &str) -> (String, Strin
             };
             ("Read manifest".into(), clean)
         }
-        "edit_file" | "Edit" => ("Edit".into(), normalized),
-        "write_file" | "Write" => ("Write".into(), normalized),
-        "list_directory" | "List" => ("List".into(), normalized),
-        "search" | "search_files" | "grep" | "Grep" => ("Search".into(), normalized),
-        other => (other.to_owned(), normalized),
+        "edit_file" | "Edit" => {
+            let trimmed = strip_ascii_prefix(&normalized, &["Edit file ", "Edit "]);
+            ("Edit".into(), trimmed.to_owned())
+        }
+        "write_file" | "Write" => {
+            let trimmed = strip_ascii_prefix(&normalized, &["Write file ", "Write "]);
+            ("Write".into(), trimmed.to_owned())
+        }
+        "list_directory" | "List" => {
+            let trimmed = strip_ascii_prefix(&normalized, &["List directory ", "List "]);
+            ("List".into(), trimmed.to_owned())
+        }
+        "search" | "search_files" | "grep" | "Grep" | "Glob" | "glob" => {
+            let trimmed = strip_ascii_prefix(
+                &normalized,
+                &[
+                    "Search workspace:",
+                    "Search workspace ",
+                    "Search files ",
+                    "Search ",
+                    "Grep ",
+                    "Glob ",
+                ],
+            );
+            let label = if name.eq_ignore_ascii_case("glob") {
+                "Glob"
+            } else {
+                "Search"
+            };
+            (label.into(), trimmed.to_owned())
+        }
+        "git_diff" => {
+            let clean = if normalized.is_empty()
+                || normalized == "git_diff"
+                || normalized.ends_with("invocation")
+            {
+                "working tree".into()
+            } else {
+                strip_ascii_prefix(&normalized, &["Run git_diff ", "git_diff "]).to_owned()
+            };
+            ("Git diff".into(), clean)
+        }
+        other => {
+            let trimmed = if !other.is_empty()
+                && let Some(head) = normalized.get(..other.len())
+                && head.eq_ignore_ascii_case(other)
+                && let Some(rest) = normalized.get(other.len()..)
+                && (rest.starts_with(' ') || rest.starts_with(':'))
+            {
+                rest.trim_start_matches([' ', ':']).trim()
+            } else {
+                normalized.as_str()
+            };
+            (other.to_owned(), trimmed.to_owned())
+        }
     }
 }
 
@@ -1060,9 +708,20 @@ pub fn summarize_tool_cluster(names: &[&str]) -> String {
 ///
 /// Streaming-safe: unclosed code fences or incomplete inline markers degrade
 /// gracefully without dropping content.
+#[cfg(test)]
+#[must_use]
+fn render_markdown_lines(text: &str, width: u16) -> Vec<Line<'static>> {
+    render_markdown_lines_themed(text, width, &crate::theme::Theme::default())
+}
+
+/// Theme-aware assistant Markdown prose renderer (`DESIGN.md` §2.5).
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub fn render_markdown_lines(text: &str, width: u16) -> Vec<Line<'static>> {
+pub fn render_markdown_lines_themed(
+    text: &str,
+    width: u16,
+    theme: &crate::theme::Theme,
+) -> Vec<Line<'static>> {
     let total_width = usize::from(width.max(4));
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut in_code_block = false;
@@ -1076,7 +735,7 @@ pub fn render_markdown_lines(text: &str, width: u16) -> Vec<Line<'static>> {
         let trimmed = raw_line.trim();
         if let Some(fence_rest) = trimmed.strip_prefix("```") {
             if in_code_block {
-                flush_code_card(&mut out, &code_lang, &code_lines, total_width);
+                flush_code_card(&mut out, &code_lang, &code_lines, total_width, theme);
                 code_lines.clear();
                 code_lang.clear();
                 in_code_block = false;
@@ -1101,7 +760,7 @@ pub fn render_markdown_lines(text: &str, width: u16) -> Vec<Line<'static>> {
             continue;
         }
         if let Some((table_rows, consumed)) = parse_markdown_table(&raw_lines[idx..]) {
-            flush_markdown_table(&mut out, &table_rows, total_width);
+            flush_markdown_table(&mut out, &table_rows, total_width, theme);
             idx += consumed;
             continue;
         }
@@ -1111,7 +770,7 @@ pub fn render_markdown_lines(text: &str, width: u16) -> Vec<Line<'static>> {
             }
             out.push(Line::from(Span::styled(
                 "─".repeat(total_width.saturating_sub(1).max(4)),
-                Style::default().fg(palette::HAIRLINE),
+                theme.faint_on(theme.plane.canvas),
             )));
             out.push(Line::from(""));
             idx += 1;
@@ -1123,11 +782,13 @@ pub fn render_markdown_lines(text: &str, width: u16) -> Vec<Line<'static>> {
             }
             let base = if level == 1 {
                 Style::default()
-                    .fg(palette::TEXT)
-                    .add_modifier(Modifier::BOLD)
+                    .fg(theme.syntax.heading)
+                    .bg(theme.plane.canvas)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
             } else {
                 Style::default()
-                    .fg(palette::LATTE_BRIGHT)
+                    .fg(theme.syntax.heading)
+                    .bg(theme.plane.canvas)
                     .add_modifier(Modifier::BOLD)
             };
             push_wrapped_inline(
@@ -1135,9 +796,10 @@ pub fn render_markdown_lines(text: &str, width: u16) -> Vec<Line<'static>> {
                 heading,
                 "",
                 "",
-                Style::default(),
+                Style::default().bg(theme.plane.canvas),
                 base,
                 total_width.saturating_sub(1).max(4),
+                theme,
             );
             idx += 1;
             continue;
@@ -1146,17 +808,18 @@ pub fn render_markdown_lines(text: &str, width: u16) -> Vec<Line<'static>> {
             .strip_prefix("> ")
             .or_else(|| trimmed.strip_prefix('>'))
         {
-            let base = Style::default()
-                .fg(palette::TEXT_SOFT)
+            let base = theme
+                .secondary_on(theme.plane.canvas)
                 .add_modifier(Modifier::ITALIC);
             push_wrapped_inline(
                 &mut out,
                 quote.trim_start(),
                 "  ",
                 "  ",
-                Style::default(),
+                Style::default().bg(theme.plane.canvas),
                 base,
                 total_width.saturating_sub(1).max(4),
+                theme,
             );
             idx += 1;
             continue;
@@ -1169,9 +832,10 @@ pub fn render_markdown_lines(text: &str, width: u16) -> Vec<Line<'static>> {
                 body,
                 &first_prefix,
                 &cont_prefix,
-                Style::default().fg(palette::LATTE),
-                Style::default().fg(palette::TEXT),
+                theme.muted_on(theme.plane.canvas),
+                theme.primary_on(theme.plane.canvas, false),
                 total_width.saturating_sub(1).max(4),
+                theme,
             );
             idx += 1;
             continue;
@@ -1181,15 +845,16 @@ pub fn render_markdown_lines(text: &str, width: u16) -> Vec<Line<'static>> {
             raw_line,
             "",
             "",
-            Style::default(),
-            Style::default().fg(palette::TEXT),
+            Style::default().bg(theme.plane.canvas),
+            theme.primary_on(theme.plane.canvas, false),
             total_width.saturating_sub(1).max(4),
+            theme,
         );
         idx += 1;
     }
 
     if in_code_block {
-        flush_code_card(&mut out, &code_lang, &code_lines, total_width);
+        flush_code_card(&mut out, &code_lang, &code_lines, total_width, theme);
     }
     while line_is_blank(out.last()) {
         out.pop();
@@ -1244,38 +909,47 @@ fn flush_code_card(
     lang: &str,
     code_lines: &[String],
     total_width: usize,
+    theme: &crate::theme::Theme,
 ) {
     if !out.is_empty() && !line_is_blank(out.last()) {
         out.push(Line::from(""));
     }
-    let inner = total_width.saturating_sub(4).max(4);
-    let header_bg = palette::PANE;
+    let card_w = total_width.saturating_sub(1).max(6);
+    let inner = card_w.saturating_sub(4).max(2);
+    let well_bg = theme.plane.recessed;
+    let border_style = Style::default().fg(theme.ink.border).bg(well_bg);
     let label = if lang.is_empty() { "code" } else { lang };
-    let clipped_label = horizontal_slice(label, 0, inner);
-    let header_pad =
-        " ".repeat(inner.saturating_sub(UnicodeWidthStr::width(clipped_label.as_str())));
-    out.push(Line::from(vec![
-        Span::styled("  ", Style::default().bg(header_bg)),
-        Span::styled(
-            clipped_label,
-            Style::default().fg(palette::MUTED).bg(header_bg),
-        ),
-        Span::styled(format!("{header_pad}  "), Style::default().bg(header_bg)),
-    ]));
-    if code_lines.is_empty() {
+    let clipped_label = horizontal_slice(label, 0, inner.saturating_sub(2).max(1));
+    let lbl_w = UnicodeWidthStr::width(clipped_label.as_str());
+    if card_w >= lbl_w + 6 {
+        let trail_rules = "─".repeat(card_w - lbl_w - 5);
+        out.push(Line::from(vec![
+            Span::styled("╭─ ", border_style),
+            Span::styled(clipped_label, theme.muted_on(well_bg)),
+            Span::styled(format!(" {trail_rules}╮"), border_style),
+        ]));
+    } else {
         out.push(Line::from(Span::styled(
-            " ".repeat(total_width),
-            Style::default().bg(palette::WELL),
+            format!("╭{}╮", "─".repeat(card_w.saturating_sub(2))),
+            border_style,
         )));
+    }
+
+    if code_lines.is_empty() {
+        out.push(Line::from(vec![
+            Span::styled("│ ", border_style),
+            Span::styled(" ".repeat(inner), Style::default().bg(well_bg)),
+            Span::styled(" │", border_style),
+        ]));
     } else {
         let wrap_w = u16::try_from(inner).unwrap_or(u16::MAX);
         for raw in code_lines {
             let expanded = raw.replace('\t', "    ");
             let trimmed = expanded.trim_start();
-            let fg = if trimmed.starts_with('#') || trimmed.starts_with("//") {
-                palette::MUTED
+            let row_style = if trimmed.starts_with('#') || trimmed.starts_with("//") {
+                theme.muted_on(well_bg)
             } else {
-                palette::TEXT_SOFT
+                theme.primary_on(well_bg, false)
             };
             let indent_len = expanded.len().saturating_sub(trimmed.len());
             let indent = &expanded[..indent_len];
@@ -1283,7 +957,7 @@ fn flush_code_card(
             let rows = if trimmed.is_empty() {
                 vec![String::new()]
             } else if UnicodeWidthStr::width(expanded.as_str()) <= inner {
-                vec![expanded.clone()]
+                vec![expanded]
             } else if indent_w.saturating_add(4) < inner {
                 let body_w = u16::try_from(inner.saturating_sub(indent_w)).unwrap_or(u16::MAX);
                 word_wrap(trimmed, body_w)
@@ -1294,18 +968,21 @@ fn flush_code_card(
                 word_wrap(&expanded, wrap_w)
             };
             for row in rows {
-                let pad = " ".repeat(inner.saturating_sub(UnicodeWidthStr::width(row.as_str())));
+                let clipped = horizontal_slice(&row, 0, inner);
+                let pad =
+                    " ".repeat(inner.saturating_sub(UnicodeWidthStr::width(clipped.as_str())));
                 out.push(Line::from(vec![
-                    Span::styled("  ", Style::default().bg(palette::WELL)),
-                    Span::styled(row, Style::default().fg(fg).bg(palette::WELL)),
-                    Span::styled(format!("{pad}  "), Style::default().bg(palette::WELL)),
+                    Span::styled("│ ", border_style),
+                    Span::styled(clipped, row_style),
+                    Span::styled(pad, Style::default().bg(well_bg)),
+                    Span::styled(" │", border_style),
                 ]));
             }
         }
     }
     out.push(Line::from(Span::styled(
-        " ".repeat(total_width),
-        Style::default().bg(palette::WELL),
+        format!("╰{}╯", "─".repeat(card_w.saturating_sub(2))),
+        border_style,
     )));
     out.push(Line::from(""));
 }
@@ -1373,12 +1050,18 @@ fn parse_inline_segments(text: &str) -> Vec<(String, InlineKind)> {
     out
 }
 
-fn inline_style(kind: InlineKind, base: Style) -> Style {
+fn inline_style(kind: InlineKind, base: Style, theme: &crate::theme::Theme) -> Style {
     match kind {
         InlineKind::Plain => base,
-        InlineKind::Bold => base.fg(palette::TEXT).add_modifier(Modifier::BOLD),
-        InlineKind::Italic => base.fg(palette::TEXT_SOFT).add_modifier(Modifier::ITALIC),
-        InlineKind::Code => Style::default().fg(palette::INFO),
+        InlineKind::Bold => base.fg(theme.ink.primary).add_modifier(Modifier::BOLD),
+        InlineKind::Italic => base.fg(theme.ink.secondary).add_modifier(Modifier::ITALIC),
+        InlineKind::Code => {
+            let mut style = base.fg(theme.syntax.inline_code);
+            if theme.color_mode == crate::theme::ColorMode::None {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            style
+        }
     }
 }
 
@@ -1441,59 +1124,109 @@ fn plain_inline_width(cell: &str) -> usize {
         .sum()
 }
 
-fn render_inline_cell_spans(
+fn clip_styled_spans_with_ellipsis(
+    spans: &[Span<'static>],
+    col_width: usize,
+    base: Style,
+    theme: &crate::theme::Theme,
+) -> Vec<Span<'static>> {
+    let limit = col_width.saturating_sub(1);
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for sp in spans {
+        if used >= limit {
+            break;
+        }
+        let avail = limit - used;
+        let clipped = horizontal_slice(sp.content.as_ref(), 0, avail);
+        let w = UnicodeWidthStr::width(clipped.as_str());
+        if w > 0 {
+            out.push(Span::styled(clipped, sp.style));
+            used += w;
+        }
+    }
+    if col_width >= 1 {
+        out.push(Span::styled("…", theme.muted_on(theme.plane.canvas)));
+        used += 1;
+    }
+    if col_width > used {
+        out.push(Span::styled(" ".repeat(col_width - used), base));
+    }
+    out
+}
+
+fn wrap_inline_cell_lines(
     cell: &str,
     col_width: usize,
     base: Style,
     center: bool,
-) -> Vec<Span<'static>> {
-    let mut out = Vec::new();
-    let mut used = 0usize;
-    let truncated = plain_inline_width(cell) > col_width && col_width >= 2;
-    let content_limit = if truncated {
-        col_width.saturating_sub(1)
-    } else {
-        col_width
-    };
-    for (seg_text, kind) in parse_inline_segments(cell) {
-        if used >= content_limit {
-            break;
-        }
-        let style = inline_style(kind, base);
-        let avail = content_limit.saturating_sub(used);
-        let clipped = horizontal_slice(&seg_text, 0, avail);
-        let w = UnicodeWidthStr::width(clipped.as_str());
-        if w > 0 {
-            out.push(Span::styled(clipped, style));
-            used = used.saturating_add(w);
-        }
+    max_lines: usize,
+    theme: &crate::theme::Theme,
+) -> Vec<Vec<Span<'static>>> {
+    let col_width = col_width.max(1);
+    let max_lines = max_lines.max(1);
+    let mut wrapped: Vec<Line<'static>> = Vec::new();
+    if !cell.is_empty() {
+        push_wrapped_inline(
+            &mut wrapped,
+            cell,
+            "",
+            "",
+            Style::default().bg(theme.plane.canvas),
+            base,
+            col_width,
+            theme,
+        );
     }
-    if truncated {
-        out.push(Span::styled("…", Style::default().fg(palette::MUTED)));
-        used = used.saturating_add(1);
+    if wrapped.is_empty() {
+        return vec![vec![Span::styled(" ".repeat(col_width), base)]];
     }
-    let pad = col_width.saturating_sub(used);
-    if center && pad > 0 {
-        let left_pad = pad / 2;
-        let right_pad = pad - left_pad;
-        let mut centered = Vec::with_capacity(out.len() + 2);
-        if left_pad > 0 {
-            centered.push(Span::styled(" ".repeat(left_pad), base));
-        }
-        centered.extend(out);
-        if right_pad > 0 {
-            centered.push(Span::styled(" ".repeat(right_pad), base));
-        }
-        centered
-    } else {
-        if pad > 0 {
-            out.push(Span::styled(" ".repeat(pad), base));
-        }
-        out
-    }
+    let overflowed = wrapped.len() > max_lines;
+    wrapped.truncate(max_lines);
+    let last_idx = wrapped.len() - 1;
+    wrapped
+        .into_iter()
+        .enumerate()
+        .map(|(idx, line)| {
+            if overflowed && idx == last_idx && col_width >= 2 {
+                return clip_styled_spans_with_ellipsis(&line.spans, col_width, base, theme);
+            }
+            let used: usize = line
+                .spans
+                .iter()
+                .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+                .sum();
+            let pad = col_width.saturating_sub(used);
+            if center && pad > 0 {
+                let left_pad = pad / 2;
+                let right_pad = pad - left_pad;
+                let mut centered = Vec::with_capacity(line.spans.len() + 2);
+                if left_pad > 0 {
+                    centered.push(Span::styled(" ".repeat(left_pad), base));
+                }
+                centered.extend(line.spans);
+                if right_pad > 0 {
+                    centered.push(Span::styled(" ".repeat(right_pad), base));
+                }
+                centered
+            } else {
+                let mut row_spans = line.spans;
+                if pad > 0 {
+                    row_spans.push(Span::styled(" ".repeat(pad), base));
+                }
+                row_spans
+            }
+        })
+        .collect()
 }
 
-fn table_border_line(widths: &[usize], left: &str, mid: &str, right: &str) -> Line<'static> {
+fn table_border_line(
+    widths: &[usize],
+    left: &str,
+    mid: &str,
+    right: &str,
+    border_style: Style,
+) -> Line<'static> {
     let mut s = String::from(left);
     for (i, &w) in widths.iter().enumerate() {
         if i > 0 {
@@ -1502,10 +1235,15 @@ fn table_border_line(widths: &[usize], left: &str, mid: &str, right: &str) -> Li
         s.push_str(&"─".repeat(w + 2));
     }
     s.push_str(right);
-    Line::from(Span::styled(s, Style::default().fg(palette::BORDER)))
+    Line::from(Span::styled(s, border_style))
 }
 
-fn flush_markdown_table(out: &mut Vec<Line<'static>>, rows: &[Vec<String>], total_width: usize) {
+fn flush_markdown_table(
+    out: &mut Vec<Line<'static>>,
+    rows: &[Vec<String>],
+    total_width: usize,
+    theme: &crate::theme::Theme,
+) {
     if rows.is_empty() {
         return;
     }
@@ -1532,34 +1270,49 @@ fn flush_markdown_table(out: &mut Vec<Line<'static>>, rows: &[Vec<String>], tota
         widths[widest_idx] -= 1;
     }
 
-    let border_style = Style::default().fg(palette::BORDER);
-    out.push(table_border_line(&widths, "╭", "┬", "╮"));
+    let border_style = Style::default().fg(theme.ink.border).bg(theme.plane.canvas);
+    out.push(table_border_line(&widths, "╭", "┬", "╮", border_style));
     for (row_idx, row) in rows.iter().enumerate() {
         let is_header = row_idx == 0;
         let base = if is_header {
-            Style::default()
-                .fg(palette::TEXT)
-                .add_modifier(Modifier::BOLD)
+            theme.primary_on(theme.plane.canvas, true)
         } else {
-            Style::default().fg(palette::TEXT_SOFT)
+            theme.primary_on(theme.plane.canvas, false)
         };
-        let mut spans = vec![Span::styled("│", border_style)];
-        for (col_idx, &w) in widths.iter().enumerate() {
-            let cell = row.get(col_idx).map_or("", String::as_str);
-            spans.push(Span::styled(" ", base));
-            spans.extend(render_inline_cell_spans(cell, w, base, is_header));
-            spans.push(Span::styled(" ", base));
-            spans.push(Span::styled("│", border_style));
+        let max_cell_lines = if is_header { 1 } else { 3 };
+        let cell_blocks: Vec<Vec<Vec<Span<'static>>>> = widths
+            .iter()
+            .enumerate()
+            .map(|(col_idx, &w)| {
+                let cell = row.get(col_idx).map_or("", String::as_str);
+                wrap_inline_cell_lines(cell, w, base, is_header, max_cell_lines, theme)
+            })
+            .collect();
+        let row_height = cell_blocks.iter().map(Vec::len).max().unwrap_or(1);
+
+        for sub_idx in 0..row_height {
+            let mut spans = vec![Span::styled("│", border_style)];
+            for (col_idx, &w) in widths.iter().enumerate() {
+                spans.push(Span::styled(" ", base));
+                if let Some(sub_spans) = cell_blocks[col_idx].get(sub_idx) {
+                    spans.extend(sub_spans.iter().cloned());
+                } else {
+                    spans.push(Span::styled(" ".repeat(w), base));
+                }
+                spans.push(Span::styled(" ", base));
+                spans.push(Span::styled("│", border_style));
+            }
+            out.push(Line::from(spans));
         }
-        out.push(Line::from(spans));
-        if row_idx + 1 < rows.len() {
-            out.push(table_border_line(&widths, "├", "┼", "┤"));
+        if is_header && rows.len() > 1 {
+            out.push(table_border_line(&widths, "├", "┼", "┤", border_style));
         }
     }
-    out.push(table_border_line(&widths, "╰", "┴", "╯"));
+    out.push(table_border_line(&widths, "╰", "┴", "╯", border_style));
     out.push(Line::from(""));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_wrapped_inline(
     out: &mut Vec<Line<'static>>,
     text: &str,
@@ -1568,6 +1321,7 @@ fn push_wrapped_inline(
     prefix_style: Style,
     base_style: Style,
     max_width: usize,
+    theme: &crate::theme::Theme,
 ) {
     let segments = parse_inline_segments(text);
     let mut current_spans: Vec<Span<'static>> = Vec::new();
@@ -1586,7 +1340,7 @@ fn push_wrapped_inline(
     start_line(&mut current_spans, &mut current_width, true);
 
     for (seg_text, kind) in segments {
-        let style = inline_style(kind, base_style);
+        let style = inline_style(kind, base_style, theme);
         for token in split_wrap_tokens(&seg_text) {
             let token_width = UnicodeWidthStr::width(token);
             let is_space = token.chars().all(char::is_whitespace);
@@ -1643,21 +1397,6 @@ fn push_styled_span(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::{Terminal, backend::TestBackend};
-
-    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
-        let buf = terminal.backend().buffer();
-        let area = buf.area;
-        let mut lines = Vec::new();
-        for y in area.top()..area.bottom() {
-            let mut row = String::new();
-            for x in area.left()..area.right() {
-                row.push_str(buf[(x, y)].symbol());
-            }
-            lines.push(row.trim_end().to_string());
-        }
-        lines.join("\n")
-    }
 
     #[test]
     fn word_wrap_preserves_word_boundaries_and_handles_cjk_and_long_tokens() {
@@ -1675,35 +1414,11 @@ mod tests {
     }
 
     #[test]
-    fn horizontal_slice_and_highlights_handle_tabs_scroll_and_cjk() {
+    fn horizontal_slice_handles_tabs_scroll_and_cjk() {
         assert_eq!(horizontal_slice("abcdef", 2, 3), "cde");
         assert_eq!(horizontal_slice("\tx", 2, 4), "  x");
         assert_eq!(horizontal_slice("中a", 1, 2), " a");
         assert_eq!(horizontal_slice("abc", 0, 0), "");
-
-        let spans = highlighted_line_spans(
-            "fn main()",
-            &[
-                ViewerHighlightSpan {
-                    start: 0,
-                    end: 2,
-                    kind: ViewerHighlightKind::Keyword,
-                },
-                ViewerHighlightSpan {
-                    start: 3,
-                    end: 7,
-                    kind: ViewerHighlightKind::Function,
-                },
-            ],
-            0,
-            20,
-            palette::WELL,
-        );
-        assert_eq!(spans.len(), 4);
-        assert_eq!(spans[0].content.as_ref(), "fn");
-        assert_eq!(spans[0].style.fg, Some(palette::LAVENDER));
-        assert_eq!(spans[2].content.as_ref(), "main");
-        assert_eq!(spans[2].style.fg, Some(palette::INFO));
     }
 
     #[test]
@@ -1838,6 +1553,8 @@ mod tests {
                 truncated: false,
                 show_line_numbers: true,
                 unsupported_reason: None,
+                raw_text: None,
+                raw_sha256: None,
             },
         }));
         assert!(proj.active_preview.is_none());
@@ -1850,6 +1567,8 @@ mod tests {
                 truncated: false,
                 show_line_numbers: true,
                 unsupported_reason: None,
+                raw_text: None,
+                raw_sha256: None,
             },
         }));
         assert_eq!(
@@ -1932,6 +1651,10 @@ mod tests {
             ("Bash".into(), "find crates -name \"Cargo.toml\"".into())
         );
         assert_eq!(
+            clean_tool_label_and_summary("process", "Run argv: /bin/cat .live_gate.fifo"),
+            ("Bash".into(), "/bin/cat .live_gate.fifo".into())
+        );
+        assert_eq!(
             clean_tool_label_and_summary(
                 "read_project_manifest",
                 "Run read_project_manifest invocation"
@@ -1944,19 +1667,39 @@ mod tests {
         );
         assert_eq!(
             clean_tool_label_and_summary("edit_file", "Edit src/lib.rs"),
-            ("Edit".into(), "Edit src/lib.rs".into())
+            ("Edit".into(), "src/lib.rs".into())
         );
         assert_eq!(
             clean_tool_label_and_summary("write_file", "Write a.rs"),
-            ("Write".into(), "Write a.rs".into())
+            ("Write".into(), "a.rs".into())
+        );
+        assert_eq!(
+            clean_tool_label_and_summary("list_directory", "List ."),
+            ("List".into(), ".".into())
         );
         assert_eq!(
             clean_tool_label_and_summary("list_directory", "src"),
             ("List".into(), "src".into())
         );
         assert_eq!(
-            clean_tool_label_and_summary("search", "needle"),
+            clean_tool_label_and_summary("search", "Search needle"),
             ("Search".into(), "needle".into())
+        );
+        assert_eq!(
+            clean_tool_label_and_summary("Glob", "Glob **/*.rs"),
+            ("Glob".into(), "**/*.rs".into())
+        );
+        assert_eq!(
+            clean_tool_label_and_summary("git_diff", "Run git_diff invocation"),
+            ("Git diff".into(), "working tree".into())
+        );
+        assert_eq!(
+            clean_tool_label_and_summary("git_diff", "git_diff crates/latte-tui"),
+            ("Git diff".into(), "crates/latte-tui".into())
+        );
+        assert_eq!(
+            clean_tool_label_and_summary("custom_tool", "custom_tool: target"),
+            ("custom_tool".into(), "target".into())
         );
         assert_eq!(
             clean_tool_label_and_summary("custom_tool", "hi\nthere"),
@@ -2072,130 +1815,7 @@ cargo run -p latte-code -- tui\n\
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
-    fn render_tab_bar_code_well_and_diff_well_produce_expected_output() {
-        let mut term = Terminal::new(TestBackend::new(48, 6)).unwrap();
-        let mut hitboxes = TabBarHitboxes::default();
-        term.draw(|f| {
-            let area = f.area();
-            hitboxes = render_tab_bar(
-                f,
-                Rect::new(area.x, area.y, area.width, 1),
-                &[
-                    TabItem {
-                        label: "Overview",
-                        badge: None,
-                        active: false,
-                    },
-                    TabItem {
-                        label: "Files",
-                        badge: None,
-                        active: true,
-                    },
-                    TabItem {
-                        label: "Diff",
-                        badge: Some(2),
-                        active: false,
-                    },
-                ],
-                true,
-                palette::PANE,
-            );
-            let preview = ViewerFilePreview {
-                path: "src/lib.rs".into(),
-                lines: vec![
-                    "pub fn ok() -> bool {".into(),
-                    "    true".into(),
-                    "}".into(),
-                ],
-                highlights: vec![vec![ViewerHighlightSpan {
-                    start: 0,
-                    end: 3,
-                    kind: ViewerHighlightKind::Keyword,
-                }]],
-                truncated: true,
-                show_line_numbers: true,
-                unsupported_reason: None,
-            };
-            render_code_well(
-                f,
-                Rect::new(area.x, area.y + 1, area.width, 5),
-                &preview,
-                0,
-                0,
-            );
-        })
-        .unwrap();
-        assert_eq!(hitboxes.tabs.len(), 3);
-        assert!(hitboxes.close_button.is_some());
-        let text = buffer_text(&term);
-        assert!(text.contains("Overview"));
-        assert!(text.contains("Files"));
-        assert!(text.contains("Diff 2"));
-        assert!(text.contains("×"));
-        assert!(text.contains("pub fn ok() -> bool {"));
-        assert!(text.contains("truncated"));
-
-        // Diff well rendering with dual line numbers and vertical accents on +/- only.
-        let mut diff_term = Terminal::new(TestBackend::new(48, 5)).unwrap();
-        let diff = ViewerFileDiff {
-            path: "src/lib.rs".into(),
-            status: Some(ViewerGitStatus::Modified),
-            lines: vec![
-                ViewerDiffLine {
-                    text: "@@ -1,2 +1,2 @@".into(),
-                    kind: ViewerDiffLineKind::Hunk,
-                    old_line: None,
-                    new_line: None,
-                },
-                ViewerDiffLine {
-                    text: "-old_call();".into(),
-                    kind: ViewerDiffLineKind::Removed,
-                    old_line: Some(1),
-                    new_line: None,
-                },
-                ViewerDiffLine {
-                    text: "+new_call();".into(),
-                    kind: ViewerDiffLineKind::Added,
-                    old_line: None,
-                    new_line: Some(1),
-                },
-                ViewerDiffLine {
-                    text: " unchanged();".into(),
-                    kind: ViewerDiffLineKind::Context,
-                    old_line: Some(2),
-                    new_line: Some(2),
-                },
-            ],
-            added: 1,
-            deleted: 1,
-        };
-        diff_term
-            .draw(|f| render_diff_well(f, f.area(), &diff, 0, 0))
-            .unwrap();
-        let diff_text = buffer_text(&diff_term);
-        assert!(diff_text.contains("@@ -1,2 +1,2 @@"));
-        assert!(diff_text.contains("▎ 1    -old_call();"));
-        assert!(diff_text.contains("▎    1 +new_call();"));
-        assert!(diff_text.contains("  2  2  unchanged();"));
-    }
-
-    #[test]
-    fn highlight_and_git_status_metadata_cover_all_variants() {
-        for kind in [
-            ViewerHighlightKind::Plain,
-            ViewerHighlightKind::Keyword,
-            ViewerHighlightKind::String,
-            ViewerHighlightKind::Comment,
-            ViewerHighlightKind::Number,
-            ViewerHighlightKind::Function,
-            ViewerHighlightKind::Type,
-            ViewerHighlightKind::Operator,
-            ViewerHighlightKind::Heading,
-            ViewerHighlightKind::Accent,
-        ] {
-            let _ = kind.color();
-        }
+    fn git_status_badges_cover_all_variants() {
         for status in [
             ViewerGitStatus::Added,
             ViewerGitStatus::Modified,
@@ -2205,7 +1825,6 @@ cargo run -p latte-code -- tui\n\
             ViewerGitStatus::Conflicted,
         ] {
             assert_eq!(status.badge().len(), 1);
-            let _ = status.color();
         }
     }
 
@@ -2308,104 +1927,5 @@ cargo run -p latte-code -- tui\n\
             ]),
             "Edited 2 files · ran 2 commands · read 3 files · 2 searches · 2 tool steps"
         );
-
-        // Code well & diff well & tab bar boundary rendering (zero area, empty, unsupported, meta, h_scroll).
-        let mut term = Terminal::new(TestBackend::new(24, 6)).unwrap();
-        let unsupported = ViewerFilePreview {
-            path: "bin.dat".into(),
-            lines: Vec::new(),
-            highlights: Vec::new(),
-            truncated: false,
-            show_line_numbers: false,
-            unsupported_reason: Some("binary preview unavailable".into()),
-        };
-        let empty_preview = ViewerFilePreview {
-            path: "empty.txt".into(),
-            lines: Vec::new(),
-            highlights: Vec::new(),
-            truncated: false,
-            show_line_numbers: false,
-            unsupported_reason: None,
-        };
-        let plain_preview = ViewerFilePreview {
-            path: "plain.txt".into(),
-            lines: vec!["\tabcdefghijklmnopqrstuvwxyz".into()],
-            highlights: vec![vec![
-                ViewerHighlightSpan {
-                    start: 2,
-                    end: 5,
-                    kind: ViewerHighlightKind::String,
-                },
-                ViewerHighlightSpan {
-                    start: 100,
-                    end: 120,
-                    kind: ViewerHighlightKind::Number,
-                },
-            ]],
-            truncated: false,
-            show_line_numbers: false,
-            unsupported_reason: None,
-        };
-        let empty_diff = ViewerFileDiff {
-            path: "clean.rs".into(),
-            status: None,
-            lines: Vec::new(),
-            added: 0,
-            deleted: 0,
-        };
-        let meta_diff = ViewerFileDiff {
-            path: "meta.rs".into(),
-            status: Some(ViewerGitStatus::Renamed),
-            lines: vec![
-                ViewerDiffLine {
-                    text: "diff --git a/old.rs b/meta.rs".into(),
-                    kind: ViewerDiffLineKind::Metadata,
-                    old_line: None,
-                    new_line: None,
-                },
-                ViewerDiffLine {
-                    text: String::new(),
-                    kind: ViewerDiffLineKind::Context,
-                    old_line: None,
-                    new_line: None,
-                },
-            ],
-            added: 0,
-            deleted: 0,
-        };
-        term.draw(|f| {
-            let zero = Rect::new(0, 0, 0, 0);
-            let _ = render_tab_bar(f, zero, &[], false, palette::PANE);
-            render_code_well(f, zero, &unsupported, 0, 0);
-            render_diff_well(f, zero, &empty_diff, 0, 0);
-            let _ = render_tab_bar(
-                f,
-                Rect::new(0, 0, 12, 1),
-                &[
-                    TabItem {
-                        label: "Overview",
-                        badge: None,
-                        active: true,
-                    },
-                    TabItem {
-                        label: "VeryLongTabName",
-                        badge: Some(99),
-                        active: false,
-                    },
-                ],
-                false,
-                palette::PANE,
-            );
-            render_code_well(f, Rect::new(0, 1, 24, 1), &unsupported, 0, 0);
-            render_code_well(f, Rect::new(0, 2, 24, 1), &empty_preview, 0, 0);
-            render_code_well(f, Rect::new(0, 3, 24, 1), &plain_preview, 0, 4);
-            render_diff_well(f, Rect::new(0, 4, 24, 1), &empty_diff, 0, 0);
-            render_diff_well(f, Rect::new(0, 5, 24, 1), &meta_diff, 0, 4);
-        })
-        .unwrap();
-        let rendered = buffer_text(&term);
-        assert!(rendered.contains("binary preview"));
-        assert!(rendered.contains("(empty file)"));
-        assert!(rendered.contains("No uncommitted"));
     }
 }

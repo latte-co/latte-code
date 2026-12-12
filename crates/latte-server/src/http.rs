@@ -193,6 +193,10 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/v1/workspaces/{workspace_id}/bindings", get(list_bindings))
         .route("/v1/sessions/{session_id}", get(get_session))
         .route(
+            "/v1/sessions/{session_id}/transcript",
+            get(get_session_transcript),
+        )
+        .route(
             "/v1/sessions/{session_id}/context",
             get(get_session_context),
         )
@@ -795,6 +799,26 @@ async fn get_session(
     Ok(Json(SessionResponse { snapshot }))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct TranscriptBeforeQuery {
+    before: Option<u64>,
+    limit: Option<usize>,
+}
+
+async fn get_session_transcript(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<TranscriptBeforeQuery>,
+) -> Result<Json<latte_core::TranscriptPage>, HandlerError> {
+    let session_id = parse_session_id(&id)?;
+    let workspace = lookup_workspace(&state, session_id).await?;
+    let limit = query.limit.unwrap_or(500).clamp(1, 500);
+    let page = workspace
+        .transcript_before(session_id, query.before, limit)
+        .map_err(|_| not_found("session not found"))?;
+    Ok(Json(page))
+}
+
 /// Read-only context-usage projection for one session: how full the next
 /// request window is under the binding's resolved harness profile, including
 /// the proactive-compaction flag. Performs no provider I/O.
@@ -1113,11 +1137,15 @@ async fn cancel_session(
     let session_id = parse_session_id(&id)?;
     let workspace = lookup_workspace(&state, session_id).await?;
 
-    match workspace.runtime.cancel_durable(
-        session_id,
-        req.expected_session_revision,
-        req.expected_turn_revision,
-    ) {
+    match workspace
+        .runtime
+        .cancel_durable_async(
+            session_id,
+            req.expected_session_revision,
+            req.expected_turn_revision,
+        )
+        .await
+    {
         Ok(snapshot) => Ok(Json(SessionResponse { snapshot })),
         Err(error) => {
             // On a fence/state rejection, surface the current revision so the
@@ -1220,19 +1248,33 @@ async fn resolve_permission(
     let session_id = parse_session_id(&id)?;
     let workspace = lookup_workspace(&state, session_id).await?;
 
-    // The turn revision fence is now validated atomically inside the runtime
-    // method alongside the session revision fence.
-    match workspace
-        .runtime
-        .resolve_permission(
-            session_id,
-            req.expected_session_revision,
-            req.expected_turn_revision,
-            request_id,
-            req.allow,
-        )
-        .await
-    {
+    // The turn revision fence is validated atomically inside the runtime
+    // method alongside the session revision fence. Execute the resumed turn on
+    // a detached Tokio task so an HTTP client timeout or TCP disconnect never
+    // drops the future mid-effect (which would stop lease heartbeats and orphan
+    // a `Started` effect into `LeaseLost` / `ReconciliationRequired`).
+    let runtime = workspace.runtime.clone();
+    let expected_session_revision = req.expected_session_revision;
+    let expected_turn_revision = req.expected_turn_revision;
+    let allow = req.allow;
+    let outcome = tokio::spawn(async move {
+        runtime
+            .resolve_permission(
+                session_id,
+                expected_session_revision,
+                expected_turn_revision,
+                request_id,
+                allow,
+            )
+            .await
+    })
+    .await
+    .map_err(|error| {
+        failed(&format!(
+            "permission worker terminated unexpectedly: {error}"
+        ))
+    })?;
+    match outcome {
         Ok(snapshot) => Ok(Json(SessionResponse { snapshot })),
         Err(error) => {
             let current = workspace
@@ -5506,5 +5548,35 @@ mod tests {
             StatusCode::CONFLICT,
             "follow-up with mismatched expected_permission_mode must fail closed: {mismatch_body}"
         );
+
+        // `GET /v1/sessions/{id}/transcript?before=<seq>&limit=<n>` paginates older entries cleanly.
+        let (page_status, page_body) = call(
+            &state,
+            "GET",
+            &format!("/v1/sessions/{sid_str}/transcript?before=100&limit=1"),
+            None,
+        )
+        .await;
+        assert_eq!(page_status, StatusCode::OK, "{page_body}");
+        assert_eq!(page_body["entries"].as_array().unwrap().len(), 1);
+        let (default_page_status, default_page_body) = call(
+            &state,
+            "GET",
+            &format!("/v1/sessions/{sid_str}/transcript"),
+            None,
+        )
+        .await;
+        assert_eq!(default_page_status, StatusCode::OK);
+        assert!(!default_page_body["entries"].as_array().unwrap().is_empty());
+
+        let missing_sid = uuid::Uuid::now_v7();
+        let (missing_page_status, _) = call(
+            &state,
+            "GET",
+            &format!("/v1/sessions/{missing_sid}/transcript?before=10&limit=5"),
+            None,
+        )
+        .await;
+        assert_eq!(missing_page_status, StatusCode::NOT_FOUND);
     }
 }

@@ -74,6 +74,7 @@ pub struct CommandContext {
     pub has_pending_model_switch: bool,
     pub has_pending_compaction: bool,
     pub has_queued_follow_up: bool,
+    pub accepts_idle_follow_up: bool,
 }
 
 impl CommandContext {
@@ -157,7 +158,11 @@ pub const fn command_availability(
                 CommandAvailability::Disabled {
                     reason: "This command requires an open saved session",
                 }
-            } else if !matches!(ctx.lifecycle, Some(SessionLifecycle::Ready))
+            } else if !(ctx.accepts_idle_follow_up
+                || matches!(
+                    ctx.lifecycle,
+                    Some(SessionLifecycle::Ready | SessionLifecycle::Interrupted)
+                ))
                 || ctx.has_active_turn
                 || ctx.has_pending_request
                 || ctx.has_pending_submission
@@ -640,6 +645,33 @@ mod tests {
             ..CommandContext::default()
         };
         assert!(command_availability(BuiltinCommand::Compact, &ready).is_enabled());
+        let interrupted = CommandContext {
+            lifecycle: Some(SessionLifecycle::Interrupted),
+            accepts_idle_follow_up: true,
+            ..ready
+        };
+        assert!(
+            command_availability(BuiltinCommand::Compact, &interrupted).is_enabled(),
+            "Compact must be enabled on idle Interrupted sessions"
+        );
+        let reconciled = CommandContext {
+            lifecycle: Some(SessionLifecycle::Failed),
+            accepts_idle_follow_up: true,
+            ..ready
+        };
+        assert!(
+            command_availability(BuiltinCommand::Compact, &reconciled).is_enabled(),
+            "Compact must be enabled on idle Reconciled sessions"
+        );
+        let terminal_failed = CommandContext {
+            lifecycle: Some(SessionLifecycle::Failed),
+            accepts_idle_follow_up: false,
+            ..ready
+        };
+        assert!(
+            !command_availability(BuiltinCommand::Compact, &terminal_failed).is_enabled(),
+            "Compact must remain disabled on terminal Failed sessions"
+        );
         assert!(command_availability(BuiltinCommand::Rename, &ready).is_enabled());
         assert!(command_availability(BuiltinCommand::Fork, &ready).is_enabled());
         assert!(!command_availability(BuiltinCommand::Cancel, &ready).is_enabled());

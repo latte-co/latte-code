@@ -564,7 +564,8 @@ pub fn render_progress(progress: &Value) -> Option<String> {
         SessionTransientProgress::ToolProgress { name, detail, .. } => {
             Some(format!("[tool] {name}: {detail}\n"))
         }
-        SessionTransientProgress::ProviderAttempt { .. } => None,
+        SessionTransientProgress::ProviderAttempt { .. }
+        | SessionTransientProgress::ThinkingDelta { .. } => None,
     }
 }
 
@@ -1233,6 +1234,11 @@ impl EventStream {
 #[derive(Clone)]
 pub struct ServerHandle {
     http: reqwest::Client,
+    /// Long-turn HTTP client (connect timeout only, no 30s total request timeout)
+    /// for synchronous turn-resuming / provider-calling endpoints
+    /// (`resolve_permission`, `provide_input`, `compact_session`), whose execution
+    /// legitimately spans full tool timeouts (`<= 600s`) and multi-round LLM turns.
+    turn_http: reqwest::Client,
     base_url: String,
     token: String,
 }
@@ -1268,6 +1274,18 @@ impl ServerHandle {
             request = request.header("Idempotency-Key", key);
         }
         let response = request.send().await.map_err(network)?;
+        Self::json(response).await
+    }
+
+    async fn post_long_turn(&self, path: &str, body: Value) -> Result<Value, ClientError> {
+        let response = self
+            .turn_http
+            .post(self.url(path))
+            .bearer_auth(&self.token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(network)?;
         Self::json(response).await
     }
 
@@ -1420,11 +1438,7 @@ impl ServerHandle {
         session_id: &SessionId,
     ) -> Result<latte_core::ManualCompactionResult, ClientError> {
         let value = self
-            .post(
-                &format!("/v1/sessions/{session_id}/compact"),
-                json!({}),
-                None,
-            )
+            .post_long_turn(&format!("/v1/sessions/{session_id}/compact"), json!({}))
             .await?;
         let snapshot = value
             .get("snapshot")
@@ -1703,7 +1717,7 @@ impl ServerHandle {
             "expected_turn_revision": turn_revision,
         });
         let resp = self
-            .post(&format!("/v1/sessions/{session_id}/input"), body, None)
+            .post_long_turn(&format!("/v1/sessions/{session_id}/input"), body)
             .await?;
         if let Some(snapshot) = resp
             .get("snapshot")
@@ -1740,10 +1754,9 @@ impl ServerHandle {
             "expected_session_revision": session_revision,
             "expected_turn_revision": turn_revision,
         });
-        self.post(
+        self.post_long_turn(
             &format!("/v1/sessions/{session_id}/permissions/{request_id}"),
             body,
-            None,
         )
         .await?;
         Ok(())
@@ -1762,6 +1775,24 @@ impl ServerHandle {
         )
         .await?;
         Ok(())
+    }
+
+    /// Fetches up to `limit` earlier transcript entries strictly older than
+    /// `before_sequence` for upward TUI history pagination.
+    pub async fn transcript_before(
+        &self,
+        session_id: &SessionId,
+        before_sequence: u64,
+        limit: usize,
+    ) -> Result<latte_core::TranscriptPage, ClientError> {
+        let value = self
+            .get(&format!(
+                "/v1/sessions/{session_id}/transcript?before={before_sequence}&limit={limit}"
+            ))
+            .await?;
+        serde_json::from_value(value).map_err(|err| {
+            ClientError::Unclassified(format!("invalid transcript page response: {err}"))
+        })
     }
 
     /// Searches sessions by title or ID fragment, following cursor pagination
@@ -1842,15 +1873,19 @@ impl ServerClient {
             .timeout(rest_timeout)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        // SSE client: connect timeout only, NO total request timeout. The
-        // per-read idle timeout is enforced in `next_event` (§8.1).
+        // Long-lived client: connect timeout + TCP keepalive only, NO 30s total
+        // request timeout. Shared by the SSE stream (whose per-read idle timeout
+        // is enforced in `next_event`, §8.1) and synchronous turn-executing
+        // endpoints (`resolve_permission`, `provide_input`, `compact_session`).
         let sse_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
+            .tcp_keepalive(Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             handle: ServerHandle {
                 http,
+                turn_http: sse_http.clone(),
                 base_url,
                 token,
             },
@@ -2512,6 +2547,9 @@ mod tests {
         );
         let attempt = serde_json::json!({"type":"provider_attempt","turn_id":turn_id,"number":1});
         assert_eq!(render_progress(&attempt), None);
+        let thinking =
+            serde_json::json!({"type":"thinking_delta","turn_id":turn_id,"text":"plan step"});
+        assert_eq!(render_progress(&thinking), None);
         assert_eq!(render_progress(&serde_json::json!({"type":"bogus"})), None);
     }
 
@@ -4421,6 +4459,7 @@ mod tests {
             .unwrap();
         let handle = ServerHandle {
             http: reqwest::Client::new(),
+            turn_http: reqwest::Client::new(),
             base_url: embedded.base_url().to_string(),
             token: embedded.token().to_string(),
         };
@@ -5393,5 +5432,149 @@ mod tests {
         );
         assert!(handle.queued_follow_up_status(&sid, "q-bad").await.is_err());
         let _ = mock;
+    }
+
+    #[tokio::test]
+    async fn long_turn_endpoints_outlive_short_control_plane_rest_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sid = SessionId::from_uuid(Uuid::now_v7());
+        let snap = snapshot(SessionLifecycle::Ready, Vec::new());
+        let snap_perm = snap.clone();
+        let snap_in = snap.clone();
+        let snap_cmp = snap.clone();
+        let snap_get = snap;
+        let app = axum::Router::new()
+            .route(
+                "/v1/sessions/{id}",
+                axum::routing::get(move || {
+                    let s = snap_get.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        axum::Json(json!({ "snapshot": s }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/sessions/{id}/permissions/{req_id}",
+                axum::routing::post(move || {
+                    let s = snap_perm.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        axum::Json(json!({ "snapshot": s }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/sessions/{id}/input",
+                axum::routing::post(move || {
+                    let s = snap_in.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        axum::Json(json!({ "snapshot": s }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/sessions/{id}/compact",
+                axum::routing::post(move || {
+                    let s = snap_cmp.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        axum::Json(json!({
+                            "snapshot": s,
+                            "state": latte_core::ManualCompactionState::NothingToCompact {
+                                reason: latte_core::ManualCompactionIdleReason::Empty
+                            }
+                        }))
+                    }
+                }),
+            );
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.wait_for(|stop| *stop).await;
+                })
+                .await;
+        });
+        let mock = MockHttp {
+            base_url: format!("http://127.0.0.1:{port}"),
+            _server: server,
+            shutdown: shutdown_tx,
+        };
+        let handle = mock
+            .client_with_rest_timeout("token", Duration::from_millis(120))
+            .handle();
+
+        // Short control-plane GET enforces the 120ms REST timeout.
+        assert!(handle.snapshot(&sid).await.is_err());
+
+        // Turn-resuming / provider-calling endpoints use `turn_http` and succeed past 120ms.
+        handle
+            .resolve_permission(&sid, 1, 1, "perm-1", true)
+            .await
+            .expect("resolve_permission must not inherit short REST timeout");
+        handle
+            .provide_input(&sid, 1, 1, "in-1", "ok")
+            .await
+            .expect("provide_input must not inherit short REST timeout");
+        handle
+            .compact_session(&sid)
+            .await
+            .expect("compact_session must not inherit short REST timeout");
+        let _ = mock;
+    }
+
+    #[tokio::test]
+    async fn server_handle_transcript_before_fetches_older_page_and_rejects_malformed_json() {
+        let sid = SessionId::from_uuid(Uuid::now_v7());
+        let bad_sid = SessionId::from_uuid(Uuid::now_v7());
+        let ok_sid = sid;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route(
+            "/v1/sessions/{id}/transcript",
+            axum::routing::get(
+                move |axum::extract::Path(id): axum::extract::Path<String>,
+                      axum::extract::Query(params): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    if id == ok_sid.to_string() {
+                        assert_eq!(params.get("before").map(String::as_str), Some("42"));
+                        assert_eq!(params.get("limit").map(String::as_str), Some("100"));
+                        axum::Json(json!({
+                            "entries": [],
+                            "next_after": 41,
+                            "has_more": true
+                        }))
+                    } else {
+                        axum::Json(json!({ "unexpected": true }))
+                    }
+                },
+            ),
+        );
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.wait_for(|stop| *stop).await;
+                })
+                .await;
+        });
+        let mock = MockHttp {
+            base_url: format!("http://127.0.0.1:{port}"),
+            _server: server,
+            shutdown: shutdown_tx,
+        };
+        let handle = mock.client("token").handle();
+        let page = handle.transcript_before(&sid, 42, 100).await.unwrap();
+        assert!(page.entries.is_empty());
+        assert_eq!(page.next_after, Some(41));
+        assert!(page.has_more);
+        assert!(matches!(
+            handle.transcript_before(&bad_sid, 10, 10).await,
+            Err(ClientError::Unclassified(_))
+        ));
     }
 }

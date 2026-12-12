@@ -72,7 +72,7 @@ pub struct SessionConfig {
     pub max_tool_rounds: Option<u32>,
     /// Session-level wall-clock budget for one provider request. The effective
     /// deadline is the minimum of this value and the selected provider's own
-    /// `providers.<name>.timeout_ms` (default 60s); the shorter one wins. This
+    /// `providers.<name>.timeout_ms` (default 120s); the shorter one wins. This
     /// is unrelated to `verification.timeout_ms`, which bounds the verification
     /// command instead.
     pub provider_timeout_ms: u64,
@@ -1355,8 +1355,570 @@ async fn execute_tui_with_mode(permission_mode: latte_core::PermissionMode) -> i
     tui_main_loop(setup)
 }
 
+struct TuiActionDispatcher {
+    lens_worker: lens_bridge::LensWorker,
+    startup_binding: Option<latte_core::SessionProviderBinding>,
+    current_permission_mode: std::sync::Arc<std::sync::Mutex<latte_core::PermissionMode>>,
+    bindings: Vec<Value>,
+    perm_mode_enqueued: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<SessionId, u64>>>,
+    perm_settled_rx: tokio::sync::watch::Receiver<std::collections::HashMap<SessionId, u64>>,
+    perm_mode_tx: tokio::sync::mpsc::UnboundedSender<(
+        u64,
+        SessionId,
+        Option<u64>,
+        latte_core::PermissionMode,
+    )>,
+    in_flight_permissions:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(SessionId, String)>>>,
+    server_handle: server_client::ServerHandle,
+    feedback_tx: std::sync::mpsc::Sender<latte_tui::session::SessionUiFeedback>,
+    workspace_id: String,
+}
+
+impl TuiActionDispatcher {
+    fn new(
+        workspace_root: PathBuf,
+        startup_binding: Option<latte_core::SessionProviderBinding>,
+        initial_permission_mode: latte_core::PermissionMode,
+        bindings: Vec<Value>,
+        server_handle: server_client::ServerHandle,
+        feedback_tx: std::sync::mpsc::Sender<latte_tui::session::SessionUiFeedback>,
+        workspace_id: String,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let lens_worker = lens_bridge::LensWorker::new(workspace_root);
+        let current_permission_mode =
+            std::sync::Arc::new(std::sync::Mutex::new(initial_permission_mode));
+        let perm_mode_enqueued =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+                SessionId,
+                u64,
+            >::new()));
+        let (perm_settled_tx, perm_settled_rx) =
+            tokio::sync::watch::channel(std::collections::HashMap::<SessionId, u64>::new());
+        let (perm_mode_tx, mut perm_mode_rx) = tokio::sync::mpsc::unbounded_channel::<(
+            u64,
+            SessionId,
+            Option<u64>,
+            latte_core::PermissionMode,
+        )>();
+        let perm_worker_handle = server_handle.clone();
+        let perm_worker_feedback = feedback_tx.clone();
+        let perm_mode_worker = tokio::spawn(async move {
+            let mut chain = std::collections::HashMap::<SessionId, (u64, u64)>::new();
+            let mut settled = std::collections::HashMap::<SessionId, u64>::new();
+            while let Some((change_id, session_id, expected_version, mode)) =
+                perm_mode_rx.recv().await
+            {
+                let effective_expected =
+                    expected_version.map(|client_base| match chain.get(&session_id).copied() {
+                        Some((prev_base, server_head)) if prev_base == client_base => server_head,
+                        _ => client_base,
+                    });
+                let result = perm_worker_handle
+                    .set_permission_mode_versioned(&session_id, mode, effective_expected)
+                    .await
+                    .map_err(|error| error.to_string());
+                match (&result, expected_version) {
+                    (Ok((confirmed_mode, new_version)), Some(client_base))
+                        if *confirmed_mode == mode =>
+                    {
+                        chain.insert(session_id, (client_base, *new_version));
+                    }
+                    _ => {
+                        chain.remove(&session_id);
+                    }
+                }
+                settled.insert(session_id, change_id);
+                let _ = perm_settled_tx.send(settled.clone());
+                let (ack_mode, ack_result) = match result {
+                    Ok((confirmed_mode, new_version)) => (confirmed_mode, Ok(new_version)),
+                    Err(error) => (mode, Err(error)),
+                };
+                let _ = perm_worker_feedback.send(
+                    latte_tui::session::SessionUiFeedback::permission_mode(
+                        change_id, session_id, ack_mode, ack_result,
+                    ),
+                );
+            }
+        });
+        (
+            Self {
+                lens_worker,
+                startup_binding,
+                current_permission_mode,
+                bindings,
+                perm_mode_enqueued,
+                perm_settled_rx,
+                perm_mode_tx,
+                in_flight_permissions: std::sync::Arc::default(),
+                server_handle,
+                feedback_tx,
+                workspace_id,
+            },
+            perm_mode_worker,
+        )
+    }
+
+    fn resolve_binding(&self, provider_name: &str, model: &str) -> Option<Value> {
+        self.bindings
+            .iter()
+            .find(|entry| {
+                entry
+                    .get("provider_name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name == provider_name)
+                    && entry
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| m == model)
+            })
+            .and_then(|entry| entry.get("binding").cloned())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn dispatch(&self, action: latte_tui::session::SessionUiAction) -> Result<(), String> {
+        use latte_tui::session::{SessionManagementOutcome, SessionUiAction, SessionUiFeedback};
+        let action = match action {
+            SessionUiAction::RenameSession { session_id, title } => {
+                let handle = self.server_handle.clone();
+                let feedback = self.feedback_tx.clone();
+                tokio::spawn(async move {
+                    let result = handle
+                        .rename_session(&session_id, &title)
+                        .await
+                        .map(|()| {
+                            SessionManagementOutcome::Updated(format!("Session renamed to {title}"))
+                        })
+                        .map_err(|error| error.to_string());
+                    let _ = feedback.send(SessionUiFeedback::session_management(result));
+                });
+                return Ok(());
+            }
+            SessionUiAction::ForkSession { session_id, title } => {
+                let handle = self.server_handle.clone();
+                let feedback = self.feedback_tx.clone();
+                tokio::spawn(async move {
+                    let result = handle
+                        .fork_session(&session_id, title.as_deref())
+                        .await
+                        .map(SessionManagementOutcome::Forked)
+                        .map_err(|error| error.to_string());
+                    let _ = feedback.send(SessionUiFeedback::session_management(result));
+                });
+                return Ok(());
+            }
+            other => other,
+        };
+        match action {
+            SessionUiAction::Start {
+                submission_id,
+                prompt,
+            } => {
+                let Some(binding) = self.startup_binding.clone() else {
+                    let _ = self.feedback_tx.send(SessionUiFeedback::submission(
+                        submission_id,
+                        Err("configure default_model and providers in ~/.latte/latte-code.jsonc, then restart Latte Code".into()),
+                    ));
+                    return Ok(());
+                };
+                let handle = self.server_handle.clone();
+                let feedback = self.feedback_tx.clone();
+                let ws = self.workspace_id.clone();
+                let mode = *self
+                    .current_permission_mode
+                    .lock()
+                    .expect("permission mode lock");
+                let session_id =
+                    SessionId::from_uuid(latte_core::SystemIdSource::default().next_uuid_v7());
+                let command_id = latte_core::SessionCommandId::from_uuid(
+                    latte_core::SystemIdSource::default().next_uuid_v7(),
+                );
+                let _ = feedback.send(SessionUiFeedback::assigned(submission_id, session_id));
+                let binding_value =
+                    serde_json::to_value(&binding).map_err(|error| error.to_string())?;
+                tokio::spawn(async move {
+                    let result = handle
+                        .create_session_with_mode(
+                            &ws,
+                            session_id,
+                            command_id,
+                            &prompt,
+                            &binding_value,
+                            Some(mode),
+                        )
+                        .await
+                        .map(|_| "conversation completed".into())
+                        .map_err(|error| error.to_string());
+                    let _ = feedback.send(SessionUiFeedback::submission(submission_id, result));
+                });
+            }
+            SessionUiAction::StartWithModel {
+                submission_id,
+                prompt,
+                provider_name,
+                model,
+            } => {
+                let Some(binding_value) = self.resolve_binding(&provider_name, &model) else {
+                    let _ = self.feedback_tx.send(SessionUiFeedback::submission(
+                        submission_id,
+                        Err(format!("no binding found for {provider_name}/{model}")),
+                    ));
+                    return Ok(());
+                };
+                let handle = self.server_handle.clone();
+                let feedback = self.feedback_tx.clone();
+                let ws = self.workspace_id.clone();
+                let perm_mode = *self
+                    .current_permission_mode
+                    .lock()
+                    .expect("permission mode lock");
+                let session_id =
+                    SessionId::from_uuid(latte_core::SystemIdSource::default().next_uuid_v7());
+                let command_id = latte_core::SessionCommandId::from_uuid(
+                    latte_core::SystemIdSource::default().next_uuid_v7(),
+                );
+                let _ = feedback.send(SessionUiFeedback::assigned(submission_id, session_id));
+                tokio::spawn(async move {
+                    let result = handle
+                        .create_session_with_mode(
+                            &ws,
+                            session_id,
+                            command_id,
+                            &prompt,
+                            &binding_value,
+                            Some(perm_mode),
+                        )
+                        .await
+                        .map(|_| "conversation completed".into())
+                        .map_err(|error| error.to_string());
+                    let _ = feedback.send(SessionUiFeedback::submission(submission_id, result));
+                });
+            }
+            SessionUiAction::FollowUp {
+                submission_id,
+                session_id,
+                expected_session_revision,
+                expected_permission_mode,
+                uncertain_queue_id,
+                prompt,
+            } => {
+                spawn_tui_follow_up_action(
+                    self.server_handle.clone(),
+                    self.feedback_tx.clone(),
+                    submission_id,
+                    session_id,
+                    expected_session_revision,
+                    expected_permission_mode,
+                    uncertain_queue_id,
+                    prompt,
+                );
+            }
+            SessionUiAction::QueueFollowUp {
+                submission_id,
+                queue_id,
+                session_id,
+                expected_permission_mode,
+                prompt,
+            } => {
+                spawn_tui_queue_follow_up_action(
+                    self.server_handle.clone(),
+                    self.feedback_tx.clone(),
+                    submission_id,
+                    queue_id,
+                    session_id,
+                    expected_permission_mode,
+                    prompt,
+                );
+            }
+            SessionUiAction::CheckQueuedFollowUp {
+                session_id,
+                queue_id,
+                include_queued,
+            } => {
+                spawn_tui_check_queued_follow_up_action(
+                    self.server_handle.clone(),
+                    self.feedback_tx.clone(),
+                    session_id,
+                    queue_id,
+                    include_queued,
+                );
+            }
+            SessionUiAction::Cancel { session_id } => {
+                let handle = self.server_handle.clone();
+                let feedback = self.feedback_tx.clone();
+                tokio::spawn(async move {
+                    let snapshot = handle.snapshot(&session_id).await;
+                    let result = match snapshot {
+                        Ok(snapshot) => {
+                            let turn_revision = snapshot
+                                .active_turn_id
+                                .and_then(|turn_id| {
+                                    snapshot.turns.iter().find(|run| run.turn_id == turn_id)
+                                })
+                                .map_or(0, |run| run.turn_revision);
+                            handle
+                                .cancel(&session_id, snapshot.session_revision, turn_revision)
+                                .await
+                                .map(|()| "interruption requested".into())
+                                .map_err(|error| error.to_string())
+                        }
+                        Err(error) => Err(error.to_string()),
+                    };
+                    let _ = feedback.send(SessionUiFeedback::command(result));
+                });
+            }
+            SessionUiAction::ProvideInput {
+                submission_id,
+                session_id,
+                request_id,
+                value,
+            } => {
+                let handle = self.server_handle.clone();
+                let feedback = self.feedback_tx.clone();
+                tokio::spawn(async move {
+                    let snapshot = handle.snapshot(&session_id).await;
+                    let result = match snapshot {
+                        Ok(snapshot) => {
+                            let turn_revision = snapshot
+                                .active_turn_id
+                                .and_then(|turn_id| {
+                                    snapshot.turns.iter().find(|r| r.turn_id == turn_id)
+                                })
+                                .map_or(0, |r| r.turn_revision);
+                            handle
+                                .provide_input(
+                                    &session_id,
+                                    snapshot.session_revision,
+                                    turn_revision,
+                                    &request_id,
+                                    &value,
+                                )
+                                .await
+                                .map(|()| "input accepted".into())
+                                .map_err(|error| error.to_string())
+                        }
+                        Err(error) => Err(error.to_string()),
+                    };
+                    let _ =
+                        feedback.send(SessionUiFeedback::input_submission(submission_id, result));
+                });
+            }
+            SessionUiAction::ResolvePermission {
+                session_id,
+                request_id,
+                allow,
+            } => {
+                let in_flight_key = (session_id, request_id.clone());
+                if !self
+                    .in_flight_permissions
+                    .lock()
+                    .expect("in-flight permissions lock")
+                    .insert(in_flight_key.clone())
+                {
+                    return Ok(());
+                }
+                let in_flight = std::sync::Arc::clone(&self.in_flight_permissions);
+                let handle = self.server_handle.clone();
+                let feedback = self.feedback_tx.clone();
+                let required_change = self
+                    .perm_mode_enqueued
+                    .lock()
+                    .expect("perm mode enqueued lock")
+                    .get(&session_id)
+                    .copied()
+                    .unwrap_or(0);
+                let mut settled_rx = self.perm_settled_rx.clone();
+                tokio::spawn(async move {
+                    if required_change > 0 {
+                        let _ = settled_rx
+                            .wait_for(|map| {
+                                map.get(&session_id).copied().unwrap_or(0) >= required_change
+                            })
+                            .await;
+                    }
+                    let snapshot = handle.snapshot(&session_id).await;
+                    let result = match snapshot {
+                        Ok(snapshot) => {
+                            let turn_revision = snapshot
+                                .active_turn_id
+                                .and_then(|turn_id| {
+                                    snapshot.turns.iter().find(|r| r.turn_id == turn_id)
+                                })
+                                .map_or(0, |r| r.turn_revision);
+                            handle
+                                .resolve_permission(
+                                    &session_id,
+                                    snapshot.session_revision,
+                                    turn_revision,
+                                    &request_id,
+                                    allow,
+                                )
+                                .await
+                                .map(|()| {
+                                    if allow {
+                                        "permission allowed".into()
+                                    } else {
+                                        "permission denied".into()
+                                    }
+                                })
+                                .map_err(|error| error.to_string())
+                        }
+                        Err(error) => Err(error.to_string()),
+                    };
+                    in_flight
+                        .lock()
+                        .expect("in-flight permissions lock")
+                        .remove(&in_flight_key);
+                    let _ = feedback.send(SessionUiFeedback::command(result));
+                });
+            }
+            SessionUiAction::ReconcileUnknown {
+                session_id,
+                effect_id,
+            } => {
+                let handle = self.server_handle.clone();
+                let feedback = self.feedback_tx.clone();
+                tokio::spawn(async move {
+                    let result = handle
+                        .reconcile_effect(&session_id, effect_id.as_str())
+                        .await
+                        .map(|()| "unknown effect acknowledged; child aborted".into())
+                        .map_err(|error| error.to_string());
+                    let _ = feedback.send(SessionUiFeedback::command(result));
+                });
+            }
+            SessionUiAction::CompactSession { session_id } => {
+                spawn_tui_compact_action(
+                    self.server_handle.clone(),
+                    self.feedback_tx.clone(),
+                    session_id,
+                );
+            }
+            SessionUiAction::SwitchModel {
+                switch_id,
+                session_id,
+                expected_session_revision,
+                provider_name,
+                model,
+            } => {
+                let Some(binding_value) = self.resolve_binding(&provider_name, &model) else {
+                    let _ = self.feedback_tx.send(SessionUiFeedback::model_switch(
+                        switch_id,
+                        Err(format!("no binding found for {provider_name}/{model}")),
+                    ));
+                    return Ok(());
+                };
+                let handle = self.server_handle.clone();
+                let feedback = self.feedback_tx.clone();
+                tokio::spawn(async move {
+                    let result = handle
+                        .switch_model(&session_id, expected_session_revision, &binding_value)
+                        .await
+                        .map(|()| format!("Model switched to {provider_name}/{model}"))
+                        .map_err(|error| error.to_string());
+                    let _ = feedback.send(SessionUiFeedback::model_switch(switch_id, result));
+                });
+            }
+            SessionUiAction::SetPermissionMode {
+                change_id,
+                session_id,
+                expected_permission_mode_version,
+                mode,
+            } => {
+                if let Some(session_id) = session_id {
+                    self.perm_mode_enqueued
+                        .lock()
+                        .expect("perm mode enqueued lock")
+                        .insert(session_id, change_id);
+                    let _ = self.perm_mode_tx.send((
+                        change_id,
+                        session_id,
+                        expected_permission_mode_version,
+                        mode,
+                    ));
+                } else {
+                    *self
+                        .current_permission_mode
+                        .lock()
+                        .expect("permission mode lock") = mode;
+                }
+            }
+            SessionUiAction::ViewerRefresh { request_id } => {
+                let feedback = self.feedback_tx.clone();
+                self.lens_worker
+                    .dispatch_refresh(request_id, move |update| {
+                        let _ = feedback.send(SessionUiFeedback::viewer_update(update));
+                    });
+            }
+            SessionUiAction::ViewerExpandDir { refresh_gen, path } => {
+                let feedback = self.feedback_tx.clone();
+                self.lens_worker
+                    .dispatch_expand_dir(refresh_gen, path, move |update| {
+                        let _ = feedback.send(SessionUiFeedback::viewer_update(update));
+                    });
+            }
+            SessionUiAction::ViewerLoadPreview { request_id, path } => {
+                let feedback = self.feedback_tx.clone();
+                self.lens_worker
+                    .dispatch_preview(request_id, path, move |update| {
+                        let _ = feedback.send(SessionUiFeedback::viewer_update(update));
+                    });
+            }
+            SessionUiAction::ViewerLoadDiff { request_id, path } => {
+                let feedback = self.feedback_tx.clone();
+                self.lens_worker
+                    .dispatch_diff(request_id, path, move |update| {
+                        let _ = feedback.send(SessionUiFeedback::viewer_update(update));
+                    });
+            }
+            SessionUiAction::LoadOlderTranscript {
+                session_id,
+                before_sequence,
+            } => {
+                let handle = self.server_handle.clone();
+                let feedback = self.feedback_tx.clone();
+                tokio::spawn(async move {
+                    let result = handle
+                        .transcript_before(&session_id, before_sequence, 500)
+                        .await
+                        .map_err(|error| error.to_string());
+                    let _ = feedback.send(SessionUiFeedback::older_transcript(
+                        session_id,
+                        before_sequence,
+                        result,
+                    ));
+                });
+            }
+            SessionUiAction::RefreshSnapshots
+            | SessionUiAction::ShowSessions { .. }
+            | SessionUiAction::SearchSessions { .. }
+            | SessionUiAction::OpenSession { .. }
+            | SessionUiAction::Quit => {}
+            SessionUiAction::RenameSession { .. } | SessionUiAction::ForkSession { .. } => {
+                unreachable!("session management actions are dispatched before this match")
+            }
+        }
+        Ok(())
+    }
+}
+
+fn map_tui_exit_result(result: Result<(), latte_tui::TuiError>) -> i32 {
+    match result {
+        Ok(()) => EXIT_COMPLETED,
+        Err(error) => {
+            eprintln!("{error}");
+            if matches!(error, latte_tui::TuiError::Interrupted) {
+                EXIT_INTERRUPTED
+            } else if matches!(error, latte_tui::TuiError::NonTty) {
+                EXIT_USAGE
+            } else {
+                EXIT_INTERNAL
+            }
+        }
+    }
+}
+
 /// The TUI main loop: runs the terminal UI and dispatches actions over HTTP.
-#[allow(clippy::too_many_lines)]
 fn tui_main_loop(setup: TuiSetup) -> i32 {
     let TuiSetup {
         workspace_root,
@@ -1372,470 +1934,19 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
         embedded,
         sse_task,
     } = setup;
-    let lens_worker = lens_bridge::LensWorker::new(workspace_root);
-    let current_permission_mode =
-        std::sync::Arc::new(std::sync::Mutex::new(startup.permission_mode));
-    // Resolve a provider+model pair to a binding from the cached catalog.
-    let resolve_binding = |provider_name: &str, model: &str| -> Option<Value> {
-        bindings
-            .iter()
-            .find(|entry| {
-                entry
-                    .get("provider_name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|name| name == provider_name)
-                    && entry
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .is_some_and(|m| m == model)
-            })
-            .and_then(|entry| entry.get("binding").cloned())
-    };
-    let perm_mode_enqueued =
-        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
-            SessionId,
-            u64,
-        >::new()));
-    let (perm_settled_tx, perm_settled_rx) =
-        tokio::sync::watch::channel(std::collections::HashMap::<SessionId, u64>::new());
-    let (perm_mode_tx, mut perm_mode_rx) = tokio::sync::mpsc::unbounded_channel::<(
-        u64,
-        SessionId,
-        Option<u64>,
-        latte_core::PermissionMode,
-    )>();
-    let perm_worker_handle = server_handle.clone();
-    let perm_worker_feedback = feedback_tx.clone();
-    let perm_mode_worker = tokio::spawn(async move {
-        let mut chain = std::collections::HashMap::<SessionId, (u64, u64)>::new();
-        let mut settled = std::collections::HashMap::<SessionId, u64>::new();
-        while let Some((change_id, session_id, expected_version, mode)) = perm_mode_rx.recv().await
-        {
-            let effective_expected =
-                expected_version.map(|client_base| match chain.get(&session_id).copied() {
-                    Some((prev_base, server_head)) if prev_base == client_base => server_head,
-                    _ => client_base,
-                });
-            let result = perm_worker_handle
-                .set_permission_mode_versioned(&session_id, mode, effective_expected)
-                .await
-                .map_err(|error| error.to_string());
-            match (&result, expected_version) {
-                (Ok((confirmed_mode, new_version)), Some(client_base))
-                    if *confirmed_mode == mode =>
-                {
-                    chain.insert(session_id, (client_base, *new_version));
-                }
-                _ => {
-                    chain.remove(&session_id);
-                }
-            }
-            settled.insert(session_id, change_id);
-            let _ = perm_settled_tx.send(settled.clone());
-            let (ack_mode, ack_result) = match result {
-                Ok((confirmed_mode, new_version)) => (confirmed_mode, Ok(new_version)),
-                Err(error) => (mode, Err(error)),
-            };
-            let _ =
-                perm_worker_feedback.send(latte_tui::session::SessionUiFeedback::permission_mode(
-                    change_id, session_id, ack_mode, ack_result,
-                ));
-        }
-    });
+    let (dispatcher, perm_mode_worker) = TuiActionDispatcher::new(
+        workspace_root,
+        startup_binding,
+        startup.permission_mode,
+        bindings,
+        server_handle,
+        feedback_tx,
+        workspace_id,
+    );
     let result = latte_tui::session::run_with_feedback_and_progress(
         &mut projection,
         startup,
-        move |action| {
-            use latte_tui::session::{
-                SessionManagementOutcome, SessionUiAction, SessionUiFeedback,
-            };
-            // Session management actions (rename/fork) are dispatched first.
-            let action = match action {
-                SessionUiAction::RenameSession { session_id, title } => {
-                    let handle = server_handle.clone();
-                    let feedback = feedback_tx.clone();
-                    tokio::spawn(async move {
-                        let result = handle
-                            .rename_session(&session_id, &title)
-                            .await
-                            .map(|()| {
-                                SessionManagementOutcome::Updated(format!(
-                                    "Session renamed to {title}"
-                                ))
-                            })
-                            .map_err(|error| error.to_string());
-                        let _ = feedback.send(SessionUiFeedback::session_management(result));
-                    });
-                    return Ok(());
-                }
-                SessionUiAction::ForkSession { session_id, title } => {
-                    let handle = server_handle.clone();
-                    let feedback = feedback_tx.clone();
-                    tokio::spawn(async move {
-                        let result = handle
-                            .fork_session(&session_id, title.as_deref())
-                            .await
-                            .map(SessionManagementOutcome::Forked)
-                            .map_err(|error| error.to_string());
-                        let _ = feedback.send(SessionUiFeedback::session_management(result));
-                    });
-                    return Ok(());
-                }
-                other => other,
-            };
-            match action {
-                SessionUiAction::Start {
-                    submission_id,
-                    prompt,
-                } => {
-                    let Some(binding) = startup_binding.clone() else {
-                        let _ = feedback_tx.send(
-                            SessionUiFeedback::submission(
-                                submission_id,
-                                Err("configure default_model and providers in ~/.latte/latte-code.jsonc, then restart Latte Code".into()),
-                            ),
-                        );
-                        return Ok(());
-                    };
-                    let handle = server_handle.clone();
-                    let feedback = feedback_tx.clone();
-                    let ws = workspace_id.clone();
-                    let mode = *current_permission_mode
-                        .lock()
-                        .expect("permission mode lock");
-                    let session_id =
-                        SessionId::from_uuid(latte_core::SystemIdSource::default().next_uuid_v7());
-                    let command_id = latte_core::SessionCommandId::from_uuid(
-                        latte_core::SystemIdSource::default().next_uuid_v7(),
-                    );
-                    let _ = feedback.send(SessionUiFeedback::assigned(submission_id, session_id));
-                    let binding_value =
-                        serde_json::to_value(&binding).map_err(|error| error.to_string())?;
-                    tokio::spawn(async move {
-                        let result = handle
-                            .create_session_with_mode(
-                                &ws,
-                                session_id,
-                                command_id,
-                                &prompt,
-                                &binding_value,
-                                Some(mode),
-                            )
-                            .await
-                            .map(|_| "conversation completed".into())
-                            .map_err(|error| error.to_string());
-                        let _ = feedback.send(SessionUiFeedback::submission(submission_id, result));
-                    });
-                }
-                SessionUiAction::StartWithModel {
-                    submission_id,
-                    prompt,
-                    provider_name,
-                    model,
-                } => {
-                    let Some(binding_value) = resolve_binding(&provider_name, &model) else {
-                        let _ = feedback_tx.send(SessionUiFeedback::submission(
-                            submission_id,
-                            Err(format!("no binding found for {provider_name}/{model}")),
-                        ));
-                        return Ok(());
-                    };
-                    let handle = server_handle.clone();
-                    let feedback = feedback_tx.clone();
-                    let ws = workspace_id.clone();
-                    let perm_mode = *current_permission_mode
-                        .lock()
-                        .expect("permission mode lock");
-                    let session_id =
-                        SessionId::from_uuid(latte_core::SystemIdSource::default().next_uuid_v7());
-                    let command_id = latte_core::SessionCommandId::from_uuid(
-                        latte_core::SystemIdSource::default().next_uuid_v7(),
-                    );
-                    let _ = feedback.send(SessionUiFeedback::assigned(submission_id, session_id));
-                    tokio::spawn(async move {
-                        let result = handle
-                            .create_session_with_mode(
-                                &ws,
-                                session_id,
-                                command_id,
-                                &prompt,
-                                &binding_value,
-                                Some(perm_mode),
-                            )
-                            .await
-                            .map(|_| "conversation completed".into())
-                            .map_err(|error| error.to_string());
-                        let _ = feedback.send(SessionUiFeedback::submission(submission_id, result));
-                    });
-                }
-                SessionUiAction::FollowUp {
-                    submission_id,
-                    session_id,
-                    expected_session_revision,
-                    expected_permission_mode,
-                    uncertain_queue_id,
-                    prompt,
-                } => {
-                    spawn_tui_follow_up_action(
-                        server_handle.clone(),
-                        feedback_tx.clone(),
-                        submission_id,
-                        session_id,
-                        expected_session_revision,
-                        expected_permission_mode,
-                        uncertain_queue_id,
-                        prompt,
-                    );
-                }
-                SessionUiAction::QueueFollowUp {
-                    submission_id,
-                    queue_id,
-                    session_id,
-                    expected_permission_mode,
-                    prompt,
-                } => {
-                    spawn_tui_queue_follow_up_action(
-                        server_handle.clone(),
-                        feedback_tx.clone(),
-                        submission_id,
-                        queue_id,
-                        session_id,
-                        expected_permission_mode,
-                        prompt,
-                    );
-                }
-                SessionUiAction::CheckQueuedFollowUp {
-                    session_id,
-                    queue_id,
-                    include_queued,
-                } => {
-                    spawn_tui_check_queued_follow_up_action(
-                        server_handle.clone(),
-                        feedback_tx.clone(),
-                        session_id,
-                        queue_id,
-                        include_queued,
-                    );
-                }
-                SessionUiAction::Cancel { session_id } => {
-                    let handle = server_handle.clone();
-                    let feedback = feedback_tx.clone();
-                    tokio::spawn(async move {
-                        let snapshot = handle.snapshot(&session_id).await;
-                        let result = match snapshot {
-                            Ok(snapshot) => {
-                                let turn_revision = snapshot
-                                    .active_turn_id
-                                    .and_then(|turn_id| {
-                                        snapshot.turns.iter().find(|run| run.turn_id == turn_id)
-                                    })
-                                    .map_or(0, |run| run.turn_revision);
-                                handle
-                                    .cancel(&session_id, snapshot.session_revision, turn_revision)
-                                    .await
-                                    .map(|()| "interruption requested".into())
-                                    .map_err(|error| error.to_string())
-                            }
-                            Err(error) => Err(error.to_string()),
-                        };
-                        let _ = feedback.send(SessionUiFeedback::command(result));
-                    });
-                }
-                SessionUiAction::ProvideInput {
-                    submission_id,
-                    session_id,
-                    request_id,
-                    value,
-                } => {
-                    let handle = server_handle.clone();
-                    let feedback = feedback_tx.clone();
-                    tokio::spawn(async move {
-                        let snapshot = handle.snapshot(&session_id).await;
-                        let result = match snapshot {
-                            Ok(snapshot) => {
-                                let turn_revision = snapshot
-                                    .active_turn_id
-                                    .and_then(|turn_id| {
-                                        snapshot.turns.iter().find(|r| r.turn_id == turn_id)
-                                    })
-                                    .map_or(0, |r| r.turn_revision);
-                                handle
-                                    .provide_input(
-                                        &session_id,
-                                        snapshot.session_revision,
-                                        turn_revision,
-                                        &request_id,
-                                        &value,
-                                    )
-                                    .await
-                                    .map(|()| "input accepted".into())
-                                    .map_err(|error| error.to_string())
-                            }
-                            Err(error) => Err(error.to_string()),
-                        };
-                        let _ = feedback
-                            .send(SessionUiFeedback::input_submission(submission_id, result));
-                    });
-                }
-                SessionUiAction::ResolvePermission {
-                    session_id,
-                    request_id,
-                    allow,
-                } => {
-                    let handle = server_handle.clone();
-                    let feedback = feedback_tx.clone();
-                    let required_change = perm_mode_enqueued
-                        .lock()
-                        .expect("perm mode enqueued lock")
-                        .get(&session_id)
-                        .copied()
-                        .unwrap_or(0);
-                    let mut settled_rx = perm_settled_rx.clone();
-                    tokio::spawn(async move {
-                        if required_change > 0 {
-                            let _ = settled_rx
-                                .wait_for(|map| {
-                                    map.get(&session_id).copied().unwrap_or(0) >= required_change
-                                })
-                                .await;
-                        }
-                        let snapshot = handle.snapshot(&session_id).await;
-                        let result = match snapshot {
-                            Ok(snapshot) => {
-                                let turn_revision = snapshot
-                                    .active_turn_id
-                                    .and_then(|turn_id| {
-                                        snapshot.turns.iter().find(|r| r.turn_id == turn_id)
-                                    })
-                                    .map_or(0, |r| r.turn_revision);
-                                handle
-                                    .resolve_permission(
-                                        &session_id,
-                                        snapshot.session_revision,
-                                        turn_revision,
-                                        &request_id,
-                                        allow,
-                                    )
-                                    .await
-                                    .map(|()| {
-                                        if allow {
-                                            "permission allowed".into()
-                                        } else {
-                                            "permission denied".into()
-                                        }
-                                    })
-                                    .map_err(|error| error.to_string())
-                            }
-                            Err(error) => Err(error.to_string()),
-                        };
-                        let _ = feedback.send(SessionUiFeedback::command(result));
-                    });
-                }
-                SessionUiAction::ReconcileUnknown {
-                    session_id,
-                    effect_id,
-                } => {
-                    let handle = server_handle.clone();
-                    let feedback = feedback_tx.clone();
-                    tokio::spawn(async move {
-                        let result = handle
-                            .reconcile_effect(&session_id, effect_id.as_str())
-                            .await
-                            .map(|()| "unknown effect acknowledged; child aborted".into())
-                            .map_err(|error| error.to_string());
-                        let _ = feedback.send(SessionUiFeedback::command(result));
-                    });
-                }
-                SessionUiAction::CompactSession { session_id } => {
-                    spawn_tui_compact_action(
-                        server_handle.clone(),
-                        feedback_tx.clone(),
-                        session_id,
-                    );
-                }
-                SessionUiAction::SwitchModel {
-                    switch_id,
-                    session_id,
-                    expected_session_revision,
-                    provider_name,
-                    model,
-                } => {
-                    let Some(binding_value) = resolve_binding(&provider_name, &model) else {
-                        let _ = feedback_tx.send(SessionUiFeedback::model_switch(
-                            switch_id,
-                            Err(format!("no binding found for {provider_name}/{model}")),
-                        ));
-                        return Ok(());
-                    };
-                    let handle = server_handle.clone();
-                    let feedback = feedback_tx.clone();
-                    tokio::spawn(async move {
-                        let result = handle
-                            .switch_model(&session_id, expected_session_revision, &binding_value)
-                            .await
-                            .map(|()| format!("Model switched to {provider_name}/{model}"))
-                            .map_err(|error| error.to_string());
-                        let _ = feedback.send(SessionUiFeedback::model_switch(switch_id, result));
-                    });
-                }
-                SessionUiAction::SetPermissionMode {
-                    change_id,
-                    session_id,
-                    expected_permission_mode_version,
-                    mode,
-                } => {
-                    if let Some(session_id) = session_id {
-                        perm_mode_enqueued
-                            .lock()
-                            .expect("perm mode enqueued lock")
-                            .insert(session_id, change_id);
-                        let _ = perm_mode_tx.send((
-                            change_id,
-                            session_id,
-                            expected_permission_mode_version,
-                            mode,
-                        ));
-                    } else {
-                        *current_permission_mode
-                            .lock()
-                            .expect("permission mode lock") = mode;
-                    }
-                }
-                SessionUiAction::ViewerRefresh { request_id } => {
-                    let feedback = feedback_tx.clone();
-                    lens_worker.dispatch_refresh(request_id, move |update| {
-                        let _ = feedback.send(SessionUiFeedback::viewer_update(update));
-                    });
-                }
-                SessionUiAction::ViewerExpandDir { refresh_gen, path } => {
-                    let feedback = feedback_tx.clone();
-                    lens_worker.dispatch_expand_dir(refresh_gen, path, move |update| {
-                        let _ = feedback.send(SessionUiFeedback::viewer_update(update));
-                    });
-                }
-                SessionUiAction::ViewerLoadPreview { request_id, path } => {
-                    let feedback = feedback_tx.clone();
-                    lens_worker.dispatch_preview(request_id, path, move |update| {
-                        let _ = feedback.send(SessionUiFeedback::viewer_update(update));
-                    });
-                }
-                SessionUiAction::ViewerLoadDiff { request_id, path } => {
-                    let feedback = feedback_tx.clone();
-                    lens_worker.dispatch_diff(request_id, path, move |update| {
-                        let _ = feedback.send(SessionUiFeedback::viewer_update(update));
-                    });
-                }
-                SessionUiAction::RefreshSnapshots
-                | SessionUiAction::ShowSessions { .. }
-                | SessionUiAction::SearchSessions { .. }
-                | SessionUiAction::OpenSession { .. }
-                | SessionUiAction::Quit => {}
-                SessionUiAction::RenameSession { .. } | SessionUiAction::ForkSession { .. } => {
-                    unreachable!("session management actions are dispatched before this match")
-                }
-            }
-            Ok(())
-        },
+        move |action| dispatcher.dispatch(action),
         &feedback_rx,
         &progress_rx,
     );
@@ -1854,19 +1965,7 @@ fn tui_main_loop(setup: TuiSetup) -> i32 {
             tokio::runtime::Handle::current().block_on(embedded.shutdown());
         });
     }
-    match result {
-        Ok(()) => EXIT_COMPLETED,
-        Err(error) => {
-            eprintln!("{error}");
-            if matches!(error, latte_tui::TuiError::Interrupted) {
-                EXIT_INTERRUPTED
-            } else if matches!(error, latte_tui::TuiError::NonTty) {
-                EXIT_USAGE
-            } else {
-                EXIT_INTERNAL
-            }
-        }
-    }
+    map_tui_exit_result(result)
 }
 
 fn spawn_tui_compact_action(
@@ -6312,6 +6411,375 @@ mod tests {
             follow_up_posts.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "must not start a second turn when uncertain queue_id already dispatched"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::too_many_lines)]
+    async fn tui_action_dispatcher_routes_actions_and_chains_permission_modes() {
+        use latte_tui::session::{SessionManagementOutcome, SessionUiAction, SessionUiFeedback};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let ids = latte_core::SystemIdSource::default();
+        let session_id = SessionId::from_uuid(ids.next_uuid_v7());
+        let forked_id = SessionId::from_uuid(ids.next_uuid_v7());
+        let snap: latte_core::SessionSnapshot = serde_json::from_str(&projection_snapshot_body(
+            &session_id.to_string(),
+            &projection_user_entry("hi", 1),
+        ))
+        .unwrap();
+        let turn_id = snap
+            .latest_turn_id
+            .unwrap_or_else(|| latte_core::TurnId::from_uuid(ids.next_uuid_v7()));
+        let binding = snap.binding.clone();
+        let mut fork_snap = snap.clone();
+        fork_snap.session_id = forked_id;
+        let snap_json = serde_json::to_string(&serde_json::json!({ "snapshot": snap })).unwrap();
+        let fork_json =
+            serde_json::to_string(&serde_json::json!({ "snapshot": fork_snap })).unwrap();
+        let compact_json = format!(
+            r#"{{"snapshot":{},"state":{{"nothing_to_compact":{{"reason":"nothing_to_compress"}}}}}}"#,
+            serde_json::to_string(&snap).unwrap()
+        );
+        let page_json = serde_json::to_string(&latte_core::TranscriptPage {
+            entries: Vec::new(),
+            next_after: None,
+            has_more: false,
+        })
+        .unwrap();
+
+        let perm_ver = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let perm_ver_srv = std::sync::Arc::clone(&perm_ver);
+        let (mock_url, _mock_srv) = start_session_mock_server(move |method, path| {
+            if method == "PATCH" && path.starts_with("/v1/sessions/") {
+                (200, "application/json".into(), snap_json.clone())
+            } else if method == "POST" && path.ends_with("/fork") {
+                (200, "application/json".into(), fork_json.clone())
+            } else if method == "POST" && path.ends_with("/sessions") {
+                (
+                    202,
+                    "application/json".into(),
+                    r#"{"accepted_revision":1}"#.into(),
+                )
+            } else if method == "POST" && path.ends_with("/permission-mode") {
+                let next = perm_ver_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if next >= 4 {
+                    (
+                        409,
+                        "application/json".into(),
+                        r#"{"error":{"type":"conflict","message":"stale version"}}"#.into(),
+                    )
+                } else {
+                    (
+                        200,
+                        "application/json".into(),
+                        format!(
+                            r#"{{"permission_mode":"auto_edit","permission_mode_version":{next}}}"#
+                        ),
+                    )
+                }
+            } else if method == "POST" && path.ends_with("/compact") {
+                (200, "application/json".into(), compact_json.clone())
+            } else if method == "POST" && path.ends_with("/follow-up") {
+                (
+                    202,
+                    "application/json".into(),
+                    r#"{"accepted_revision":3,"workspace_id":"ws-1"}"#.into(),
+                )
+            } else if method == "POST" && path.ends_with("/queue") {
+                (
+                    202,
+                    "application/json".into(),
+                    r#"{"queue_id":"q-disp-0","position":0}"#.into(),
+                )
+            } else if method == "GET" && path.contains("/queue/") {
+                (
+                    200,
+                    "application/json".into(),
+                    format!(
+                        r#"{{"queue_id":"q-disp-0","status":"dispatched","turn_id":"{turn_id}"}}"#
+                    ),
+                )
+            } else if method == "GET"
+                && (path.contains("/transcript?") || path.ends_with("/transcript"))
+            {
+                (200, "application/json".into(), page_json.clone())
+            } else if (method == "GET" && path.starts_with("/v1/sessions/")) || method == "POST" {
+                (200, "application/json".into(), snap_json.clone())
+            } else {
+                (404, "application/json".into(), "{}".into())
+            }
+        });
+
+        let client = crate::server_client::ServerClient::new(mock_url, "token".into());
+        let bindings = vec![serde_json::json!({
+            "provider_name": "main",
+            "model": "mock",
+            "binding": serde_json::to_value(&binding).unwrap(),
+        })];
+
+        // 1. Dispatcher without `startup_binding` returns configuration hint on `Start`,
+        //    and unknown `provider/model` fails fast on `StartWithModel` and `SwitchModel`.
+        let (no_bind_tx, no_bind_rx) = std::sync::mpsc::channel();
+        let (no_bind_disp, no_bind_worker) = super::TuiActionDispatcher::new(
+            dir.path().to_path_buf(),
+            None,
+            latte_core::PermissionMode::Ask,
+            bindings.clone(),
+            client.handle(),
+            no_bind_tx,
+            "ws-1".into(),
+        );
+        no_bind_disp
+            .dispatch(SessionUiAction::Start {
+                submission_id: 100,
+                prompt: "hi".into(),
+            })
+            .unwrap();
+        assert!(matches!(
+            no_bind_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            SessionUiFeedback::SubmissionResult {
+                submission_id: 100,
+                result: Err(_)
+            }
+        ));
+        no_bind_disp
+            .dispatch(SessionUiAction::StartWithModel {
+                submission_id: 101,
+                prompt: "hi".into(),
+                provider_name: "missing".into(),
+                model: "none".into(),
+            })
+            .unwrap();
+        assert!(matches!(
+            no_bind_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            SessionUiFeedback::SubmissionResult {
+                submission_id: 101,
+                result: Err(_)
+            }
+        ));
+        no_bind_disp
+            .dispatch(SessionUiAction::SwitchModel {
+                switch_id: 102,
+                session_id,
+                expected_session_revision: 2,
+                provider_name: "missing".into(),
+                model: "none".into(),
+            })
+            .unwrap();
+        assert!(matches!(
+            no_bind_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            SessionUiFeedback::ModelSwitchResult {
+                switch_id: 102,
+                result: Err(_)
+            }
+        ));
+        drop(no_bind_disp);
+        no_bind_worker.await.unwrap();
+
+        // 2. Full dispatcher covers every action arm + permission-mode version chaining + exit mapping.
+        let (fb_tx, fb_rx) = std::sync::mpsc::channel();
+        let (disp, worker) = super::TuiActionDispatcher::new(
+            dir.path().to_path_buf(),
+            Some(binding),
+            latte_core::PermissionMode::Ask,
+            bindings,
+            client.handle(),
+            fb_tx,
+            "ws-1".into(),
+        );
+        disp.dispatch(SessionUiAction::SetPermissionMode {
+            change_id: 1,
+            session_id: None,
+            expected_permission_mode_version: None,
+            mode: latte_core::PermissionMode::AutoEdit,
+        })
+        .unwrap();
+        for action in [
+            SessionUiAction::RenameSession {
+                session_id,
+                title: "renamed".into(),
+            },
+            SessionUiAction::ForkSession {
+                session_id,
+                title: Some("forked".into()),
+            },
+            SessionUiAction::Start {
+                submission_id: 1,
+                prompt: "first".into(),
+            },
+            SessionUiAction::StartWithModel {
+                submission_id: 2,
+                prompt: "second".into(),
+                provider_name: "main".into(),
+                model: "mock".into(),
+            },
+            SessionUiAction::FollowUp {
+                submission_id: 3,
+                session_id,
+                expected_session_revision: 2,
+                expected_permission_mode: Some(latte_core::PermissionMode::Ask),
+                uncertain_queue_id: None,
+                prompt: "follow".into(),
+            },
+            SessionUiAction::QueueFollowUp {
+                submission_id: 4,
+                queue_id: "q-disp-0".into(),
+                session_id,
+                expected_permission_mode: Some(latte_core::PermissionMode::Ask),
+                prompt: "queued".into(),
+            },
+            SessionUiAction::CheckQueuedFollowUp {
+                session_id,
+                queue_id: "q-disp-0".into(),
+                include_queued: true,
+            },
+            SessionUiAction::SetPermissionMode {
+                change_id: 10,
+                session_id: Some(session_id),
+                expected_permission_mode_version: Some(1),
+                mode: latte_core::PermissionMode::AutoEdit,
+            },
+            SessionUiAction::SetPermissionMode {
+                change_id: 11,
+                session_id: Some(session_id),
+                expected_permission_mode_version: Some(1),
+                mode: latte_core::PermissionMode::AutoEdit,
+            },
+            SessionUiAction::SetPermissionMode {
+                change_id: 12,
+                session_id: Some(session_id),
+                expected_permission_mode_version: Some(1),
+                mode: latte_core::PermissionMode::FullAuto,
+            },
+            SessionUiAction::ResolvePermission {
+                session_id,
+                request_id: "eff-allow".into(),
+                allow: true,
+            },
+            SessionUiAction::ResolvePermission {
+                session_id,
+                request_id: "eff-deny".into(),
+                allow: false,
+            },
+            SessionUiAction::ProvideInput {
+                submission_id: 5,
+                session_id,
+                request_id: "req-in".into(),
+                value: "answer".into(),
+            },
+            SessionUiAction::Cancel { session_id },
+            SessionUiAction::ReconcileUnknown {
+                session_id,
+                effect_id: "eff-unk".parse().unwrap(),
+            },
+            SessionUiAction::CompactSession { session_id },
+            SessionUiAction::SwitchModel {
+                switch_id: 6,
+                session_id,
+                expected_session_revision: 2,
+                provider_name: "main".into(),
+                model: "mock".into(),
+            },
+            SessionUiAction::ViewerRefresh { request_id: 1 },
+            SessionUiAction::ViewerExpandDir {
+                refresh_gen: 1,
+                path: "src".into(),
+            },
+            SessionUiAction::ViewerLoadPreview {
+                request_id: 2,
+                path: "src/lib.rs".into(),
+            },
+            SessionUiAction::ViewerLoadDiff {
+                request_id: 3,
+                path: "src/lib.rs".into(),
+            },
+            SessionUiAction::LoadOlderTranscript {
+                session_id,
+                before_sequence: 10,
+            },
+            SessionUiAction::RefreshSnapshots,
+            SessionUiAction::ShowSessions { query: None },
+            SessionUiAction::SearchSessions {
+                query: "demo".into(),
+            },
+            SessionUiAction::OpenSession { session_id },
+            SessionUiAction::Quit,
+        ] {
+            disp.dispatch(action).unwrap();
+        }
+        drop(disp);
+        worker.await.unwrap();
+
+        // Drain all async task feedbacks to completion.
+        let mut received = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Ok(item) = fb_rx.recv_timeout(Duration::from_millis(150)) {
+                received.push(item);
+            } else {
+                break;
+            }
+        }
+        assert!(
+            received.iter().any(|fb| matches!(
+                fb,
+                SessionUiFeedback::SessionManagement(Ok(SessionManagementOutcome::Updated(_)))
+            )),
+            "missing rename feedback: {received:?}"
+        );
+        assert!(
+            received.iter().any(|fb| matches!(
+                fb,
+                SessionUiFeedback::SessionManagement(Ok(SessionManagementOutcome::Forked(id)))
+                    if *id == forked_id
+            )),
+            "missing fork feedback: {received:?}"
+        );
+        assert!(
+            received.iter().any(|fb| matches!(
+                fb,
+                SessionUiFeedback::PermissionModeResult {
+                    change_id: 11,
+                    result: Ok(3),
+                    ..
+                }
+            )),
+            "missing chained permission-mode feedback: {received:?}"
+        );
+        assert!(
+            received.iter().any(|fb| matches!(
+                fb,
+                SessionUiFeedback::PermissionModeResult {
+                    change_id: 12,
+                    result: Err(_),
+                    ..
+                }
+            )),
+            "missing conflict permission-mode feedback: {received:?}"
+        );
+        assert!(
+            received
+                .iter()
+                .any(|fb| matches!(fb, SessionUiFeedback::ViewerUpdate(_))),
+            "missing viewer update feedback: {received:?}"
+        );
+
+        assert_eq!(super::map_tui_exit_result(Ok(())), super::EXIT_COMPLETED);
+        assert_eq!(
+            super::map_tui_exit_result(Err(latte_tui::TuiError::Interrupted)),
+            super::EXIT_INTERRUPTED
+        );
+        assert_eq!(
+            super::map_tui_exit_result(Err(latte_tui::TuiError::NonTty)),
+            super::EXIT_USAGE
+        );
+        assert_eq!(
+            super::map_tui_exit_result(Err(latte_tui::TuiError::Io(std::io::Error::other("io")))),
+            super::EXIT_INTERNAL
         );
     }
 }

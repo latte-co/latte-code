@@ -80,6 +80,10 @@ fn is_readonly_session_tool(name: &str) -> bool {
     )
 }
 
+fn snapshot_accepts_explicit_follow_up(snapshot: &SessionSnapshot) -> bool {
+    latte_core::snapshot_accepts_idle_follow_up(snapshot)
+}
+
 fn append_denied_tool_results(segment: &mut Vec<Message>) {
     let Some((last_assistant_idx, calls)) =
         segment
@@ -314,9 +318,19 @@ pub struct SessionRuntimeService {
     /// map). The durable immutability contract is therefore unaffected: the
     /// reminder exists only in the wire projection of the consuming turn.
     pending_reminders: Arc<Mutex<HashMap<SessionId, String>>>,
+    /// Latest empirical `(input_tokens, wire_bytes)` density observed from
+    /// provider usage per session, used to calibrate proactive compaction
+    /// triggers against real token counts on `context_window`-bounded models.
+    observed_usage: Arc<Mutex<HashMap<SessionId, ObservedTokenDensity>>>,
     progress: Option<Arc<dyn SessionProgressSink>>,
     verification: Option<VerificationPlan>,
     lease_ttl_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ObservedTokenDensity {
+    input_tokens: u64,
+    wire_bytes: usize,
 }
 
 struct SessionLeaseGuard {
@@ -503,7 +517,7 @@ struct HistorySegment {
     /// result folded into this segment, in card order. Elision planning
     /// consumes the sequences; projection replaces the matching `Tool`
     /// message with a deterministic skeleton.
-    tool_results: Vec<(u64, String)>,
+    tool_results: Vec<(u64, usize)>,
     /// `(message_index, round_id)` for each `Message::Assistant` in `messages`,
     /// kept updated as `Message::Tool` entries are inserted so reused
     /// `tool_call_id`s across distinct rounds in the same turn never collide.
@@ -716,15 +730,78 @@ impl HistorySegment {
                 *assistant_idx += 1;
             }
         }
+        for (_, msg_idx) in &mut self.tool_results {
+            if *msg_idx >= insert_idx {
+                *msg_idx += 1;
+            }
+        }
     }
 
-    fn push_tool_result(&mut self, sequence: u64, tool_call_id: &str) {
-        self.tool_results.push((sequence, tool_call_id.to_owned()));
+    fn push_tool_result(&mut self, sequence: u64, message_idx: usize) {
+        self.tool_results.push((sequence, message_idx));
     }
 
     fn push_text(&mut self, text: &str, sequence: u64) {
         self.text.push_str(text);
         self.max_sequence = self.max_sequence.max(Some(sequence));
+    }
+
+    fn repair_unanswered_tool_rounds(&mut self) {
+        let round_count = self.assistant_rounds.len();
+        for round_pos in 0..round_count {
+            let assistant_idx = self.assistant_rounds[round_pos].0;
+            let Some(Message::Assistant { tool_calls, .. }) =
+                self.messages.get(assistant_idx).cloned()
+            else {
+                continue;
+            };
+            if tool_calls.is_empty() {
+                continue;
+            }
+            let mut round_end = assistant_idx + 1;
+            while matches!(self.messages.get(round_end), Some(Message::Tool { .. })) {
+                round_end += 1;
+            }
+            for (call_pos, call) in tool_calls.iter().enumerate() {
+                let already_observed = self.messages[assistant_idx + 1..round_end].iter().any(
+                    |msg| matches!(msg, Message::Tool { tool_call_id, .. } if tool_call_id == &call.id),
+                );
+                if already_observed {
+                    continue;
+                }
+                let mut insert_idx = assistant_idx + 1;
+                while insert_idx < round_end {
+                    let Some(Message::Tool {
+                        tool_call_id: existing_id,
+                        ..
+                    }) = self.messages.get(insert_idx)
+                    else {
+                        break;
+                    };
+                    let existing_pos = tool_calls
+                        .iter()
+                        .position(|item| item.id == *existing_id)
+                        .unwrap_or(usize::MAX);
+                    if existing_pos > call_pos {
+                        break;
+                    }
+                    insert_idx += 1;
+                }
+                let content = "turn interrupted before tool execution completed; tool did not produce a result".to_owned();
+                self.insert_tool_message(
+                    insert_idx,
+                    Message::Tool {
+                        tool_call_id: call.id.clone(),
+                        name: Some(call.name.clone()),
+                        content: content.clone(),
+                    },
+                );
+                self.text.push_str("[tool]\n");
+                self.text.push_str(&content);
+                self.text.push('\n');
+                round_end += 1;
+            }
+        }
     }
 }
 
@@ -943,6 +1020,7 @@ impl SessionRuntimeService {
             queue_status: None,
             compaction_failures: Arc::new(Mutex::new(HashMap::new())),
             pending_reminders: Arc::new(Mutex::new(HashMap::new())),
+            observed_usage: Arc::new(Mutex::new(HashMap::new())),
             progress: None,
             verification: None,
             lease_ttl_ms: 60_000,
@@ -1006,13 +1084,10 @@ impl SessionRuntimeService {
         &self,
         session_id: SessionId,
     ) -> Result<latte_core::ContextUsage, SessionRuntimeError> {
-        // Match the semantic projection window every request build consumes:
-        // newest compact summary plus its verbatim retained suffix, then the
-        // newer cards. A raw tail page would undercount the kept suffix and
-        // report inflated discard counts.
-        let snapshot = self
-            .engine
-            .session_snapshot_projection_v2(session_id, 500)?;
+        // Match the complete semantic projection window every request build
+        // consumes: newest compact summary plus its verbatim retained suffix,
+        // or the full paged history when uncompacted past 500 cards.
+        let snapshot = self.load_projection_full(session_id)?;
         let profile = self.resolved_profile(&snapshot.binding)?;
         let policy = profile.history_policy();
         let budget = policy.budget()?;
@@ -1032,7 +1107,7 @@ impl SessionRuntimeService {
         messages.push(system);
         messages.extend(fit.messages);
         let used_bytes = wire_bytes(&messages)?;
-        Ok(profile.profile().context.usage(used_bytes, discarded))
+        Ok(self.calibrated_context_usage(session_id, &snapshot, &profile, used_bytes, discarded))
     }
 
     /// Builds the typed `nothing_to_compact` result around an unchanged
@@ -1088,7 +1163,7 @@ impl SessionRuntimeService {
         use latte_core::{ManualCompactionIdleReason as Reason, ManualCompactionTier as Tier};
 
         let snapshot = self.load_full(session_id)?;
-        if snapshot.lifecycle != SessionLifecycle::Ready {
+        if !latte_core::snapshot_accepts_idle_follow_up(&snapshot) {
             return Err(SessionRuntimeError::InvalidState);
         }
         let Some(turn) = snapshot.turns.last().cloned() else {
@@ -1117,42 +1192,68 @@ impl SessionRuntimeService {
             return Ok(Self::manual_idle(snapshot, Reason::BreakerTripped));
         }
         // Forced below the watermark: unlike pre-turn compaction every
-        // segment is movable (there is no open prompt), and the verbatim
-        // suffix follows the same whole-segment retain_ratio contract.
-        let Some(boundary) =
-            Self::proactive_retain_boundary(&segments, budget, compaction.retain_ratio, 0)?
-        else {
+        // segment is movable (there is no open prompt). When total history is
+        // still below the automatic `retain_ratio` allowance (or only an
+        // earlier summary sits ahead of `retain_ratio`), explicit manual
+        // `/compact` shrinks the retained suffix down to just the whole newest
+        // turn so any 2+-turn conversation compacts on user demand without
+        // ever splitting a single multi-segment turn (`WaitingInput`) in half.
+        let mut boundary =
+            Self::proactive_retain_boundary(&segments, budget, compaction.retain_ratio, 0)?;
+        if boundary.is_none_or(|b| segments[..b].iter().all(|segment| segment.from_summary))
+            && let Some(last) = segments.last()
+        {
+            let mut whole_newest_turn = segments.len() - 1;
+            if let Some(newest_tid) = last.turn_id {
+                while whole_newest_turn > 0
+                    && !segments[whole_newest_turn - 1].from_summary
+                    && segments[whole_newest_turn - 1].turn_id == Some(newest_tid)
+                {
+                    whole_newest_turn -= 1;
+                }
+            }
+            boundary = (whole_newest_turn > 0).then_some(whole_newest_turn);
+        }
+        let manual_suffix = format!(":manual:{}", snapshot.session_revision);
+        let Some(boundary) = boundary else {
+            if compaction.strategy == latte_core::CompactionStrategy::ElideToolResultsThenSummarize
+            {
+                let (elided_single, sequences) =
+                    Self::elide_open_turn_older_results(&segments, true);
+                if !sequences.is_empty() {
+                    let messages =
+                        Self::assemble_request(&system, None, &elided_single, &volatile, None);
+                    if Self::enforce_budget(messages.clone(), &policy).is_ok() {
+                        let lease = self.acquire(session_id)?;
+                        let prepared = PreparedHistory::Elided {
+                            messages,
+                            sequences,
+                        };
+                        let committed = self.append_prepared_history_card(
+                            session_id,
+                            turn.turn_id,
+                            snapshot,
+                            turn.turn_revision,
+                            &prepared,
+                            &lease,
+                            &manual_suffix,
+                        )?;
+                        return Ok(Self::manual_compacted(committed, Tier::Elided));
+                    }
+                }
+            }
             return Ok(Self::manual_idle(snapshot, Reason::NothingToCompress));
         };
         // Idempotent repeat (§4.7). The projection carries at most one
         // summary segment — the newest card — and scan places it at the
         // oldest position. When the movable prefix holds ONLY that segment,
-        // no raw history newer than the existing card is being superseded:
-        // re-running would just re-summarize the existing summary while
-        // keeping the identical raw suffix (the retain floor cannot move
-        // past the first raw segment after the card). This is true even when
-        // a new turn landed AFTER the card but stayed entirely inside the
-        // retained suffix. Return the empty state BEFORE acquiring the lease
-        // or spending a summarizer call, and keep the append off any earlier
-        // card's source key. New raw history only reaches this prefix once it
-        // is large enough to cross the retain boundary, and that is a
-        // genuinely productive re-compaction (unique `:manual:N` key below).
+        // no raw history newer than the existing card is being superseded.
         if segments[..boundary]
             .iter()
             .all(|segment| segment.from_summary)
         {
             return Ok(Self::manual_idle(snapshot, Reason::NothingToCompress));
         }
-        // Manual cards may legitimately repeat on the same latest turn (each
-        // productive run absorbs new raw history). The durable source key is
-        // `{turn_id}:…{suffix}` and commit sources are unique per
-        // `(session, source_key)`, so the suffix must be unique per run while
-        // staying scoped to the turn. The turn's current revision advances on
-        // every successful card append, so it is exactly that per-run,
-        // per-turn discriminator — no transcript scan and no kind-specific
-        // counter needed. Both tiers of one invocation share it; a single
-        // invocation appends at most one of the two cards.
-        let manual_suffix = format!(":manual:{}", turn.turn_revision);
         let lease = self.acquire(session_id)?;
         let mut fitting = segments;
         // Tier 1: deterministic elision. A successful manual elision needs no
@@ -1160,8 +1261,17 @@ impl SessionRuntimeService {
         // requested operation. The assembled window must still meet the
         // exact budget; if it does not, fall through to the summary tier.
         if compaction.strategy == latte_core::CompactionStrategy::ElideToolResultsThenSummarize {
+            let has_unelided = fitting[..boundary].iter().any(|segment| {
+                segment.messages.iter().any(|msg| {
+                    matches!(
+                        msg,
+                        Message::Tool { content, .. }
+                            if !content.starts_with("[elided tool result:")
+                    )
+                })
+            });
             let (elided_segments, sequences) = Self::elide_prefix(&fitting, boundary);
-            if !sequences.is_empty() {
+            if has_unelided && !sequences.is_empty() {
                 let messages =
                     Self::assemble_request(&system, None, &elided_segments, &volatile, None);
                 if Self::enforce_budget(messages.clone(), &policy).is_ok() {
@@ -1300,7 +1410,7 @@ impl SessionRuntimeService {
         value: &str,
     ) -> Result<usize, SessionRuntimeError> {
         let snapshot = self.load_full(session_id)?;
-        if snapshot.lifecycle != SessionLifecycle::Ready {
+        if !latte_core::snapshot_accepts_idle_follow_up(&snapshot) {
             return Err(SessionRuntimeError::InvalidState);
         }
         let redacted = redact_session_text(value);
@@ -1465,6 +1575,7 @@ impl SessionRuntimeService {
     /// has been observed and its evidence has been fenced into the handoff.
     #[must_use]
     pub fn with_verification(mut self, plan: VerificationPlan) -> Self {
+        self.engine.enable_required_verification();
         self.verification = Some(plan);
         self
     }
@@ -1497,7 +1608,7 @@ impl SessionRuntimeService {
             latte_core::CreateOutcome::Created(snapshot)
             | latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
         };
-        self.drain_mailbox(snapshot, runner).await
+        Box::pin(self.drain_mailbox(snapshot, runner)).await
     }
 
     /// Starts a new v2 conversation and signals `accept` at the durable-acceptance
@@ -1784,7 +1895,7 @@ impl SessionRuntimeService {
             latte_core::CreateOutcome::Created(snapshot)
             | latte_core::CreateOutcome::Replayed(snapshot) => snapshot,
         };
-        self.drain_mailbox(snapshot, runner).await
+        Box::pin(self.drain_mailbox(snapshot, runner)).await
     }
 
     /// Accepts a follow-up submission and signals `accept` once the follow-up
@@ -1917,7 +2028,7 @@ impl SessionRuntimeService {
             }
         }
         if snapshot.session_revision != expected_session_revision
-            || !snapshot.lifecycle.accepts_follow_up()
+            || !snapshot_accepts_explicit_follow_up(&snapshot)
         {
             signal_accept(
                 accept,
@@ -2549,8 +2660,7 @@ impl SessionRuntimeService {
             .map_err(SessionRuntimeError::ProviderConfiguration)?;
         let snapshot = self.load_full(session_id)?;
         if snapshot.session_revision != expected_session_revision
-            || !snapshot.lifecycle.accepts_follow_up()
-            || snapshot.active_turn_id.is_some()
+            || !snapshot_accepts_explicit_follow_up(&snapshot)
         {
             return Err(SessionRuntimeError::InvalidState);
         }
@@ -2570,7 +2680,6 @@ impl SessionRuntimeService {
     }
 
     /// Provides a non-secret request value and continues the same child.
-    #[allow(clippy::too_many_lines)]
     pub async fn provide_input(
         &self,
         session_id: SessionId,
@@ -2579,6 +2688,64 @@ impl SessionRuntimeService {
         request_id: String,
         value: String,
     ) -> Result<SessionSnapshot, SessionRuntimeError> {
+        let Some((running, messages, volatile, provider, mut runner, lease)) = self
+            .prepare_and_commit_input(
+                session_id,
+                expected_session_revision,
+                expected_turn_revision,
+                request_id,
+                value,
+            )
+            .await?
+        else {
+            return self.load_full(session_id);
+        };
+        // Once `prepare_and_commit_input` succeeds, `ProvideInput` is durably
+        // committed and the turn is actively `Running`. Detach the resumed
+        // provider turn and queue drain onto a spawned task so an HTTP client
+        // timeout or TCP disconnect never aborts the in-flight continuation.
+        let service = self.clone();
+        tokio::spawn(async move {
+            let done = match Box::pin(
+                service.run_provider_turn(running, messages, volatile, provider, lease),
+            )
+            .await
+            {
+                Ok(done) => done,
+                Err(error) => {
+                    runner.mark_closed();
+                    return Err(error);
+                }
+            };
+            Box::pin(service.drain_mailbox(done, runner)).await
+        })
+        .await
+        .map_err(|error| {
+            SessionRuntimeError::History(format!(
+                "input continuation worker terminated unexpectedly: {error}"
+            ))
+        })?
+    }
+
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    async fn prepare_and_commit_input(
+        &self,
+        session_id: SessionId,
+        expected_session_revision: u64,
+        expected_turn_revision: u64,
+        request_id: String,
+        value: String,
+    ) -> Result<
+        Option<(
+            SessionSnapshot,
+            Vec<Message>,
+            VolatileTurnContext,
+            Arc<dyn Provider>,
+            SessionRunnerGuard,
+            SessionLeaseGuard,
+        )>,
+        SessionRuntimeError,
+    > {
         let snapshot = self.load_full(session_id)?;
         let turn_id = snapshot
             .active_turn_id
@@ -2633,7 +2800,10 @@ impl SessionRuntimeService {
             | PreparedHistory::Degraded(messages)
             | PreparedHistory::Elided { messages, .. }
             | PreparedHistory::Summarized { messages, .. } => messages.clone(),
-            PreparedHistory::Cancelled => return prep_guard.finish_cancelled(),
+            PreparedHistory::Cancelled => {
+                let _ = prep_guard.finish_cancelled()?;
+                return Ok(None);
+            }
         };
         let provider = (self.provider)(&snapshot.binding)
             .map_err(SessionRuntimeError::ProviderConfiguration)?;
@@ -2662,12 +2832,7 @@ impl SessionRuntimeService {
             }
         };
         // Same compaction contract as a new child: persist the summary (or
-        // its failure audit) before the provider sees the request. The
-        // ProvideInput commit advanced both the session revision and the
-        // turn revision, so the append CASes on `running`'s fresh values and
-        // the turn continues from the commit's returned snapshot — same
-        // mechanism as the tool-round appends. A storage failure fails the
-        // turn visibly instead of running it against an unpersisted summary.
+        // its failure audit) before the provider sees the request.
         let running_turn_revision = active_turn_revision(&running)?;
         let running = match self.append_prepared_history_card(
             session_id,
@@ -2684,22 +2849,14 @@ impl SessionRuntimeService {
                 return Err(error);
             }
         };
-        let done = match Box::pin(self.run_provider_turn(
+        Ok(Some((
             running,
             messages,
             volatile,
             provider.provider,
+            runner,
             lease,
-        ))
-        .await
-        {
-            Ok(done) => done,
-            Err(error) => {
-                runner.mark_closed();
-                return Err(error);
-            }
-        };
-        Box::pin(self.drain_mailbox(done, runner)).await
+        )))
     }
 
     /// Resolves a durable v2 effect permission. Allow consumes the exact
@@ -2756,6 +2913,8 @@ impl SessionRuntimeService {
         // same contract as provide_input.
         let mut runner = self.ensure_runner(session_id);
         let resumed = async {
+            let pre_active =
+                allow.then(|| ActiveCancellationGuard::register(&self.active, session_id, None));
             let resolved = self.engine.resolve_session_effect_permission(
                 session_id,
                 turn_id,
@@ -2803,14 +2962,24 @@ impl SessionRuntimeService {
             // provider tool round. The view is redacted, but its call ID + round ID
             // are enough to find that queue; executable input remains engine-only.
             let continuation = (!verification)
-                .then(|| tool_round_for_call(&resolved, expected_round_id, &view.tool_call_id))
+                .then(|| {
+                    tool_round_for_call(&resolved, expected_round_id, &view.tool_call_id).or_else(
+                        |_| {
+                            let full = self.load_projection_full(session_id)?;
+                            tool_round_for_call(&full, expected_round_id, &view.tool_call_id)
+                        },
+                    )
+                })
                 .transpose()?;
-            let after_effect = self.execute_and_observe_effect(started, &lease).await?;
+            let after_effect = self
+                .execute_and_observe_effect(started, &lease, pre_active)
+                .await?;
             if after_effect.lifecycle != SessionLifecycle::Running {
                 return Ok(after_effect);
             }
             if verification {
-                return self.finish_verification(&after_effect, &view, &lease);
+                return Box::pin(self.finish_verification_async(&after_effect, &view, &lease))
+                    .await;
             }
             let position = continuation.ok_or_else(|| {
                 SessionRuntimeError::Effect("provider tool continuation is missing".into())
@@ -2820,11 +2989,10 @@ impl SessionRuntimeService {
                     "provider was not resolved before effect approval".into(),
                 )
             })?;
-            // Rebuild the request from the durable snapshot. The volatile
-            // repository tail is deterministic and gets re-inserted before
-            // the active turn; the one-shot reminder is gone (it was
-            // consumed at turn start or lost with a restart) and must not
-            // resurface.
+            // Rebuild the request from the complete semantic projection window
+            // (never the 500-card commit tail, which would truncate early turns
+            // or drop an older `CompactSummary` card past 500 entries).
+            let projection = self.load_projection_full(session_id)?;
             let profile = self.resolved_profile(&after_effect.binding)?;
             let head = Self::build_system_head(&profile)?;
             let focus = after_effect.focus.as_deref().map(Path::new);
@@ -2838,7 +3006,7 @@ impl SessionRuntimeService {
             let active_turn = after_effect
                 .active_turn_id
                 .ok_or(SessionRuntimeError::InvalidState)?;
-            let segments = Self::scan_history_segments(&after_effect);
+            let segments = Self::scan_history_segments(&projection);
             let budget = profile.history_policy().budget()?;
             let fit_entries = volatile.place_entries(&segments, Some(active_turn), None);
             let fit = Self::fit_request(&head, &fit_entries, budget)?;
@@ -2974,6 +3142,74 @@ impl SessionRuntimeService {
         expected_session_revision: u64,
         expected_turn_revision: u64,
     ) -> Result<SessionSnapshot, SessionRuntimeError> {
+        let (snapshot, turn_id, turn_revision) = self.validate_cancel_fence(
+            session_id,
+            expected_session_revision,
+            expected_turn_revision,
+        )?;
+        if let Some(signalled) = self.try_signal_active_cancellation(session_id) {
+            return signalled;
+        }
+        let lease = self.acquire_parked(session_id)?;
+        self.commit_parked_cancel(
+            session_id,
+            turn_id,
+            snapshot.session_revision,
+            turn_revision,
+            lease,
+        )
+    }
+
+    /// Async counterpart to [`Self::cancel_durable`] for Tokio server handlers.
+    /// Yields back to the Tokio executor with `tokio::time::sleep` while a
+    /// `Running` turn settles between steps or a parked turn unwinds its lease,
+    /// so single-worker runtimes never starve the task registering its
+    /// `ActiveCancellationGuard`.
+    pub async fn cancel_durable_async(
+        &self,
+        session_id: SessionId,
+        expected_session_revision: u64,
+        expected_turn_revision: u64,
+    ) -> Result<SessionSnapshot, SessionRuntimeError> {
+        let (mut current_snapshot, turn_id, mut current_turn_revision) = self
+            .validate_cancel_fence(
+                session_id,
+                expected_session_revision,
+                expected_turn_revision,
+            )?;
+        let settle_deadline = Instant::now() + Duration::from_millis(Self::PARKED_LEASE_SETTLE_MS);
+        loop {
+            if let Some(signalled) = self.try_signal_active_cancellation(session_id) {
+                return signalled;
+            }
+            if current_snapshot.lifecycle != SessionLifecycle::Running
+                || Instant::now() >= settle_deadline
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(RESIDUE_SETTLE_INTERVAL_MS)).await;
+            current_snapshot = self.load_full(session_id)?;
+            if current_snapshot.active_turn_id != Some(turn_id) {
+                return Err(SessionRuntimeError::InvalidState);
+            }
+            current_turn_revision = active_turn_revision(&current_snapshot)?;
+        }
+        let lease = self.acquire_parked_async(session_id).await?;
+        self.commit_parked_cancel(
+            session_id,
+            turn_id,
+            current_snapshot.session_revision,
+            current_turn_revision,
+            lease,
+        )
+    }
+
+    fn validate_cancel_fence(
+        &self,
+        session_id: SessionId,
+        expected_session_revision: u64,
+        expected_turn_revision: u64,
+    ) -> Result<(SessionSnapshot, TurnId, u64), SessionRuntimeError> {
         let snapshot = self.load_full(session_id)?;
         let turn_id = snapshot
             .active_turn_id
@@ -2984,29 +3220,37 @@ impl SessionRuntimeService {
             .find(|turn| turn.turn_id == turn_id)
             .ok_or(SessionRuntimeError::InvalidState)?
             .turn_revision;
-        // Fence the caller's expectation against the authoritative snapshot
-        // before signalling or committing any cancellation.
         if snapshot.session_revision != expected_session_revision
             || turn_revision != expected_turn_revision
         {
             return Err(SessionRuntimeError::InvalidState);
         }
-        // Hold the active-map lock across the fence recheck and signal so no
-        // concurrent state advance can slip between validation and
-        // cancellation.
-        {
-            let active = self.active.lock().expect("active mutex poisoned");
-            if let Some(token) = active.get(&session_id) {
-                token.cancel();
-                drop(active);
-                return self.load_full(session_id);
-            }
-        }
-        let lease = self.acquire_parked(session_id)?;
+        Ok((snapshot, turn_id, turn_revision))
+    }
+
+    fn try_signal_active_cancellation(
+        &self,
+        session_id: SessionId,
+    ) -> Option<Result<SessionSnapshot, SessionRuntimeError>> {
+        let active = self.active.lock().expect("active mutex poisoned");
+        let token = active.get(&session_id)?.clone();
+        token.cancel();
+        drop(active);
+        Some(self.load_full(session_id))
+    }
+
+    fn commit_parked_cancel(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        session_revision: u64,
+        turn_revision: u64,
+        lease: SessionLeaseGuard,
+    ) -> Result<SessionSnapshot, SessionRuntimeError> {
         let snapshot = self.commit(
             session_id,
             turn_id,
-            snapshot.session_revision,
+            session_revision,
             turn_revision,
             CommitSessionTurnUpdate::Interrupt {
                 source_key: format!("{turn_id}:cancel"),
@@ -3014,12 +3258,6 @@ impl SessionRuntimeService {
             },
             &lease,
         )?;
-        // The cancelled turn can no longer execute prompts queued while it
-        // was parked or running — and this path bypasses drain, so the
-        // intake is taken out here with the same durable audit trace the
-        // terminal drain leaves (issue #22). The interrupt commit released
-        // the cancellation lease, so drop its inert guard first and let the
-        // audit acquire a fresh lease of its own.
         drop(lease);
         Ok(self.audit_terminal_discard(&snapshot, {
             let mut mailboxes = self.mailboxes.lock().expect("mailbox mutex poisoned");
@@ -3283,10 +3521,8 @@ impl SessionRuntimeService {
             discard_at
         } else {
             let used_bytes = wire_bytes(&plain)?;
-            if !profile
-                .profile()
-                .context
-                .usage(used_bytes, 0)
+            if !self
+                .calibrated_context_usage(snapshot.session_id, snapshot, &profile, used_bytes, 0)
                 .proactive_compaction_due
             {
                 return Ok(PreparedHistory::Complete(plain));
@@ -3311,12 +3547,14 @@ impl SessionRuntimeService {
             prompt,
             prompt_message: &prompt_message,
         };
+        let observed_density = self.latest_observed_density(snapshot.session_id, snapshot);
         let (elided, fitting) = Self::apply_pre_turn_elision(
             compaction.strategy,
             history,
             boundary,
             reactive,
             &fit_env,
+            observed_density,
         )?;
         if let Some(prepared) = elided {
             return Ok(prepared);
@@ -3349,6 +3587,7 @@ impl SessionRuntimeService {
         boundary: usize,
         reactive: bool,
         env: &PreTurnFitEnv<'_>,
+        observed_density: Option<ObservedTokenDensity>,
     ) -> Result<(Option<PreparedHistory>, Vec<HistorySegment>), SessionRuntimeError> {
         if strategy != latte_core::CompactionStrategy::ElideToolResultsThenSummarize {
             return Ok((None, history));
@@ -3375,10 +3614,7 @@ impl SessionRuntimeService {
                 env.volatile,
                 Some(env.prompt_message),
             ))?;
-            !env.profile
-                .profile()
-                .context
-                .usage(used, 0)
+            !Self::calibrated_context_usage_with_density(env.profile, observed_density, used, 0)
                 .proactive_compaction_due
         };
         if !cured {
@@ -3603,48 +3839,39 @@ impl SessionRuntimeService {
         let mut next: Vec<HistorySegment> = segments.to_vec();
         let mut sequences: Vec<u64> = Vec::new();
         for segment in next.iter_mut().take(boundary) {
-            // Capture originals before mutating: (sequence, id, original).
-            let targets: Vec<(u64, String, String)> = segment
-                .tool_results
-                .iter()
-                .filter_map(|(seq, id)| {
-                    segment.messages.iter().find_map(|message| match message {
-                        Message::Tool {
-                            tool_call_id,
-                            content,
-                            ..
-                        } if tool_call_id == id => Some((*seq, id.clone(), content.clone())),
-                        _ => None,
-                    })
-                })
-                .collect();
-            for (seq, id, original) in &targets {
-                let mut name = None;
-                for message in &mut segment.messages {
-                    if let Message::Tool {
-                        tool_call_id,
-                        name: tool_name,
-                        content,
-                    } = message
-                        && tool_call_id == id
-                    {
-                        name.clone_from(tool_name);
-                        let payload = serde_json::from_str::<serde_json::Value>(original)
-                            .unwrap_or(serde_json::json!({}));
-                        let skeleton =
-                            Self::elided_tool_skeleton(name.as_deref(), original, &payload);
-                        *content = skeleton;
-                    }
+            for message in &mut segment.messages {
+                if let Message::Assistant {
+                    reasoning_content,
+                    thinking_blocks,
+                    ..
+                } = message
+                {
+                    *reasoning_content = None;
+                    thinking_blocks.clear();
                 }
-                let payload = serde_json::from_str::<serde_json::Value>(original)
+            }
+            for &(seq, msg_idx) in &segment.tool_results {
+                let Some(Message::Tool {
+                    name: tool_name,
+                    content,
+                    ..
+                }) = segment.messages.get_mut(msg_idx)
+                else {
+                    continue;
+                };
+                if content.starts_with("[elided tool result:") {
+                    continue;
+                }
+                let original = content.clone();
+                let payload = serde_json::from_str::<serde_json::Value>(&original)
                     .unwrap_or(serde_json::json!({}));
-                let skeleton = Self::elided_tool_skeleton(name.as_deref(), original, &payload);
+                let skeleton =
+                    Self::elided_tool_skeleton(tool_name.as_deref(), &original, &payload);
                 let original_line = format!("[tool]\n{original}\n");
                 let skeleton_line = format!("[tool]\n{skeleton}\n");
-                // All occurrences of one result body belong to this same
-                // recorded result in the bounded text; replace each.
-                segment.text = segment.text.replace(&original_line, &skeleton_line);
-                sequences.push(*seq);
+                *content = skeleton;
+                segment.text = segment.text.replacen(&original_line, &skeleton_line, 1);
+                sequences.push(seq);
             }
         }
         (next, sequences)
@@ -3667,6 +3894,15 @@ impl SessionRuntimeService {
         lease: Option<&SessionLeaseGuard>,
         cancelled_on_drop: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<SummaryOutcome, SessionRuntimeError> {
+        type SummaryAttemptResult = Result<
+            (
+                bool,
+                Result<crate::provider::ProviderResponse, crate::provider::ProviderError>,
+            ),
+            SessionRuntimeError,
+        >;
+        type SummaryAttemptFuture<'a> =
+            std::pin::Pin<Box<dyn std::future::Future<Output = SummaryAttemptResult> + Send + 'a>>;
         let Ok(profile) = self.resolved_profile(&snapshot.binding) else {
             return Ok(SummaryOutcome::Degraded);
         };
@@ -3678,7 +3914,17 @@ impl SessionRuntimeService {
         };
         let budget = profile.history_policy().budget().unwrap_or(0);
         let max_source_bytes = profile.compaction().max_summary_source_bytes;
-        let (messages, tools) = if profile.compaction().reuse_prefix
+        let fallback_messages = || {
+            vec![
+                Message::System {
+                    content: instructions.clone(),
+                },
+                Message::User {
+                    content: source_text.to_owned(),
+                },
+            ]
+        };
+        let (messages, tools, used_warm_prefix) = if profile.compaction().reuse_prefix
             && let Some((prefix, repo_context_idx)) = warm_prefix.filter(|(p, _)| !p.is_empty())
         {
             let history_slice: Vec<Message> = prefix
@@ -3704,100 +3950,113 @@ impl SessionRuntimeService {
                 ),
             });
             if within_source_cap && wire_bytes(&candidate).is_ok_and(|bytes| bytes <= budget) {
-                (candidate, self.engine.tool_descriptors())
+                (candidate, self.engine.tool_descriptors(), true)
             } else {
-                (
-                    vec![
-                        Message::System {
-                            content: instructions,
-                        },
-                        Message::User {
-                            content: source_text.to_owned(),
-                        },
-                    ],
-                    Vec::new(),
-                )
+                (fallback_messages(), Vec::new(), false)
             }
         } else {
-            (
-                vec![
-                    Message::System {
-                        content: instructions,
-                    },
-                    Message::User {
-                        content: source_text.to_owned(),
-                    },
-                ],
-                Vec::new(),
-            )
+            (fallback_messages(), Vec::new(), false)
         };
-        // Reuses the per-session active-cancellation slot via an RAII guard:
-        // preparation is strictly serial, and dropping the request future
-        // (e.g. when an HTTP caller disconnects mid-summary) cancels and
-        // unregisters the token immediately so no orphan remains in `active`.
-        let (active_guard, cancellation) =
-            ActiveCancellationGuard::register(&self.active, snapshot.session_id, cancelled_on_drop);
-        let output = provider.provider.complete(
-            ProviderRequest {
-                messages,
-                tools,
-                session_ref: crate::provider::session_ref_for(snapshot.session_id),
-            },
-            ProviderContext {
-                deadline: Instant::now()
-                    + Duration::from_millis(profile.history_policy().provider_timeout_ms),
-                cancellation: cancellation.clone(),
-                events: None,
-            },
-        );
-        tokio::pin!(output);
-        let completed = if let Some(lease) = lease {
-            // Manual, resumed-input, and between-rounds compaction await this
-            // provider call while holding the session lease: keep renewing on
-            // the same heartbeat cadence until `output` resolves (including any
-            // post-cancel body drain) so the subsequent commit stays fenced.
-            let heartbeat = tokio::time::sleep(self.heartbeat_interval());
-            tokio::pin!(heartbeat);
-            loop {
-                tokio::select! {
-                    completed = &mut output => break completed,
-                    () = &mut heartbeat => {
-                        if self
-                            .engine
-                            .renew_lease(lease, now_ms(), self.authority_ttl())
-                            .is_err()
-                        {
-                            cancellation.cancel();
-                            let _ = output.await;
-                            let _ = active_guard.finish();
-                            return Err(self.recover_lease_loss(
-                                snapshot,
-                                lease,
-                                "context summarization",
-                            ));
+        let run_one_summary = |req_messages: Vec<Message>,
+                               req_tools: Vec<latte_engine::ToolDescriptor>|
+         -> SummaryAttemptFuture<'_> {
+            let provider = provider.provider.clone();
+            let cancelled_flag = cancelled_on_drop.clone();
+            let timeout_ms = profile.history_policy().provider_timeout_ms;
+            Box::pin(async move {
+                let (active_guard, cancellation) = ActiveCancellationGuard::register(
+                    &self.active,
+                    snapshot.session_id,
+                    cancelled_flag,
+                );
+                let output = provider.complete_text_only(
+                    ProviderRequest {
+                        messages: req_messages,
+                        tools: req_tools,
+                        session_ref: crate::provider::session_ref_for(snapshot.session_id),
+                    },
+                    ProviderContext {
+                        deadline: Instant::now() + Duration::from_millis(timeout_ms),
+                        cancellation: cancellation.clone(),
+                        events: None,
+                    },
+                );
+                tokio::pin!(output);
+                let completed = if let Some(lease) = lease {
+                    let heartbeat = tokio::time::sleep(self.heartbeat_interval());
+                    tokio::pin!(heartbeat);
+                    loop {
+                        tokio::select! {
+                            completed = &mut output => break completed,
+                            () = &mut heartbeat => {
+                                if self
+                                    .engine
+                                    .renew_lease(lease, now_ms(), self.authority_ttl())
+                                    .is_err()
+                                {
+                                    cancellation.cancel();
+                                    let _ = output.await;
+                                    let _ = active_guard.finish();
+                                    return Err(self.recover_lease_loss(
+                                        snapshot,
+                                        lease,
+                                        "context summarization",
+                                    ));
+                                }
+                                heartbeat
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + self.heartbeat_interval());
+                            }
                         }
-                        heartbeat
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + self.heartbeat_interval());
                     }
-                }
-            }
-        } else {
-            output.await
+                } else {
+                    output.await
+                };
+                let cancelled = active_guard.finish();
+                Ok((cancelled, completed))
+            })
         };
-        let cancelled = active_guard.finish();
+
+        let (cancelled, completed) = run_one_summary(messages, tools).await?;
         if cancelled || matches!(completed, Err(ProviderError::Cancelled)) {
             return Ok(SummaryOutcome::Cancelled);
         }
-        let Some(message) = completed.ok().and_then(|response| response.message) else {
-            return Ok(SummaryOutcome::Degraded);
-        };
-        let trimmed = message.trim();
-        if trimmed.is_empty() {
-            Ok(SummaryOutcome::Degraded)
-        } else {
-            Ok(SummaryOutcome::Summary(redact_session_text(trimmed)))
+        if let Some(text) = completed
+            .as_ref()
+            .ok()
+            .and_then(|resp| resp.message.as_deref())
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            return Ok(SummaryOutcome::Summary(redact_session_text(text)));
         }
+        let should_retry_tool_free = used_warm_prefix
+            && match &completed {
+                Ok(resp) => !resp.tool_calls.is_empty(),
+                Err(ProviderError::Http {
+                    status: 400 | 422, ..
+                }) => true,
+                _ => false,
+            };
+        if should_retry_tool_free {
+            // If a gateway rejected `tool_choice: "none"` or still emitted a
+            // tool call with no text on the warm-prefix path, retry once with
+            // the tool-free bounded source text before charging the breaker.
+            let (fb_cancelled, fb_completed) =
+                run_one_summary(fallback_messages(), Vec::new()).await?;
+            if fb_cancelled || matches!(fb_completed, Err(ProviderError::Cancelled)) {
+                return Ok(SummaryOutcome::Cancelled);
+            }
+            if let Some(text) = fb_completed
+                .ok()
+                .and_then(|resp| resp.message)
+                .map(|m| m.trim().to_owned())
+                .filter(|m| !m.is_empty())
+            {
+                return Ok(SummaryOutcome::Summary(redact_session_text(&text)));
+            }
+        }
+        Ok(SummaryOutcome::Degraded)
     }
 
     fn scan_history_segments(snapshot: &SessionSnapshot) -> Vec<HistorySegment> {
@@ -3829,6 +4088,7 @@ impl SessionRuntimeService {
             for entry in entries {
                 Self::apply_entry(&mut segments, entry, &elided);
             }
+            Self::repair_closed_history_segments(&mut segments, snapshot.active_turn_id);
             return segments;
         };
         // Retained entries are identified SEMANTICALLY by the newest card's
@@ -3869,7 +4129,85 @@ impl SessionRuntimeService {
         {
             Self::apply_entry(&mut projected, entry, &elided);
         }
+        Self::repair_closed_history_segments(&mut projected, snapshot.active_turn_id);
         projected
+    }
+
+    fn repair_closed_history_segments(
+        segments: &mut [HistorySegment],
+        active_turn_id: Option<TurnId>,
+    ) {
+        for segment in segments {
+            if !segment.from_summary
+                && (active_turn_id.is_none() || segment.turn_id != active_turn_id)
+            {
+                segment.repair_unanswered_tool_rounds();
+                // Completed prior turns drop raw OpenAI-family `reasoning_content`
+                // on replay (matching DeepSeek/Kimi multi-turn CoT rules and
+                // avoiding unbounded stale reasoning accumulation across turns)
+                // while retaining signed Anthropic `thinking_blocks` on recent
+                // non-elided turns to preserve prompt-cache prefixes.
+                for message in &mut segment.messages {
+                    if let Message::Assistant {
+                        reasoning_content, ..
+                    } = message
+                    {
+                        *reasoning_content = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Skeletonizes completed tool results within the currently open turn
+    /// segment when a single tool-heavy turn hits context pressure with no
+    /// older completed turns left to summarize. Proactive mid-turn elision
+    /// keeps the latest completed tool batch verbatim (`include_latest == false`);
+    /// forced overflow recovery falls back to including the latest completed
+    /// batch (`include_latest == true`) when no earlier open-turn batch exists.
+    fn elide_open_turn_older_results(
+        segments: &[HistorySegment],
+        include_latest: bool,
+    ) -> (Vec<HistorySegment>, Vec<u64>) {
+        let mut next = segments.to_vec();
+        let mut sequences = Vec::new();
+        let Some(open) = next.last_mut().filter(|seg| !seg.from_summary) else {
+            return (next, sequences);
+        };
+        let Some(&(latest_assistant_idx, _)) = open.assistant_rounds.last() else {
+            return (next, sequences);
+        };
+        let scan_limit = if include_latest {
+            open.messages.len()
+        } else {
+            latest_assistant_idx
+        };
+        for &(seq, msg_idx) in &open.tool_results {
+            if msg_idx >= scan_limit {
+                continue;
+            }
+            let Some(Message::Tool {
+                name: tool_name,
+                content,
+                ..
+            }) = open.messages.get_mut(msg_idx)
+            else {
+                continue;
+            };
+            if content.starts_with("[elided tool result:") {
+                continue;
+            }
+            let original = content.clone();
+            let payload = serde_json::from_str::<serde_json::Value>(&original)
+                .unwrap_or(serde_json::json!({}));
+            let skeleton = Self::elided_tool_skeleton(tool_name.as_deref(), &original, &payload);
+            let original_line = format!("[tool]\n{original}\n");
+            let skeleton_line = format!("[tool]\n{skeleton}\n");
+            *content = skeleton;
+            open.text = open.text.replacen(&original_line, &skeleton_line, 1);
+            sequences.push(seq);
+        }
+        (next, sequences)
     }
 
     /// Reads the `tool_result_sequences` list of one `ToolResultElision`
@@ -4073,7 +4411,7 @@ impl SessionRuntimeService {
         } else {
             segment.max_sequence.unwrap_or(entry.sequence)
         };
-        segment.push_tool_result(entry.sequence, tool_call_id);
+        segment.push_tool_result(entry.sequence, insert_idx);
         segment.push_text(&format!("[tool]\n{content}\n"), seq_for_bounds);
     }
 
@@ -4111,12 +4449,30 @@ impl SessionRuntimeService {
                         .and_then(|payload| payload.get("reasoning_content"))
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_owned);
-                    let thinking_blocks = entry
+                    let mut thinking_blocks: Vec<crate::provider::ThinkingBlock> = entry
                         .payload
                         .as_ref()
                         .and_then(|payload| payload.get("thinking_blocks"))
                         .and_then(|blocks| serde_json::from_value(blocks.clone()).ok())
                         .unwrap_or_default();
+                    let has_signed_thinking = thinking_blocks.iter().any(|block| match block {
+                        crate::provider::ThinkingBlock::Thinking { signature, .. } => {
+                            signature.as_deref().is_some_and(|sig| !sig.is_empty())
+                        }
+                        crate::provider::ThinkingBlock::RedactedThinking { data } => {
+                            !data.is_empty()
+                        }
+                    });
+                    if !has_signed_thinking {
+                        // Secret redaction clears `signature` on tainted thinking
+                        // blocks before writing to SQLite while preserving the
+                        // redacted text for UI display. Drop purely unsigned
+                        // blocks on reload so resuming across `WaitingPermission`
+                        // never fails with an unsigned-thinking replay error,
+                        // while preserving mixed signed+unsigned lists so
+                        // integrity checks fail closed.
+                        thinking_blocks.clear();
+                    }
                     let round_id = entry
                         .payload
                         .as_ref()
@@ -4572,6 +4928,7 @@ impl SessionRuntimeService {
         if prepared.policy == latte_engine::SessionEffectPolicy::Ask {
             return Ok(prepared.snapshot);
         }
+        let pre_active = ActiveCancellationGuard::register(&self.active, snapshot.session_id, None);
         let started = self.engine.start_session_effect(
             session_effect_start_request(
                 &prepared.snapshot,
@@ -4583,18 +4940,69 @@ impl SessionRuntimeService {
             now_ms(),
         )?;
         let view = started.view.clone();
-        let observed = self.execute_and_observe_effect(started, lease).await?;
+        let observed = self
+            .execute_and_observe_effect(started, lease, Some(pre_active))
+            .await?;
         if observed.lifecycle != SessionLifecycle::Running {
             return Ok(observed);
         }
-        self.finish_verification(&observed, &view, lease)
+        Box::pin(self.finish_verification_async(&observed, &view, lease)).await
     }
 
+    async fn finish_verification_async(
+        &self,
+        snapshot: &SessionSnapshot,
+        view: &EffectView,
+        lease: &Lease,
+    ) -> Result<SessionSnapshot, SessionRuntimeError> {
+        let (active_guard, cancellation) =
+            ActiveCancellationGuard::register(&self.active, snapshot.session_id, None);
+        let service = self.clone();
+        let owned_snapshot = snapshot.clone();
+        let owned_view = view.clone();
+        let owned_lease = lease.clone();
+        let result = self
+            .await_blocking_with_lease(
+                lease,
+                snapshot,
+                "verification completion",
+                &active_guard,
+                &cancellation,
+                move |token| {
+                    service.finish_verification_inner(
+                        &owned_snapshot,
+                        &owned_view,
+                        &owned_lease,
+                        &token,
+                    )
+                },
+            )
+            .await;
+        let cancelled = cancellation.is_cancelled();
+        let _ = active_guard.finish();
+        match result {
+            Ok(Ok(completed)) => Ok(completed),
+            Ok(Err(_error)) if cancelled => self.interrupt_finalization(snapshot, lease),
+            Ok(Err(error)) | Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(test)]
     fn finish_verification(
         &self,
         snapshot: &SessionSnapshot,
         view: &EffectView,
         lease: &Lease,
+    ) -> Result<SessionSnapshot, SessionRuntimeError> {
+        self.finish_verification_inner(snapshot, view, lease, &CancellationToken::new())
+    }
+
+    fn finish_verification_inner(
+        &self,
+        snapshot: &SessionSnapshot,
+        view: &EffectView,
+        lease: &Lease,
+        cancellation: &CancellationToken,
     ) -> Result<SessionSnapshot, SessionRuntimeError> {
         let turn_id = snapshot
             .active_turn_id
@@ -4609,13 +5017,14 @@ impl SessionRuntimeService {
                     "verification observation is not a process result".into(),
                 )
             })?;
-        self.engine.record_session_verification(
+        self.engine.record_session_verification_cancellable(
             turn_id,
             turn_revision,
             &view.effect_id,
             &output,
             lease,
             now_ms(),
+            cancellation,
         )?;
         if !output.command_succeeded() {
             let detail = if output.stderr.trim().is_empty() {
@@ -4652,7 +5061,14 @@ impl SessionRuntimeService {
             })?
             .to_owned();
         self.engine
-            .complete_session_verified(snapshot, summary, view.effect_id.clone(), lease, now_ms())
+            .complete_session_verified_cancellable(
+                snapshot,
+                summary,
+                view.effect_id.clone(),
+                lease,
+                now_ms(),
+                cancellation,
+            )
             .map_err(Into::into)
     }
 
@@ -4716,6 +5132,9 @@ impl SessionRuntimeService {
             && let Ok(serialized) = serde_json::to_value(&redacted_thinking_blocks)
         {
             payload_obj["thinking_blocks"] = serialized;
+        }
+        if let Some(usage_json) = Self::observed_usage_payload(&response.usage, &messages) {
+            payload_obj["usage"] = usage_json;
         }
         let current = self.commit(
             session_id,
@@ -4815,6 +5234,8 @@ impl SessionRuntimeService {
             if prepared.policy == latte_engine::SessionEffectPolicy::Ask {
                 return Ok(ToolBatchOutcome::Parked(current));
             }
+            let pre_active =
+                ActiveCancellationGuard::register(&self.active, current.session_id, None);
             let started = self.engine.start_session_effect(
                 session_effect_start_request(
                     &current,
@@ -4831,7 +5252,9 @@ impl SessionRuntimeService {
                 lease,
                 now_ms(),
             )?;
-            current = self.execute_and_observe_effect(started, lease).await?;
+            current = self
+                .execute_and_observe_effect(started, lease, Some(pre_active))
+                .await?;
             if current.lifecycle != SessionLifecycle::Running {
                 return Ok(ToolBatchOutcome::Parked(current));
             }
@@ -4855,10 +5278,11 @@ impl SessionRuntimeService {
         &self,
         started: SessionEffectStarted,
         lease: &Lease,
+        pre_active: Option<(ActiveCancellationGuard, CancellationToken)>,
     ) -> Result<SessionSnapshot, SessionRuntimeError> {
         let session_id = started.snapshot.session_id;
-        let (active_guard, cancellation) =
-            ActiveCancellationGuard::register(&self.active, session_id, None);
+        let (active_guard, cancellation) = pre_active
+            .unwrap_or_else(|| ActiveCancellationGuard::register(&self.active, session_id, None));
         let execution = self
             .engine
             .execute_started_session_effect(&started, lease, &cancellation);
@@ -4885,10 +5309,15 @@ impl SessionRuntimeService {
             }
         };
         let cancelled = active_guard.finish();
-        if cancelled {
-            return self.mark_cancelled_started_effect_unknown(&started, lease);
-        }
-        match execution {
+        let execution = match execution {
+            Err(SessionEffectExecutionError::Uncertain(_))
+                if cancelled && is_readonly_session_tool(&started.view.name) =>
+            {
+                Err(SessionEffectExecutionError::Certified("cancelled".into()))
+            }
+            other => other,
+        };
+        let post_snapshot = match execution {
             Ok(mut value) => {
                 let content = value.result.clone();
                 let mut payload = value
@@ -4925,46 +5354,22 @@ impl SessionRuntimeService {
                         value,
                         lease,
                         now_ms(),
-                    )
-                    .map(|observed| observed.snapshot)
-                    .map_err(Into::into)
+                    )?
+                    .snapshot
             }
             Err(SessionEffectExecutionError::Certified(error)) => {
-                let result_json = serde_json::json!({"error": error}).to_string();
-                let turn_id = started
-                    .snapshot
-                    .active_turn_id
-                    .ok_or(SessionRuntimeError::InvalidState)?;
-                self.engine
-                    .observe_session_effect(
-                        &started,
-                        bounded_source_key(
-                            "effect-observe-failed",
-                            format!("{turn_id}:effect:{}:observe-failed", started.view.effect_id),
-                        ),
-                        SessionCommandId::from_uuid(Uuid::now_v7()),
-                        latte_engine::SessionEffectObservedValue {
-                            result: result_json.clone(),
-                            payload: Some(serde_json::json!({
-                                "provider_content": result_json,
-                                "tool_call_id": started.view.tool_call_id,
-                                "name": started.view.name,
-                                "error": error,
-                            })),
-                            success: false,
-                        },
-                        lease,
-                        now_ms(),
-                    )
-                    .map(|observed| observed.snapshot)
-                    .map_err(Into::into)
+                self.observe_certified_effect(&started, &error, false, lease)?
+            }
+            Err(SessionEffectExecutionError::CertifiedBeforeSpawn(error)) => {
+                self.observe_certified_effect(&started, &error, true, lease)?
             }
             Err(SessionEffectExecutionError::Uncertain(_error)) => {
                 let turn_id = started
                     .snapshot
                     .active_turn_id
                     .ok_or(SessionRuntimeError::InvalidState)?;
-                self.engine
+                return self
+                    .engine
                     .mark_session_effect_unknown(
                         &started,
                         bounded_source_key(
@@ -4975,9 +5380,68 @@ impl SessionRuntimeService {
                         lease,
                         now_ms(),
                     )
-                    .map_err(Into::into)
+                    .map_err(Into::into);
             }
+        };
+        if cancelled && post_snapshot.lifecycle == SessionLifecycle::Running {
+            let turn_id = post_snapshot
+                .active_turn_id
+                .ok_or(SessionRuntimeError::InvalidState)?;
+            let revision = active_turn_revision(&post_snapshot)?;
+            return self.commit(
+                post_snapshot.session_id,
+                turn_id,
+                post_snapshot.session_revision,
+                revision,
+                CommitSessionTurnUpdate::Interrupt {
+                    source_key: format!("{turn_id}:interrupt-cancelled:{}", started.view.effect_id),
+                    reconciliation_effect_id: None,
+                },
+                lease,
+            );
         }
+        Ok(post_snapshot)
+    }
+
+    fn observe_certified_effect(
+        &self,
+        started: &SessionEffectStarted,
+        error: &str,
+        not_spawned: bool,
+        lease: &Lease,
+    ) -> Result<SessionSnapshot, SessionRuntimeError> {
+        let result_json = serde_json::json!({"error": error}).to_string();
+        let turn_id = started
+            .snapshot
+            .active_turn_id
+            .ok_or(SessionRuntimeError::InvalidState)?;
+        let mut payload = serde_json::json!({
+            "provider_content": result_json,
+            "tool_call_id": started.view.tool_call_id,
+            "name": started.view.name,
+            "error": error,
+        });
+        if not_spawned {
+            payload["not_spawned"] = serde_json::Value::Bool(true);
+        }
+        Ok(self
+            .engine
+            .observe_session_effect(
+                started,
+                bounded_source_key(
+                    "effect-observe-failed",
+                    format!("{turn_id}:effect:{}:observe-failed", started.view.effect_id),
+                ),
+                SessionCommandId::from_uuid(Uuid::now_v7()),
+                latte_engine::SessionEffectObservedValue {
+                    result: result_json.clone(),
+                    payload: Some(payload),
+                    success: false,
+                },
+                lease,
+                now_ms(),
+            )?
+            .snapshot)
     }
 
     /// Reads how many tool rounds one turn has already taken from the engine's
@@ -5051,9 +5515,6 @@ impl SessionRuntimeService {
                     snapshot: next,
                     messages: next_messages,
                 } => {
-                    // One-shot provider-overflow recovery: the rebuilt
-                    // request is strictly smaller; a second overflow fails
-                    // the turn instead of looping.
                     overflow_retried = true;
                     snapshot = next;
                     messages = next_messages;
@@ -5099,14 +5560,13 @@ impl SessionRuntimeService {
         let turn_id = snapshot
             .active_turn_id
             .ok_or(SessionRuntimeError::InvalidState)?;
-        let segments = Self::scan_history_segments(&snapshot);
+        // Always scan the complete semantic projection window rather than the
+        // 500-card tail attached to `snapshot` by `commit_session_turn_update`.
+        let full_projection = self.load_projection_full(snapshot.session_id)?;
+        let segments = Self::scan_history_segments(&full_projection);
         if segments.is_empty() {
             return Ok(unchanged!());
         }
-        // Byte pressure is measured over the real mid-turn shape: durable
-        // segments (completed history plus the open turn) and the same
-        // non-persistent volatile tails, which only fill slack the mandatory
-        // core leaves.
         let entries = volatile.place_entries(&segments, Some(turn_id), None);
         let fit = Self::fit_request(&system, &entries, budget)?;
         let fitted_volatile = volatile.filtered(fit.repository_kept, fit.reminder_kept);
@@ -5114,40 +5574,79 @@ impl SessionRuntimeService {
         let used_bytes = wire_bytes(&fit.messages)?;
         let due = forced
             || discarded > 0
-            || profile
-                .profile()
-                .context
-                .usage(used_bytes, discarded)
+            || self
+                .calibrated_context_usage(
+                    snapshot.session_id,
+                    &full_projection,
+                    &profile,
+                    used_bytes,
+                    discarded,
+                )
                 .proactive_compaction_due;
         if !due {
             return Ok(unchanged!());
         }
-        // Reactive uses the fit boundary, which may reach the open turn's
-        // just-completed batch: between two provider requests, skeletonizing
-        // those results is a legal cure (the call/result pairing stays
-        // intact, full results stay in the JSONL) and it is the forced
-        // overflow recovery's only shrink object when nothing older exists.
-        // The SUMMARY tier below independently refuses to supersede the open
-        // turn (`retain_from` stays `None`), so an in-flight tool loop is
-        // never orphaned.
+        let turn_revision = active_turn_revision(&snapshot)?;
+        let round = self.persisted_tool_rounds(turn_id)?;
         let reactive = discarded > 0;
         let boundary = if reactive {
             discarded
-        } else {
-            let Some(boundary) =
-                Self::proactive_retain_boundary(&segments, budget, compaction.retain_ratio, 0)?
-            else {
-                return Ok(unchanged!());
-            };
+        } else if let Some(boundary) =
+            Self::proactive_retain_boundary(&segments, budget, compaction.retain_ratio, 0)?
+        {
             boundary
+        } else {
+            // Single open turn with no older turns: skeletonize older
+            // completed tool batches inside the open turn itself (or
+            // the latest completed batch under forced overflow recovery
+            // when no earlier batch exists) so long tool turns can heal.
+            if compaction.strategy == latte_core::CompactionStrategy::ElideToolResultsThenSummarize
+            {
+                let (mut elided_open, mut sequences) =
+                    Self::elide_open_turn_older_results(&segments, false);
+                if sequences.is_empty() && forced {
+                    (elided_open, sequences) = Self::elide_open_turn_older_results(&segments, true);
+                }
+                if !sequences.is_empty() {
+                    let messages = Self::assemble_mid_turn_request(
+                        &system,
+                        None,
+                        &elided_open,
+                        turn_id,
+                        &fitted_volatile,
+                    );
+                    let shrunk = !forced || wire_bytes(&messages)? < wire_bytes(&current_messages)?;
+                    if shrunk && Self::enforce_budget(messages.clone(), &policy).is_ok() {
+                        let post = self.commit(
+                            snapshot.session_id,
+                            turn_id,
+                            snapshot.session_revision,
+                            turn_revision,
+                            CommitSessionTurnUpdate::AppendTranscript {
+                                source_key: format!(
+                                    "{turn_id}:tool-result-elision:open:{round}:{}",
+                                    u8::from(forced)
+                                ),
+                                kind: TranscriptKind::ToolResultElision,
+                                text: Self::elision_audit_text(&sequences),
+                                payload: Some(serde_json::json!({
+                                    "tool_result_sequences": sequences,
+                                })),
+                            },
+                            lease,
+                        )?;
+                        return Ok((post, messages));
+                    }
+                }
+            }
+            return Ok(unchanged!());
         };
-        let turn_revision = active_turn_revision(&snapshot)?;
-        let round = self.persisted_tool_rounds(turn_id)?;
         // Deterministic first tier for the elide strategy: skeletonize tool
-        // results in the shrink prefix without a model call. When that cures
-        // the pressure (or, in forced recovery, simply shrinks the request),
-        // persist the elision card and rebuild; otherwise the elided view
-        // feeds the summarizer.
+        // results in the shrink prefix without a model call. If that cures
+        // the reactive discard / proactive ratio (or, for forced overflow
+        // recovery, yielded a strictly smaller within-budget request), persist
+        // the elision card and skip the summarizer; otherwise fall through to
+        // `mid_turn_summarize` over the elided view.
         if compaction.strategy == latte_core::CompactionStrategy::ElideToolResultsThenSummarize {
             let (elided_segments, sequences) = Self::elide_prefix(&segments, boundary);
             if !sequences.is_empty() {
@@ -5166,10 +5665,14 @@ impl SessionRuntimeService {
                         turn_id,
                         &fitted_volatile,
                     ))?;
-                    !profile
-                        .profile()
-                        .context
-                        .usage(used, 0)
+                    !self
+                        .calibrated_context_usage(
+                            snapshot.session_id,
+                            &full_projection,
+                            &profile,
+                            used,
+                            0,
+                        )
                         .proactive_compaction_due
                 };
                 if cured {
@@ -5289,7 +5792,10 @@ impl SessionRuntimeService {
                 snapshot.session_revision,
                 turn_revision,
                 CommitSessionTurnUpdate::AppendTranscript {
-                    source_key: format!("{turn_id}:compact-summary-failed:round"),
+                    source_key: format!(
+                        "{turn_id}:compact-summary-failed:round:{round}:{}",
+                        u8::from(forced)
+                    ),
                     kind: TranscriptKind::System,
                     text: "context compaction failed; continuing without a summary".to_owned(),
                     payload: None,
@@ -5408,7 +5914,6 @@ impl SessionRuntimeService {
         round: u32,
         overflow_retried: bool,
     ) -> Result<RoundFlow, SessionRuntimeError> {
-        let mut snapshot = snapshot;
         let session_id = snapshot.session_id;
         let turn_id = snapshot
             .active_turn_id
@@ -5495,17 +6000,12 @@ impl SessionRuntimeService {
         } else {
             output
         };
+        if let Ok(resp) = &output {
+            self.record_observed_usage(session_id, &resp.usage, messages);
+        }
         let finished = match output {
             Err(ProviderError::Cancelled) => self.commit_provider_cancel(&snapshot, lease)?,
             Err(ProviderError::ContextOverflow { .. }) if !overflow_retried => {
-                // The provider rejected the request against its real context
-                // window — the local byte budget is only an estimate, so this
-                // is the authoritative "did not fit" signal. One recovery:
-                // force deterministic elision (then summary if configured)
-                // against older durable segments and issue the strictly
-                // smaller rebuilt request once. Nothing is committed when no
-                // shrink is possible; the turn then fails like any other
-                // non-recoverable provider defect.
                 let (rebased, rebuilt) = self
                     .maybe_compact_mid_turn(
                         snapshot.clone(),
@@ -5753,7 +6253,11 @@ impl SessionRuntimeService {
                     )?;
                     return Ok(RoundFlow::Done(failed));
                 };
-                let final_payload = if final_reasoning.is_none() && final_thinking.is_empty() {
+                let usage_json = Self::observed_usage_payload(&response.usage, messages);
+                let final_payload = if final_reasoning.is_none()
+                    && final_thinking.is_empty()
+                    && usage_json.is_none()
+                {
                     None
                 } else {
                     let mut map = serde_json::Map::new();
@@ -5767,6 +6271,9 @@ impl SessionRuntimeService {
                         && let Ok(serialized) = serde_json::to_value(&final_thinking)
                     {
                         map.insert("thinking_blocks".into(), serialized);
+                    }
+                    if let Some(usage) = usage_json {
+                        map.insert("usage".into(), usage);
                     }
                     Some(serde_json::Value::Object(map))
                 };
@@ -5783,12 +6290,39 @@ impl SessionRuntimeService {
                     },
                     lease,
                 )?;
-                let changed = self.engine.session_turn_changed_files(turn_id)?;
-                if !changed.is_empty() {
+                let (completion_guard, completion_cancellation) =
+                    ActiveCancellationGuard::register(&self.active, session_id, None);
+                let engine = self.engine.clone();
+                let scan_result = self
+                    .await_blocking_with_lease(
+                        lease,
+                        &appended,
+                        "session change scan",
+                        &completion_guard,
+                        &completion_cancellation,
+                        move |token| engine.session_turn_changes_cancellable(turn_id, &token),
+                    )
+                    .await;
+                let scan_result = match scan_result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let _ = completion_guard.finish();
+                        return Err(error);
+                    }
+                };
+                if completion_cancellation.is_cancelled() {
+                    let _ = completion_guard.finish();
+                    let interrupted = self.interrupt_finalization(&appended, lease)?;
+                    return Ok(RoundFlow::Done(interrupted));
+                }
+                let changes = scan_result?;
+                if !changes.files_changed.is_empty() || changes.verification_required {
                     if self.verification.is_some() {
+                        let _ = completion_guard.finish();
                         let verified = self.begin_verification(appended, message, lease).await?;
                         return Ok(RoundFlow::Done(verified));
                     } else if self.engine.requires_verification() {
+                        let _ = completion_guard.finish();
                         let failed = self.fail(
                             session_id,
                             turn_id,
@@ -5800,22 +6334,59 @@ impl SessionRuntimeService {
                         return Ok(RoundFlow::Done(failed));
                     }
                 }
-                snapshot = self.commit(
+                let request = SessionCommitRequest {
                     session_id,
                     turn_id,
-                    appended.session_revision,
-                    turn_revision,
-                    CommitSessionTurnUpdate::Complete {
+                    expected_session_revision: appended.session_revision,
+                    expected_turn_revision: turn_revision,
+                    command_id: SessionCommandId::from_uuid(Uuid::now_v7()),
+                    request_id: None,
+                    effect_id: None,
+                    update: CommitSessionTurnUpdate::Complete {
                         source_key: format!("{turn_id}:complete"),
                         handoff: latte_core::Handoff {
                             summary: message,
-                            files_changed: changed,
+                            files_changed: changes.files_changed,
                             evidence: Vec::new(),
                         },
                     },
-                    lease,
-                )?;
-                return Ok(RoundFlow::Done(snapshot));
+                };
+                let engine = self.engine.clone();
+                let work_lease = lease.lease.clone();
+                let commit_result = self
+                    .await_blocking_with_lease(
+                        lease,
+                        &appended,
+                        "session completion commit",
+                        &completion_guard,
+                        &completion_cancellation,
+                        move |token| {
+                            engine.commit_session_turn_update_cancellable(
+                                request,
+                                &work_lease,
+                                now_ms(),
+                                &token,
+                            )
+                        },
+                    )
+                    .await;
+                let commit_result = match commit_result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let _ = completion_guard.finish();
+                        return Err(error);
+                    }
+                };
+                let cancelled = completion_cancellation.is_cancelled();
+                let _ = completion_guard.finish();
+                match commit_result {
+                    Ok(response) => return Ok(RoundFlow::Done(response.snapshot)),
+                    Err(_error) if cancelled => {
+                        let interrupted = self.interrupt_finalization(&appended, lease)?;
+                        return Ok(RoundFlow::Done(interrupted));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
         };
         Ok(RoundFlow::Done(finished))
@@ -5966,6 +6537,59 @@ impl SessionRuntimeService {
             .map_err(Into::into)
     }
 
+    async fn await_blocking_with_lease<F, T>(
+        &self,
+        lease: &Lease,
+        recovery_snapshot: &SessionSnapshot,
+        phase: &'static str,
+        active_guard: &ActiveCancellationGuard,
+        cancellation: &CancellationToken,
+        work: F,
+    ) -> Result<T, SessionRuntimeError>
+    where
+        F: FnOnce(CancellationToken) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let worker_cancellation = cancellation.clone();
+        let mut task = tokio::task::spawn_blocking(move || work(worker_cancellation));
+        let heartbeat = tokio::time::sleep(self.heartbeat_interval());
+        tokio::pin!(heartbeat);
+        loop {
+            tokio::select! {
+                result = &mut task => {
+                    return result.map_err(|error| {
+                        SessionRuntimeError::Effect(format!(
+                            "{phase} worker terminated: {error}"
+                        ))
+                    });
+                }
+                () = &mut heartbeat => {
+                    if self.engine.renew_lease(lease, now_ms(), self.authority_ttl()).is_err() {
+                        cancellation.cancel();
+                        let _ = task.await;
+                        let _ = active_guard.unregister_and_read_cancelled();
+                        return Err(self.recover_lease_loss(recovery_snapshot, lease, phase));
+                    }
+                    heartbeat
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + self.heartbeat_interval());
+                }
+            }
+        }
+    }
+
+    fn interrupt_finalization(
+        &self,
+        snapshot: &SessionSnapshot,
+        lease: &Lease,
+    ) -> Result<SessionSnapshot, SessionRuntimeError> {
+        let current = self.load_full(snapshot.session_id)?;
+        if current.lifecycle != SessionLifecycle::Running {
+            return Ok(current);
+        }
+        self.commit_provider_cancel(&current, lease)
+    }
+
     fn acquire(&self, session_id: SessionId) -> Result<SessionLeaseGuard, SessionRuntimeError> {
         self.acquire_with_ttl(session_id, self.authority_ttl())
     }
@@ -6084,64 +6708,6 @@ impl SessionRuntimeService {
         }
     }
 
-    fn mark_cancelled_started_effect_unknown(
-        &self,
-        started: &SessionEffectStarted,
-        lease: &Lease,
-    ) -> Result<SessionSnapshot, SessionRuntimeError> {
-        let turn_id = started
-            .snapshot
-            .active_turn_id
-            .ok_or(SessionRuntimeError::InvalidState)?;
-        if is_readonly_session_tool(&started.view.name) {
-            let observed = self.engine.observe_session_effect(
-                started,
-                bounded_source_key(
-                    "effect-cancelled-readonly",
-                    format!(
-                        "{turn_id}:effect:{}:cancelled-readonly",
-                        started.view.effect_id
-                    ),
-                ),
-                SessionCommandId::from_uuid(Uuid::now_v7()),
-                latte_engine::SessionEffectObservedValue {
-                    result: serde_json::json!({ "error": "cancelled" }).to_string(),
-                    payload: None,
-                    success: false,
-                },
-                lease,
-                now_ms(),
-            )?;
-            let revision = active_turn_revision(&observed.snapshot)?;
-            return self.commit(
-                observed.snapshot.session_id,
-                turn_id,
-                observed.snapshot.session_revision,
-                revision,
-                CommitSessionTurnUpdate::Interrupt {
-                    source_key: format!("{turn_id}:interrupt-cancelled-readonly"),
-                    reconciliation_effect_id: None,
-                },
-                lease,
-            );
-        }
-        self.engine
-            .mark_session_effect_unknown(
-                started,
-                bounded_source_key(
-                    "effect-cancelled",
-                    format!(
-                        "{turn_id}:effect:{}:cancelled-after-start",
-                        started.view.effect_id
-                    ),
-                ),
-                SessionCommandId::from_uuid(Uuid::now_v7()),
-                lease,
-                now_ms(),
-            )
-            .map_err(Into::into)
-    }
-
     const fn authority_ttl(&self) -> u64 {
         self.lease_ttl_ms
     }
@@ -6166,6 +6732,158 @@ impl SessionRuntimeService {
 
     fn heartbeat_interval(&self) -> Duration {
         Duration::from_millis((self.lease_ttl_ms / 3).max(1))
+    }
+
+    fn load_projection_full(
+        &self,
+        session_id: SessionId,
+    ) -> Result<SessionSnapshot, SessionRuntimeError> {
+        let projection = self
+            .engine
+            .session_snapshot_projection_v2(session_id, 500)?;
+        if projection.transcript.has_more {
+            self.load_full(session_id)
+        } else {
+            Ok(projection)
+        }
+    }
+
+    fn observed_usage_payload(
+        usage: &crate::provider::ProviderUsage,
+        messages: &[Message],
+    ) -> Option<serde_json::Value> {
+        let input_tokens = usage.input_tokens.filter(|&n| n > 0)?;
+        let bytes = wire_bytes(messages).ok().filter(|&b| b > 0)?;
+        // Key names deliberately avoid `token` so `redact_session_value` does
+        // not scrub numeric token counts into `"[REDACTED]"` on persistence.
+        Some(serde_json::json!({
+            "input_count": input_tokens,
+            "output_count": usage.output_tokens,
+            "cached_count": usage.cached_tokens,
+            "wire_bytes": bytes,
+        }))
+    }
+
+    fn record_observed_usage(
+        &self,
+        session_id: SessionId,
+        usage: &crate::provider::ProviderUsage,
+        messages: &[Message],
+    ) {
+        let Some(input_tokens) = usage.input_tokens.filter(|&n| n > 0) else {
+            return;
+        };
+        let Some(bytes) = wire_bytes(messages).ok().filter(|&b| b > 0) else {
+            return;
+        };
+        self.observed_usage
+            .lock()
+            .expect("observed usage mutex poisoned")
+            .insert(
+                session_id,
+                ObservedTokenDensity {
+                    input_tokens,
+                    wire_bytes: bytes,
+                },
+            );
+    }
+
+    fn latest_observed_density(
+        &self,
+        session_id: SessionId,
+        snapshot: &SessionSnapshot,
+    ) -> Option<ObservedTokenDensity> {
+        if let Some(cached) = self
+            .observed_usage
+            .lock()
+            .expect("observed usage mutex poisoned")
+            .get(&session_id)
+            .copied()
+        {
+            return Some(cached);
+        }
+        snapshot
+            .transcript
+            .entries
+            .iter()
+            .rev()
+            .filter(|entry| entry.kind == TranscriptKind::Assistant)
+            .find_map(|entry| {
+                let usage = entry.payload.as_ref()?.get("usage")?;
+                let input_tokens = usage.get("input_count")?.as_u64().filter(|&n| n > 0)?;
+                let wire_bytes =
+                    usize::try_from(usage.get("wire_bytes")?.as_u64().filter(|&b| b > 0)?).ok()?;
+                Some(ObservedTokenDensity {
+                    input_tokens,
+                    wire_bytes,
+                })
+            })
+    }
+
+    fn calibrated_context_usage(
+        &self,
+        session_id: SessionId,
+        snapshot: &SessionSnapshot,
+        profile: &ResolvedProfile,
+        used_bytes: usize,
+        discarded: usize,
+    ) -> latte_core::ContextUsage {
+        let density = self.latest_observed_density(session_id, snapshot);
+        Self::calibrated_context_usage_with_density(profile, density, used_bytes, discarded)
+    }
+
+    fn calibrated_context_usage_with_density(
+        profile: &ResolvedProfile,
+        density: Option<ObservedTokenDensity>,
+        used_bytes: usize,
+        discarded: usize,
+    ) -> latte_core::ContextUsage {
+        let mut usage = profile.profile().context.usage(used_bytes, discarded);
+        let bpt = profile
+            .profile()
+            .context
+            .token_estimate
+            .bytes_per_token
+            .max(1);
+        let declared_token_budget = profile.declared_context_window().map(|window| {
+            let reserved_tokens = profile.history_policy().reserved_output_bytes / bpt;
+            (window as usize).saturating_sub(reserved_tokens).max(1)
+        });
+        if let Some(token_budget) = declared_token_budget {
+            usage.estimated_budget_tokens = usage.estimated_budget_tokens.min(token_budget).max(1);
+            usage.estimated_remaining_tokens = usage
+                .estimated_budget_tokens
+                .saturating_sub(usage.estimated_used_tokens);
+        }
+        let Some(density) = density else {
+            return usage;
+        };
+        let calibrated_u128 = (used_bytes as u128)
+            .saturating_mul(u128::from(density.input_tokens))
+            .div_ceil(density.wire_bytes as u128);
+        let calibrated_tokens = usize::try_from(calibrated_u128).unwrap_or(usize::MAX);
+        let byte_budget_tokens_u128 = (usage.request_budget_bytes as u128)
+            .saturating_mul(u128::from(density.input_tokens))
+            .div_ceil(density.wire_bytes as u128);
+        let byte_budget_tokens = usize::try_from(byte_budget_tokens_u128)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let effective_budget_tokens = declared_token_budget
+            .map_or(byte_budget_tokens, |tb| tb.min(byte_budget_tokens))
+            .max(1);
+        usage.estimated_budget_tokens = effective_budget_tokens;
+        usage.estimated_used_tokens = calibrated_tokens;
+        usage.estimated_remaining_tokens =
+            effective_budget_tokens.saturating_sub(calibrated_tokens);
+        let compaction = profile.compaction();
+        if compaction.strategy != latte_core::CompactionStrategy::Off
+            && compaction.trigger_ratio > 0
+            && calibrated_tokens.saturating_mul(100)
+                >= effective_budget_tokens.saturating_mul(usize::from(compaction.trigger_ratio))
+        {
+            usage.proactive_compaction_due = true;
+        }
+        usage
     }
 
     fn load_full(&self, session_id: SessionId) -> Result<SessionSnapshot, SessionRuntimeError> {
@@ -6203,6 +6921,15 @@ impl ProviderEventSink for ProviderProgress {
                     SessionTransientProgress::ProviderAttempt {
                         turn_id: self.turn_id,
                         number,
+                    },
+                );
+            }
+            ProviderEvent::ThinkingDelta { text } => {
+                self.sink.observe(
+                    self.session_id,
+                    SessionTransientProgress::ThinkingDelta {
+                        turn_id: self.turn_id,
+                        text: redact_session_text(&text),
                     },
                 );
             }
@@ -8900,6 +9627,9 @@ mod tests {
             sink,
         };
         progress.observe(ProviderEvent::Attempt { number: 2 });
+        progress.observe(ProviderEvent::ThinkingDelta {
+            text: "plan\u{1b}[31m sk-thinking-secret".into(),
+        });
         progress.observe(ProviderEvent::AssistantDelta {
             text: "ok\u{1b}[31m sk-hidden".into(),
         });
@@ -8907,8 +9637,13 @@ mod tests {
             received.lock().unwrap().as_slice(),
             [
                 SessionTransientProgress::ProviderAttempt { turn_id: observed, number: 2 },
+                SessionTransientProgress::ThinkingDelta { turn_id: t_turn, text: thinking },
                 SessionTransientProgress::AssistantDelta { text, .. },
-            ] if *observed == turn_id && !text.contains("sk-hidden")
+            ] if *observed == turn_id
+                && *t_turn == turn_id
+                && thinking.starts_with("plan")
+                && !thinking.contains('\u{1b}')
+                && !text.contains('\u{1b}')
         ));
         assert_eq!(
             SessionRuntimeService::new(
@@ -9401,18 +10136,19 @@ mod tests {
         engine.release_lease(&parallel).unwrap();
         service.cancel(session_id);
         let terminal = run.await.unwrap().unwrap();
-        assert_eq!(terminal.lifecycle, SessionLifecycle::ReconciliationRequired);
+        assert_eq!(terminal.lifecycle, SessionLifecycle::Interrupted);
         assert!(terminal.active_turn_id.is_none());
         assert_eq!(
             engine.effect_status(&effect_id).unwrap(),
-            latte_engine::EffectStatus::Unknown
+            latte_engine::EffectStatus::ObservedFailed
         );
         assert!(
-            !terminal
+            terminal
                 .transcript
                 .entries
                 .iter()
-                .any(|entry| entry.kind == TranscriptKind::ToolResult)
+                .any(|entry| entry.kind == TranscriptKind::ToolResult
+                    && entry.text.contains("cancelled"))
         );
     }
 
@@ -9925,7 +10661,7 @@ mod tests {
         ));
         assert!(verified.recover_lease_loss(&snapshot, &live, "test").to_string().contains("linked turn revision is unavailable"));
         snapshot.turns[0].turn_id = turn_id;
-        let presentation = EffectView { effect_id: descriptor.effect_id.clone(), tool_call_id: descriptor.tool_call_id.clone(), name: descriptor.name.clone(), input: descriptor.input.clone(), attempt: descriptor.attempt };
+        let presentation = EffectView { effect_id: descriptor.effect_id.clone(), tool_call_id: descriptor.tool_call_id.clone(), name: descriptor.name.clone(), input: descriptor.input.clone(), attempt: descriptor.attempt, certified_content: None };
         assert!(verified.finish_verification(&snapshot, &presentation, &live).unwrap_err().to_string().contains("observation is missing"));
 
         let call = crate::provider::ToolCall {
@@ -9994,7 +10730,7 @@ mod tests {
         assert!(verified.recover_lease_loss(&running, &live, "test").to_string().contains("recovery failed"));
         let takeover = verified
             .engine
-            .acquire_session_lease(session_id, live.expires_at_ms(), 60_000)
+            .acquire_session_lease(session_id, live.expires_at_ms(), 600_000)
             .unwrap();
         let mut mismatched = running.clone();
         mismatched.turns[0].turn_revision += 1;
@@ -11366,6 +12102,132 @@ mod tests {
         assert!(matches!(err, SessionRuntimeError::InvalidState));
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancel_durable_signals_token_registered_during_running_transition() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(root.path())
+            .build()
+            .unwrap();
+        let service = Arc::new(scripted_service(root.path(), engine.clone(), vec![]));
+        let session_id = SessionId::from_uuid(Uuid::now_v7());
+        let turn_id = new_turn_id();
+        let running = engine
+            .create_session_v2(session_id, turn_id, binding(), "initial", 1)
+            .unwrap();
+        let _held = engine
+            .acquire_session_lease(session_id, now_ms(), 60_000)
+            .unwrap();
+        let active_clone = Arc::clone(&service.active);
+        // Spawn on the SAME single-worker Tokio runtime: if `cancel_durable_async`
+        // blocked the worker thread with `std::thread::sleep`, this task could never
+        // run to register its `ActiveCancellationGuard`.
+        let reg_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let (_guard, token) =
+                ActiveCancellationGuard::register(&active_clone, session_id, None);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !token.is_cancelled() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                token.is_cancelled(),
+                "expected cancel_durable_async to yield and cancel token on single-worker runtime"
+            );
+        });
+        let cancelled = service
+            .cancel_durable_async(
+                session_id,
+                running.session_revision,
+                test_turn_revision(&running),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancelled.session_id, session_id);
+        reg_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finalization_blocking_work_keeps_lease_and_accepts_cancellation() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(root.path())
+            .build()
+            .unwrap();
+        let service = scripted_service(root.path(), engine, vec![]).with_lease_ttl_ms(300);
+        let session_id = SessionId::from_uuid(Uuid::now_v7());
+        let turn_id = new_turn_id();
+        let initial = service
+            .engine
+            .create_session_v2(session_id, turn_id, binding(), "initial", 1)
+            .unwrap();
+        let lease = service.acquire(session_id).unwrap();
+        let running = service
+            .commit(
+                session_id,
+                turn_id,
+                initial.session_revision,
+                test_turn_revision(&initial),
+                CommitSessionTurnUpdate::Start {
+                    source_key: "finalization-cancel:start".into(),
+                },
+                &lease,
+            )
+            .unwrap();
+        let (active_guard, cancellation) =
+            ActiveCancellationGuard::register(&service.active, session_id, None);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let cancel_service = service.clone();
+        let cancel_snapshot = running.clone();
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let signalled = cancel_service.cancel_durable(
+                session_id,
+                cancel_snapshot.session_revision,
+                test_turn_revision(&cancel_snapshot),
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            release_tx.send(()).unwrap();
+            signalled
+        });
+
+        let work_lease = lease.lease.clone();
+        let result = service
+            .await_blocking_with_lease(
+                &work_lease,
+                &running,
+                "test finalization",
+                &active_guard,
+                &cancellation,
+                move |token| -> Result<(), latte_engine::StorageError> {
+                    release_rx.recv().unwrap();
+                    if token.is_cancelled() {
+                        Err(latte_engine::StorageError::InvalidData(
+                            "workspace change scan cancelled".into(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Ok(Err(latte_engine::StorageError::InvalidData(_)))
+        ));
+        let signalled = cancel_task.await.unwrap().unwrap();
+        assert_eq!(signalled.lifecycle, SessionLifecycle::Running);
+        assert!(active_guard.finish());
+
+        // The initial 300ms lease has expired by now. Heartbeats during the
+        // blocking finalizer must keep this fenced commit authoritative.
+        let interrupted = service
+            .interrupt_finalization(&running, &work_lease)
+            .unwrap();
+        assert_eq!(interrupted.lifecycle, SessionLifecycle::Interrupted);
+    }
+
     #[tokio::test]
     async fn cancel_durable_fails_when_lease_held() {
         let root = tempfile::tempdir().unwrap();
@@ -11820,6 +12682,7 @@ mod tests {
             name: "process".into(),
             input: serde_json::json!({}),
             attempt: 1,
+            certified_content: None,
         };
         // No active run → InvalidState at the active_turn_id guard.
         snapshot.active_turn_id = None;
@@ -12999,7 +13862,7 @@ mod tests {
                 ],
                 format!("[user]\nu-{seq}\n[assistant]\n\n[tool]\n{content}\n"),
             );
-            segment.push_tool_result(seq, id);
+            segment.push_tool_result(seq, 2);
             segment
         };
         let segments = vec![
@@ -13033,13 +13896,14 @@ mod tests {
             other => panic!("expected tool message, got {other:?}"),
         };
         assert!(error_skeleton.contains("status=error"));
-        // Idempotent: no resurrection of the original content.
-        let (twice, _) = SessionRuntimeService::elide_prefix(&once, 1);
+        // Idempotent: no resurrection of the original content and no corruption of `original_bytes`.
+        let (twice, twice_seqs) = SessionRuntimeService::elide_prefix(&once, 1);
+        assert!(twice_seqs.is_empty());
         let twice_skeleton = match &twice[0].messages[2] {
             Message::Tool { content, .. } => content.clone(),
             other => panic!("expected tool message, got {other:?}"),
         };
-        assert!(twice_skeleton.starts_with("[elided tool result:"));
+        assert_eq!(twice_skeleton, skeleton);
         assert!(!twice_skeleton.contains(&"z".repeat(40)));
     }
 
@@ -13209,7 +14073,7 @@ mod tests {
             .with_profile_catalog(eliding_catalog_with_trigger(100));
         let session_id = SessionId::from_uuid(Uuid::now_v7());
         let first = service
-            .start(session_id, "x".repeat(1_500), binding(), None)
+            .start(session_id, "x".repeat(1_000), binding(), None)
             .await
             .unwrap();
         let done = service
@@ -13222,6 +14086,11 @@ mod tests {
             requests.len(),
             4,
             "tool batch, turn 1 final, rejected turn 2 attempt, retried turn 2"
+        );
+        let rejected = serde_json::to_string(&requests[2]).unwrap();
+        assert!(
+            !rejected.contains("[elided tool result:"),
+            "request 2 must fit locally unelided so provider overflow triggers recovery"
         );
         let retried = serde_json::to_string(&requests[3]).unwrap();
         assert!(
@@ -13270,7 +14139,7 @@ mod tests {
             .with_profile_catalog(eliding_catalog_with_trigger(100));
         let session_id = SessionId::from_uuid(Uuid::now_v7());
         let first = service
-            .start(session_id, "x".repeat(1_500), binding(), None)
+            .start(session_id, "x".repeat(1_000), binding(), None)
             .await
             .unwrap();
         let done = service
@@ -13776,7 +14645,7 @@ mod tests {
             ],
             "[tool]\n".into(),
         );
-        old.push_tool_result(7, "c1");
+        old.push_tool_result(7, 1);
         // A newer plain-text segment so large that, even after the old result
         // is skeletonized, the mandatory core cannot keep every segment.
         let big = HistorySegment::new(
@@ -13810,6 +14679,7 @@ mod tests {
             1,
             true,
             &env,
+            None,
         )
         .unwrap();
         assert!(
@@ -14041,7 +14911,7 @@ mod tests {
         let mut stale = ready.clone();
         stale.session_revision = ready.session_revision.wrapping_sub(1);
         let runner = service.ensure_runner(session_id);
-        let outcome = service.drain_mailbox(stale, runner).await;
+        let outcome = Box::pin(service.drain_mailbox(stale, runner)).await;
         assert!(
             outcome.is_err(),
             "the stale-revision follow-up must escape the drain"
@@ -14086,7 +14956,7 @@ mod tests {
         stale.session_revision = ready.session_revision.wrapping_sub(1);
         let mut runner = service.ensure_runner(session_id);
         runner.mark_closed();
-        let outcome = service.drain_mailbox(stale, runner).await;
+        let outcome = Box::pin(service.drain_mailbox(stale, runner)).await;
         assert!(outcome.is_err());
         assert!(
             service.mailboxes.lock().unwrap().get(&session_id).is_some(),
@@ -18450,6 +19320,956 @@ mod tests {
         assert_eq!(
             service.queued_follow_up_status(sid_mid, "q-mid-drop-cancel"),
             QueuedFollowUpStatus::Discarded
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupted_session_accepts_follow_up_switches_model_and_repairs_unanswered_tool_rounds()
+     {
+        use crate::provider::ToolCall;
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), "alpha\n").unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(root.path())
+            .build()
+            .unwrap();
+        let provider = Arc::new(RecordingProvider::scripted([
+            response(
+                Some("inspecting and proposing write"),
+                vec![
+                    ToolCall {
+                        id: "call-1".into(),
+                        name: "read_file".into(),
+                        input: serde_json::json!({ "path": "a.txt" }),
+                    },
+                    ToolCall {
+                        id: "call-2".into(),
+                        name: "write_file".into(),
+                        input: serde_json::json!({
+                            "path": "b.txt",
+                            "content": "beta\n",
+                            "create_intent": true
+                        }),
+                    },
+                    ToolCall {
+                        id: "call-3".into(),
+                        name: "read_file".into(),
+                        input: serde_json::json!({ "path": "a.txt" }),
+                    },
+                ],
+            ),
+            response(Some("continuing cleanly after interruption"), vec![]),
+        ]));
+        let service = recording_service(root.path(), engine, Arc::clone(&provider));
+        let session_id = SessionId::from_uuid(Uuid::now_v7());
+
+        let parked = service
+            .start(session_id, "first prompt".into(), binding(), None)
+            .await
+            .unwrap();
+        assert_eq!(parked.lifecycle, SessionLifecycle::WaitingPermission);
+        let turn_rev = active_turn_revision(&parked).unwrap();
+        let cancelled = service
+            .cancel_durable(session_id, parked.session_revision, turn_rev)
+            .unwrap();
+        assert_eq!(cancelled.lifecycle, SessionLifecycle::Failed);
+        assert_eq!(
+            cancelled.turns[0].failure_code,
+            Some(FailureCode::Cancelled)
+        );
+        assert!(cancelled.active_turn_id.is_none());
+
+        let mut next_binding = binding();
+        next_binding.model = "mock-2".into();
+        let switched = service
+            .switch_model(session_id, cancelled.session_revision, &next_binding)
+            .unwrap();
+        assert_eq!(switched.binding.model, "mock-2");
+        assert_eq!(switched.lifecycle, SessionLifecycle::Failed);
+
+        let completed = service
+            .follow_up(
+                session_id,
+                switched.session_revision,
+                "现在你在做什么".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(completed.lifecycle, SessionLifecycle::Ready);
+        assert_eq!(completed.turns.len(), 2);
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let second_req = &requests[1];
+        let asst_pos = second_req
+            .iter()
+            .position(|msg| {
+                matches!(
+                    msg,
+                    Message::Assistant { tool_calls, .. } if tool_calls.len() == 3
+                )
+            })
+            .expect("turn 1 assistant tool round must replay");
+        assert!(matches!(
+            &second_req[asst_pos + 1],
+            Message::Tool { tool_call_id, content, .. }
+                if tool_call_id == "call-1" && content.contains("alpha")
+        ));
+        assert!(matches!(
+            &second_req[asst_pos + 2],
+            Message::Tool { tool_call_id, content, .. }
+                if tool_call_id == "call-2" && content.contains("turn interrupted")
+        ));
+        assert!(matches!(
+            &second_req[asst_pos + 3],
+            Message::Tool { tool_call_id, content, .. }
+                if tool_call_id == "call-3" && content.contains("turn interrupted")
+        ));
+        assert!(matches!(
+            second_req.last(),
+            Some(Message::User { content }) if content == "现在你在做什么"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn long_task_calibration_tail_500_open_elision_reconcile_and_thinking_redaction_work() {
+        use crate::provider::{
+            AnthropicProvider, ProviderError, ProviderRequest, ProviderResponse, ProviderUsage,
+            ToolCall,
+        };
+        use std::collections::VecDeque;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        struct QueueProv {
+            requests: Arc<Mutex<Vec<ProviderRequest>>>,
+            text_only_flags: Arc<Mutex<Vec<bool>>>,
+            outcomes: Mutex<VecDeque<Result<ProviderResponse, ProviderError>>>,
+        }
+        impl Provider for QueueProv {
+            fn complete(
+                &self,
+                request: ProviderRequest,
+                _context: ProviderContext,
+            ) -> crate::provider::ProviderFuture<'_> {
+                self.requests.lock().unwrap().push(request);
+                self.text_only_flags.lock().unwrap().push(false);
+                let out = self
+                    .outcomes
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted outcome");
+                Box::pin(async move { out })
+            }
+            fn complete_text_only(
+                &self,
+                request: ProviderRequest,
+                _context: ProviderContext,
+            ) -> crate::provider::ProviderFuture<'_> {
+                self.requests.lock().unwrap().push(request);
+                self.text_only_flags.lock().unwrap().push(true);
+                let out = self
+                    .outcomes
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted text-only outcome");
+                Box::pin(async move { out })
+            }
+        }
+
+        // 1. Observed `ProviderUsage.input_tokens` + `context_window` calibration triggers proactive
+        //    compaction even when wire bytes are small, survives fresh service reopen via persisted
+        //    `"usage"` payload, strips closed-turn `reasoning_content` while keeping in-turn Round 2
+        //    `reasoning_content`, and falls back from a tool-only warm-prefix summary to tool-free summary!
+        let root_a = tempfile::tempdir().unwrap();
+        let db_a = root_a.path().join("state.db");
+        std::fs::write(root_a.path().join("note.txt"), "hello\n").unwrap();
+        let engine_a = EngineBuilder::new()
+            .workspace_root(root_a.path())
+            .database_path(&db_a)
+            .build()
+            .unwrap();
+        let reqs_a = Arc::new(Mutex::new(Vec::new()));
+        let flags_a = Arc::new(Mutex::new(Vec::new()));
+        let prov_a: Arc<dyn Provider> = Arc::new(QueueProv {
+            requests: Arc::clone(&reqs_a),
+            text_only_flags: Arc::clone(&flags_a),
+            outcomes: Mutex::new(VecDeque::from([
+                // Turn 1 Round 1: emits `reasoning_content` + `read_file`
+                Ok(ProviderResponse {
+                    message: None,
+                    tool_calls: vec![ToolCall {
+                        id: "c-r1".into(),
+                        name: "read_file".into(),
+                        input: serde_json::json!({"path": "note.txt"}),
+                    }],
+                    input_request: None,
+                    usage: ProviderUsage::default(),
+                    finish_reason: None,
+                    provider_state: Some(serde_json::json!({
+                        "reasoning_content": "IN-TURN-ACTIVE-REASONING"
+                    })),
+                }),
+                // Turn 1 Round 2: reports high token density (`input_tokens: 8_600` on a 10_000 window!)
+                Ok(ProviderResponse {
+                    message: Some("turn 1 done".into()),
+                    tool_calls: vec![],
+                    input_request: None,
+                    usage: ProviderUsage {
+                        input_tokens: Some(8_600),
+                        output_tokens: Some(40),
+                        total_tokens: Some(8_640),
+                        cached_tokens: None,
+                    },
+                    finish_reason: None,
+                    provider_state: Some(serde_json::json!({
+                        "reasoning_content": "STALE-TURN1-FINAL-REASONING"
+                    })),
+                }),
+                // Turn 2 finish (adds second segment so Turn 3 has a movable prefix `boundary > 0`!)
+                Ok(ProviderResponse {
+                    message: Some("turn 2 done".into()),
+                    tool_calls: vec![],
+                    input_request: None,
+                    usage: ProviderUsage {
+                        input_tokens: Some(8_900),
+                        output_tokens: Some(30),
+                        total_tokens: Some(8_930),
+                        cached_tokens: None,
+                    },
+                    finish_reason: None,
+                    provider_state: None,
+                }),
+                // Turn 3 proactive summary attempt 1 (warm-prefix): misbehaving gateway returns tool call + no text!
+                Ok(ProviderResponse {
+                    message: None,
+                    tool_calls: vec![ToolCall {
+                        id: "bad-sum-tool".into(),
+                        name: "read_file".into(),
+                        input: serde_json::json!({"path": "note.txt"}),
+                    }],
+                    input_request: None,
+                    usage: ProviderUsage::default(),
+                    finish_reason: None,
+                    provider_state: None,
+                }),
+                // Turn 3 proactive summary attempt 2 (tool-free fallback): returns clean summary text!
+                Ok(ProviderResponse {
+                    message: Some("CALIBRATED-FALLBACK-SUMMARY".into()),
+                    tool_calls: vec![],
+                    input_request: None,
+                    usage: ProviderUsage::default(),
+                    finish_reason: None,
+                    provider_state: None,
+                }),
+                // Turn 3 main response
+                Ok(ProviderResponse {
+                    message: Some("turn 3 done".into()),
+                    tool_calls: vec![],
+                    input_request: None,
+                    usage: ProviderUsage::default(),
+                    finish_reason: None,
+                    provider_state: None,
+                }),
+            ])),
+        });
+        let reg_a = Arc::new(
+            crate::registry::ProviderRegistry::parse_jsonc(
+                r#"{
+                    version: 1,
+                    default_model: "p/m",
+                    providers: {
+                        p: {
+                            type: "openai-chat",
+                            endpoint: "http://127.0.0.1:9/v1/chat/completions",
+                            api_key: "k",
+                            models: {
+                                m: { options: { context_window: 10000, max_tokens: 1000 } }
+                            }
+                        }
+                    }
+                }"#,
+            )
+            .unwrap(),
+        );
+        let catalog_a = Arc::new(
+            ProfileCatalog::new(
+                ContextPolicy {
+                    compaction: latte_core::CompactionPolicy {
+                        strategy: latte_core::CompactionStrategy::SummarizeOnDiscard,
+                        trigger_ratio: 80,
+                        retain_ratio: 1,
+                        max_summary_source_bytes: 32_000,
+                        reuse_prefix: true,
+                        ..latte_core::CompactionPolicy::default()
+                    },
+                    ..ContextPolicy::default()
+                },
+                reg_a,
+            )
+            .unwrap(),
+        );
+
+        let prov_a_clone = Arc::clone(&prov_a);
+        let svc_a = SessionRuntimeService::new(
+            engine_a.clone(),
+            root_a.path(),
+            SessionHistoryPolicy::default(),
+            Arc::new(move |_| {
+                Ok(ResolvedProvider {
+                    provider: Arc::clone(&prov_a_clone),
+                    binding: crate::registry::ProviderModelBinding::direct(&[]),
+                })
+            }),
+        )
+        .with_profile_catalog(catalog_a.clone());
+
+        let sid_a = SessionId::from_uuid(Uuid::now_v7());
+        let s1 = svc_a
+            .start(sid_a, "first prompt".into(), binding(), None)
+            .await
+            .unwrap();
+        assert_eq!(s1.lifecycle, SessionLifecycle::Ready);
+
+        // Fresh service instance (empty in-memory `observed_usage` map!) still recovers calibrated density from durable `"usage"`!
+        let prov_a_clone2 = Arc::clone(&prov_a);
+        let svc_a_reopened = SessionRuntimeService::new(
+            engine_a,
+            root_a.path(),
+            SessionHistoryPolicy::default(),
+            Arc::new(move |_| {
+                Ok(ResolvedProvider {
+                    provider: Arc::clone(&prov_a_clone2),
+                    binding: crate::registry::ProviderModelBinding::direct(&[]),
+                })
+            }),
+        )
+        .with_profile_catalog(catalog_a);
+        let calibrated = svc_a_reopened.context_usage(sid_a).unwrap();
+        assert!(
+            calibrated.proactive_compaction_due,
+            "persisted observed input_tokens must trigger proactive_compaction_due on reopen: {calibrated:?}"
+        );
+
+        let s2 = svc_a_reopened
+            .follow_up(sid_a, s1.session_revision, "second prompt ".repeat(45))
+            .await
+            .unwrap();
+        let s3 = svc_a_reopened
+            .follow_up(sid_a, s2.session_revision, "third prompt".into())
+            .await
+            .unwrap();
+        assert_eq!(s3.lifecycle, SessionLifecycle::Ready);
+        assert!(
+            s3.transcript
+                .entries
+                .iter()
+                .any(|e| e.kind == TranscriptKind::CompactSummary
+                    && e.text == "CALIBRATED-FALLBACK-SUMMARY"),
+            "proactive compaction from calibrated token density + tool-free fallback must commit summary"
+        );
+        let captured_a = reqs_a.lock().unwrap().clone();
+        // Request 1 (Turn 1 Round 2) preserved in-turn `IN-TURN-ACTIVE-REASONING`.
+        let r1_r2 = serde_json::to_string(&captured_a[1].messages).unwrap();
+        assert!(r1_r2.contains("IN-TURN-ACTIVE-REASONING"));
+        // Request 2 (Turn 2 Round 1) stripped closed Turn 1's `reasoning_content`!
+        let t2_r1 = serde_json::to_string(&captured_a[2].messages).unwrap();
+        assert!(!t2_r1.contains("IN-TURN-ACTIVE-REASONING"));
+        assert!(!t2_r1.contains("STALE-TURN1-FINAL-REASONING"));
+        let flags_snapshot = flags_a.lock().unwrap().clone();
+        assert_eq!(
+            flags_snapshot.iter().filter(|&&f| f).count(),
+            2,
+            "both warm-prefix and fallback summary calls must use complete_text_only"
+        );
+
+        // 2. Single open turn with NO older turns (`elide_open_turn_older_results`) heals forced overflow!
+        let root_b = tempfile::tempdir().unwrap();
+        std::fs::write(root_b.path().join("huge.txt"), "H".repeat(2_000)).unwrap();
+        let engine_b = EngineBuilder::new()
+            .workspace_root(root_b.path())
+            .build()
+            .unwrap();
+        let reqs_b = Arc::new(Mutex::new(Vec::new()));
+        let prov_b: Arc<dyn Provider> = Arc::new(QueueProv {
+            requests: Arc::clone(&reqs_b),
+            text_only_flags: Arc::new(Mutex::new(Vec::new())),
+            outcomes: Mutex::new(VecDeque::from([
+                Ok(ProviderResponse {
+                    message: None,
+                    tool_calls: vec![read_call("open-read-1", "huge.txt")],
+                    input_request: None,
+                    usage: ProviderUsage::default(),
+                    finish_reason: None,
+                    provider_state: None,
+                }),
+                Err(ProviderError::ContextOverflow {
+                    request_id: " (request ovf)".into(),
+                }),
+                Ok(ProviderResponse {
+                    message: Some("recovered single open turn".into()),
+                    tool_calls: vec![],
+                    input_request: None,
+                    usage: ProviderUsage::default(),
+                    finish_reason: None,
+                    provider_state: None,
+                }),
+            ])),
+        });
+        let factory_open = Arc::clone(&prov_b);
+        let svc_b = SessionRuntimeService::new(
+            engine_b,
+            root_b.path(),
+            tight_policy(),
+            Arc::new(move |_| {
+                Ok(ResolvedProvider {
+                    provider: Arc::clone(&factory_open),
+                    binding: crate::registry::ProviderModelBinding::direct(&[]),
+                })
+            }),
+        )
+        .with_profile_catalog(eliding_catalog_with_trigger(100));
+        let open_done = svc_b
+            .start(
+                SessionId::from_uuid(Uuid::now_v7()),
+                "single open turn".into(),
+                binding(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(open_done.lifecycle, SessionLifecycle::Ready);
+        assert!(
+            open_done
+                .transcript
+                .entries
+                .iter()
+                .any(|e| e.kind == TranscriptKind::ToolResultElision),
+            "single open turn overflow must elide completed batch in open turn"
+        );
+        let retried_open = serde_json::to_string(&reqs_b.lock().unwrap()[2].messages).unwrap();
+        assert!(retried_open.contains("[elided tool result: tool=read_file"));
+
+        // 3. `>500` transcript cards + `WaitingPermission` with secret-redacted Anthropic `ThinkingBlock`:
+        //    `resolve_permission` uses `load_projection_full` (preserving Turn 1 prompt past 500 cards!)
+        //    and cleanly resumes Anthropic `/v1/messages` after signature redaction!
+        let root_c = tempfile::tempdir().unwrap();
+        let engine_c = EngineBuilder::new()
+            .workspace_root(root_c.path())
+            .build()
+            .unwrap();
+        let anth_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let anth_addr = anth_listener.local_addr().unwrap();
+        let anth_reqs = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let anth_reqs_clone = Arc::clone(&anth_reqs);
+        let anth_server = std::thread::spawn(move || {
+            let replies = [
+                r#"{"type":"message","content":[{"type":"text","text":"TURN1-EARLY-ANSWER"}],"stop_reason":"end_turn","usage":{"input_tokens":20,"output_tokens":10}}"#,
+                r#"{"type":"message","content":[{"type":"thinking","thinking":"plan with token=secret-value-12345678901234567890","signature":"sig-will-be-cleared"},{"type":"tool_use","id":"tu_write_1","name":"write_file","input":{"path":"approved.txt","content":"ok","create_intent":true}}],"stop_reason":"tool_use","usage":{"input_tokens":30,"output_tokens":25}}"#,
+                r#"{"type":"message","content":[{"type":"text","text":"RESUMED-AFTER-520-CARDS"}],"stop_reason":"end_turn","usage":{"input_tokens":40,"output_tokens":12}}"#,
+            ];
+            for body in replies {
+                let (mut sock, _) = anth_listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0_u8; 8192];
+                loop {
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&raw[..pos + 4]);
+                        let len = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + len {
+                            anth_reqs_clone.lock().unwrap().push(
+                                serde_json::from_slice(&raw[pos + 4..pos + 4 + len]).unwrap(),
+                            );
+                            break;
+                        }
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        let anth_prov: Arc<dyn Provider> = Arc::new(
+            AnthropicProvider::new(
+                format!("http://{anth_addr}/v1/messages"),
+                "claude-sonnet",
+                "k",
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .with_streaming(false)
+            .with_reasoning_effort(Some("low".into())),
+        );
+        let anth_prov_clone = Arc::clone(&anth_prov);
+        let svc_c = SessionRuntimeService::new(
+            engine_c.clone(),
+            root_c.path(),
+            SessionHistoryPolicy::default(),
+            Arc::new(move |_| {
+                Ok(ResolvedProvider {
+                    provider: Arc::clone(&anth_prov_clone),
+                    binding: crate::registry::ProviderModelBinding::direct(&[]),
+                })
+            }),
+        );
+        let sid_c = SessionId::from_uuid(Uuid::now_v7());
+        let c1 = svc_c
+            .start(sid_c, "EARLY-ANCHOR-PROMPT-001".into(), binding(), None)
+            .await
+            .unwrap();
+        assert_eq!(c1.lifecycle, SessionLifecycle::Ready);
+
+        let mut parked_c = svc_c
+            .follow_up(sid_c, c1.session_revision, "write approved.txt".into())
+            .await
+            .unwrap();
+        assert_eq!(parked_c.lifecycle, SessionLifecycle::WaitingPermission);
+        // Append 510 ledger cards on the active `WaitingPermission` turn so the
+        // 500-card tail window drops Turn 1's `EARLY-ANCHOR-PROMPT-001`!
+        {
+            let lease_pad = engine_c
+                .acquire_session_lease(sid_c, 1_000, 60_000)
+                .unwrap();
+            let t2_id = parked_c.active_turn_id.unwrap();
+            let mut pad_session_rev = parked_c.session_revision;
+            let mut pad_turn_rev = parked_c.turns.last().unwrap().turn_revision;
+            for idx in 0..510 {
+                let res = engine_c
+                    .commit_session_turn_update(
+                        latte_engine::SessionCommitRequest {
+                            session_id: sid_c,
+                            turn_id: t2_id,
+                            expected_session_revision: pad_session_rev,
+                            expected_turn_revision: pad_turn_rev,
+                            command_id: SessionCommandId::from_uuid(Uuid::now_v7()),
+                            request_id: None,
+                            effect_id: None,
+                            update: CommitSessionTurnUpdate::AppendTranscript {
+                                source_key: format!("pad:{idx}"),
+                                kind: TranscriptKind::System,
+                                text: format!("ledger-{idx}"),
+                                payload: None,
+                            },
+                        },
+                        &lease_pad,
+                        2_000 + idx,
+                    )
+                    .unwrap();
+                pad_session_rev = res.snapshot.session_revision;
+                pad_turn_rev = res.snapshot.turns.last().unwrap().turn_revision;
+                parked_c = res.snapshot;
+            }
+            engine_c.release_lease(&lease_pad).unwrap();
+        }
+        let padded_tail = engine_c.session_snapshot_tail_v2(sid_c, 500).unwrap();
+        assert!(
+            padded_tail.transcript.has_more,
+            "tail-500 page must report has_more=true past 510 cards"
+        );
+        let (req_id, expected_turn_rev) = match parked_c.pending.as_ref().unwrap() {
+            latte_core::SessionPendingRequest::Permission {
+                request_id,
+                expected_turn_revision,
+                ..
+            } => (request_id.clone(), *expected_turn_revision),
+            other @ latte_core::SessionPendingRequest::Input { .. } => {
+                panic!("expected Permission pending request, got {other:?}")
+            }
+        };
+        let resumed_c = svc_c
+            .resolve_permission(
+                sid_c,
+                parked_c.session_revision,
+                expected_turn_rev,
+                req_id,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed_c.lifecycle, SessionLifecycle::Ready);
+        anth_server.join().unwrap();
+        let anth_captured = anth_reqs.lock().unwrap().clone();
+        let resumed_wire = serde_json::to_string(&anth_captured[2]).unwrap();
+        assert!(
+            resumed_wire.contains("EARLY-ANCHOR-PROMPT-001"),
+            "resolve_permission must load full projection past 500-card tail: {resumed_wire}"
+        );
+        assert!(
+            anth_captured[2].get("thinking").is_none(),
+            "open continuation with secret-redacted signatureless thinking must disable thinking budget"
+        );
+
+        // 4. Post-`reconcile_unknown_effect` allows `switch_model` and `follow_up`, repairing unanswered started tool call!
+        let root_d = tempfile::tempdir().unwrap();
+        let engine_d = EngineBuilder::new()
+            .workspace_root(root_d.path())
+            .build()
+            .unwrap();
+        let reqs_d = Arc::new(Mutex::new(Vec::new()));
+        let prov_d: Arc<dyn Provider> = Arc::new(QueueProv {
+            requests: Arc::clone(&reqs_d),
+            text_only_flags: Arc::new(Mutex::new(Vec::new())),
+            outcomes: Mutex::new(VecDeque::from([
+                Ok(ProviderResponse {
+                    message: None,
+                    tool_calls: vec![ToolCall {
+                        id: "call-slow-du".into(),
+                        name: "process".into(),
+                        input: serde_json::json!({"argv": ["/bin/sleep", "5"]}),
+                    }],
+                    input_request: None,
+                    usage: ProviderUsage::default(),
+                    finish_reason: None,
+                    provider_state: None,
+                }),
+                Ok(ProviderResponse {
+                    message: Some("resumed directly after 1-step Ctrl+C".into()),
+                    tool_calls: vec![],
+                    input_request: None,
+                    usage: ProviderUsage::default(),
+                    finish_reason: None,
+                    provider_state: None,
+                }),
+                Ok(ProviderResponse {
+                    message: Some("SHORT-SESSION-MANUAL-SUMMARY".into()),
+                    tool_calls: vec![],
+                    input_request: None,
+                    usage: ProviderUsage::default(),
+                    finish_reason: None,
+                    provider_state: None,
+                }),
+            ])),
+        });
+        let factory_reconcile = Arc::clone(&prov_d);
+        let svc_d = Arc::new(
+            SessionRuntimeService::new(
+                engine_d.clone(),
+                root_d.path(),
+                SessionHistoryPolicy::default(),
+                Arc::new(move |_| {
+                    Ok(ResolvedProvider {
+                        provider: Arc::clone(&factory_reconcile),
+                        binding: crate::registry::ProviderModelBinding::direct(&[]),
+                    })
+                }),
+            )
+            .with_profile_catalog(Arc::new(
+                crate::profile::ProfileCatalog::without_registry(latte_core::ContextPolicy {
+                    compaction: latte_core::CompactionPolicy {
+                        strategy: latte_core::CompactionStrategy::ElideToolResultsThenSummarize,
+                        ..latte_core::CompactionPolicy::default()
+                    },
+                    ..latte_core::ContextPolicy::default()
+                }),
+            )),
+        );
+        let sid_d = SessionId::from_uuid(Uuid::now_v7());
+        let svc_d_task = Arc::clone(&svc_d);
+        let start_handle = tokio::spawn(async move {
+            let (accept_tx, _accept_rx) = tokio::sync::oneshot::channel();
+            let accepted = svc_d_task
+                .start_accepted_with_mode(
+                    sid_d,
+                    SessionCommandId::from_uuid(Uuid::now_v7()),
+                    "run du".into(),
+                    binding(),
+                    None,
+                    Some(latte_core::PermissionMode::FullAuto),
+                    accept_tx,
+                )
+                .await
+                .unwrap();
+            let latte_core::CreateOutcome::Created(snap) = accepted else {
+                panic!("expected Created");
+            };
+            snap
+        });
+        // Wait until the supervised `process` starts, then cancel in-flight execution:
+        // supervised process group reap is certified (`termination: "cancelled"`), so it
+        // lands directly in `SessionLifecycle::Interrupted` without requiring reconciliation!
+        for _ in 0..200 {
+            if let Ok(snap) = engine_d.session_snapshot_v2(sid_d, None, 50)
+                && snap.transcript.entries.iter().any(|e| {
+                    e.kind == TranscriptKind::System
+                        && e.payload
+                            .as_ref()
+                            .and_then(|p| p.get("status"))
+                            .and_then(serde_json::Value::as_str)
+                            == Some("started")
+                })
+            {
+                svc_d.cancel(sid_d);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let interrupted_d = start_handle.await.unwrap();
+        assert_eq!(interrupted_d.lifecycle, SessionLifecycle::Interrupted);
+        assert!(latte_core::snapshot_accepts_idle_follow_up(&interrupted_d));
+
+        let mut model_2 = binding();
+        model_2.model = "mock-after-cancel".into();
+        let switched_d = svc_d
+            .switch_model(sid_d, interrupted_d.session_revision, &model_2)
+            .unwrap();
+        assert_eq!(switched_d.binding.model, "mock-after-cancel");
+
+        let recovered_d = svc_d
+            .follow_up(
+                sid_d,
+                switched_d.session_revision,
+                "发生了什么错误？".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered_d.lifecycle, SessionLifecycle::Ready);
+        {
+            let d_reqs = reqs_d.lock().unwrap();
+            assert!(
+                d_reqs[1].messages.iter().any(|m| matches!(
+                    m,
+                    Message::Tool { tool_call_id, content, .. }
+                        if tool_call_id == "call-slow-du" && content.contains("cancelled")
+                )),
+                "cancelled supervised process must replay with observed cancelled tool result"
+            );
+        }
+
+        // Short 2-turn conversation on default 200KB budget (`<< 25%` retain_ratio!) still
+        // compacts on explicit manual `compact_session` (Tier 1 elides cancelled process output,
+        // Tier 2 summarizes Turn 1 while retaining Turn 2)!
+        let c_tier1 = svc_d.compact_session(sid_d).await.unwrap();
+        assert!(matches!(
+            c_tier1.state,
+            latte_core::ManualCompactionState::Compacted {
+                tier: latte_core::ManualCompactionTier::Elided,
+                ..
+            }
+        ));
+        let c_tier2 = svc_d.compact_session(sid_d).await.unwrap();
+        assert!(matches!(
+            c_tier2.state,
+            latte_core::ManualCompactionState::Compacted {
+                tier: latte_core::ManualCompactionTier::Summarized,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reused_tool_call_id_never_cross_elides_latest_round_and_post_commit_input_drop_continues()
+     {
+        use crate::provider::{
+            FinishReason, ProviderContext, ProviderFuture, ProviderRequest, ProviderUsage, ToolCall,
+        };
+
+        struct PostInputGateProvider {
+            call_no: std::sync::atomic::AtomicUsize,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl Provider for PostInputGateProvider {
+            fn complete(
+                &self,
+                _request: ProviderRequest,
+                _context: ProviderContext,
+            ) -> ProviderFuture<'_> {
+                let idx = self
+                    .call_no
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let entered = Arc::clone(&self.entered);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    if idx == 0 {
+                        Ok(ProviderResponse {
+                            message: None,
+                            tool_calls: Vec::new(),
+                            input_request: Some(crate::provider::InputRequest {
+                                id: "q1".into(),
+                                prompt: "answer?".into(),
+                                secret: false,
+                            }),
+                            usage: ProviderUsage::default(),
+                            finish_reason: None,
+                            provider_state: None,
+                        })
+                    } else {
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok(ProviderResponse {
+                            message: Some("resumed-after-drop".into()),
+                            tool_calls: Vec::new(),
+                            input_request: None,
+                            usage: ProviderUsage::default(),
+                            finish_reason: Some(FinishReason::Stop),
+                            provider_state: None,
+                        })
+                    }
+                })
+            }
+        }
+
+        // 1. Reused `tool_call_id` ("call_0") across Round 1 and Round 2 within one open turn:
+        //    `elide_open_turn_older_results(..., false)` must ONLY elide Round 1's sequence (10)
+        //    and leave Round 2's message & sequence (20) verbatim!
+        let mut seg = HistorySegment::new(
+            Some(1),
+            None,
+            vec![Message::User {
+                content: "inspect two files".into(),
+            }],
+            "[user]\ninspect two files\n".into(),
+        );
+        seg.push_assistant_message(
+            Message::Assistant {
+                content: None,
+                tool_calls: vec![ToolCall {
+                    id: "call_0".into(),
+                    name: "read_file".into(),
+                    input: serde_json::json!({"path":"a.txt"}),
+                }],
+                reasoning_content: None,
+                thinking_blocks: Vec::new(),
+            },
+            RoundId::from_u64(1),
+        );
+        let r1_body = serde_json::json!({"content":"ROUND_ONE_OLD_PAYLOAD"}).to_string();
+        seg.insert_tool_message(
+            2,
+            Message::Tool {
+                tool_call_id: "call_0".into(),
+                name: Some("read_file".into()),
+                content: r1_body.clone(),
+            },
+        );
+        seg.push_tool_result(10, 2);
+        seg.push_text(&format!("[tool]\n{r1_body}\n"), 10);
+
+        seg.push_assistant_message(
+            Message::Assistant {
+                content: None,
+                tool_calls: vec![ToolCall {
+                    id: "call_0".into(),
+                    name: "read_file".into(),
+                    input: serde_json::json!({"path":"b.txt"}),
+                }],
+                reasoning_content: None,
+                thinking_blocks: Vec::new(),
+            },
+            RoundId::from_u64(2),
+        );
+        let r2_body = serde_json::json!({"content":"ROUND_TWO_LATEST_PAYLOAD"}).to_string();
+        seg.insert_tool_message(
+            4,
+            Message::Tool {
+                tool_call_id: "call_0".into(),
+                name: Some("read_file".into()),
+                content: r2_body.clone(),
+            },
+        );
+        seg.push_tool_result(20, 4);
+        seg.push_text(&format!("[tool]\n{r2_body}\n"), 20);
+
+        let (elided_segs, seqs) =
+            SessionRuntimeService::elide_open_turn_older_results(&[seg], false);
+        assert_eq!(seqs, vec![10], "only Round 1 sequence must be recorded");
+        assert!(matches!(
+            &elided_segs[0].messages[2],
+            Message::Tool { content, .. } if content.starts_with("[elided tool result:")
+        ));
+        assert!(
+            matches!(
+                &elided_segs[0].messages[4],
+                Message::Tool { content, .. } if content.contains("ROUND_TWO_LATEST_PAYLOAD")
+            ),
+            "Round 2 reused tool_call_id must remain unelided"
+        );
+
+        // 2. Dropping the `provide_input` future AFTER `ProvideInput` commits must NOT abort the
+        //    in-flight resumed turn!
+        let dir = tempfile::tempdir().unwrap();
+        let engine = EngineBuilder::new()
+            .workspace_root(dir.path())
+            .database_path(dir.path().join("state.db"))
+            .build()
+            .unwrap();
+        let entered_post_input = Arc::new(tokio::sync::Notify::new());
+        let release_post_input = Arc::new(tokio::sync::Notify::new());
+        let provider: Arc<dyn Provider> = Arc::new(PostInputGateProvider {
+            call_no: std::sync::atomic::AtomicUsize::new(0),
+            entered: Arc::clone(&entered_post_input),
+            release: Arc::clone(&release_post_input),
+        });
+        let svc = Arc::new(SessionRuntimeService::new(
+            engine.clone(),
+            dir.path(),
+            SessionHistoryPolicy::default(),
+            Arc::new(move |_| {
+                Ok(ResolvedProvider {
+                    provider: Arc::clone(&provider),
+                    binding: crate::registry::ProviderModelBinding::direct(&[]),
+                })
+            }),
+        ));
+        let sid = SessionId::from_uuid(Uuid::now_v7());
+        let parked = svc
+            .start(sid, "ask me".into(), binding(), None)
+            .await
+            .unwrap();
+        assert_eq!(parked.lifecycle, SessionLifecycle::WaitingInput);
+        let s_rev = parked.session_revision;
+        let t_rev = parked.turns[0].turn_revision;
+
+        let svc_input = Arc::clone(&svc);
+        let mut input_fut = Box::pin(async move {
+            svc_input
+                .provide_input(sid, s_rev, t_rev, "q1".into(), "42".into())
+                .await
+        });
+        tokio::select! {
+            () = entered_post_input.notified() => {}
+            early = &mut input_fut => panic!("provide_input returned before gate: {early:?}"),
+        }
+        // Drop the caller future AFTER ProvideInput committed (simulating HTTP client disconnect)!
+        drop(input_fut);
+        release_post_input.notify_one();
+
+        let mut finished = false;
+        for _ in 0..100 {
+            if engine.session_snapshot_tail_v2(sid, 50).unwrap().lifecycle
+                == SessionLifecycle::Ready
+            {
+                finished = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            finished,
+            "dropping provide_input after commit must not abort the resumed turn"
         );
     }
 }

@@ -120,8 +120,8 @@ Within the same `payload` field: `payload.tool_calls` is the provider continuati
 
 ### 5.5 Boundary Between the Two `timeout_ms` Settings
 
-- `session.provider_timeout_ms` (default 60s): wall-clock budget for each individual provider HTTP request.
-- `providers.<name>.timeout_ms` (default 60s): request timeout of the provider transport client itself; **takes the `min`** with the setting above.
+- `session.provider_timeout_ms` (default 120s): wall-clock budget for each individual provider HTTP request.
+- `providers.<name>.timeout_ms` (default 120s): request timeout of the provider transport client itself; **takes the `min`** with the setting above (with transparent fingerprint compatibility for sessions created under the historical 60s default).
 - `verification.timeout_ms` (default 120s): bounds the execution duration of post-mutation verification commands, independent of the first two.
 
 ### 5.6 Privacy Boundary of `session_ref`

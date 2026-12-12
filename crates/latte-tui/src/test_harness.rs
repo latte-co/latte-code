@@ -420,7 +420,7 @@ mod tests {
         );
         let composer_region = post_submit.region_text(Rect::new(0, 22, 100, 6));
         assert!(
-            !composer_region.contains("Hi 你好 🙂") && composer_region.contains("› Submitting…"),
+            !composer_region.contains("Hi 你好 🙂") && composer_region.contains("Submitting…"),
             "composer region must reset on submit:\n{}",
             post_submit.frame_dump()
         );
@@ -753,14 +753,14 @@ mod tests {
             frame.frame_dump()
         );
 
-        // Bug #2: Multi-turn completed session preserves per-turn ordinals in headings.
+        // Bug #2: Multi-turn completed session preserves 1-indexed per-turn ordinals in headings.
         assert!(
-            frame.contains("Turn 0 · Completed"),
+            frame.contains("Turn 1 · Completed"),
             "{}",
             frame.frame_dump()
         );
         assert!(
-            frame.contains("Turn 1 · Completed"),
+            frame.contains("Turn 2 · Completed"),
             "{}",
             frame.frame_dump()
         );
@@ -807,7 +807,7 @@ mod tests {
         harness.type_text("/model");
         harness.press_key(KeyCode::Enter, KeyModifiers::NONE);
         let model_frame = harness.render_frame();
-        assert!(model_frame.contains("Select provider / model"));
+        assert!(model_frame.contains("Models"));
         assert!(
             model_frame.cursor_position().is_none(),
             "cursor must be hidden while model picker is open"
@@ -868,16 +868,14 @@ mod tests {
             }),
         });
 
-        // Default wide 2-pane Editorial Stage + Tabbed Right Workspace Pane.
-        let overview = harness.render_frame();
-        assert!(overview.row_text(0).contains("Overview"));
-        assert!(overview.row_text(0).contains("Files"));
-        assert!(overview.row_text(0).contains("Diff"));
-        assert!(overview.contains("CONTEXT"));
-        assert!(overview.contains("WORKSPACE"));
-        assert!(overview.contains("CHANGES"));
-        assert!(overview.contains("25%"));
-        assert!(overview.contains("src/lib.rs"));
+        // Default wide Dual-Pane Pair Workbench (`Changes` | `Files`) + inline WhisperBar context meter.
+        let changes_initial = harness.render_frame();
+        assert!(changes_initial.row_text(0).contains("Changes"));
+        assert!(changes_initial.row_text(0).contains("Files"));
+        assert!(changes_initial.contains("Context 25%"));
+        assert!(changes_initial.contains("src/lib.rs"));
+        assert!(changes_initial.contains("Checks"));
+        assert!(changes_initial.contains("cargo test"));
 
         // Feed live `latte-lens` workspace snapshot into the right pane.
         harness.dispatch(SessionUiInput::ViewerUpdate(Box::new(
@@ -930,25 +928,25 @@ mod tests {
             },
         )));
         let with_git = harness.render_frame();
-        assert!(with_git.contains("git:   main"));
+        assert!(with_git.contains("main · Elastic"));
         assert!(with_git.contains("+3 -1"));
         assert!(with_git.contains("bin"));
 
-        // F3 hides the right pane cleanly (zero wasted stub columns); F3 reopens.
-        harness.press_key(KeyCode::F(3), KeyModifiers::NONE);
+        // Ctrl+B (and F3) hides the right pane cleanly (zero wasted stub columns); Ctrl+B reopens.
+        harness.press_key(KeyCode::Char('b'), KeyModifiers::CONTROL);
         let hidden = harness.render_frame();
-        assert!(!hidden.contains("CONTEXT"));
-        assert!(hidden.row_text(0).contains("F3 Panel"));
+        assert!(!hidden.contains("main · Elastic"));
+        assert!(hidden.row_text(0).contains("^B Pane"));
 
-        harness.press_key(KeyCode::F(3), KeyModifiers::NONE);
-        assert!(harness.render_frame().contains("CONTEXT"));
+        harness.press_key(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert!(harness.render_frame().contains("main · Elastic"));
 
-        // F6 cycles Overview -> Files -> Diff -> Overview.
+        // F6 switches Changes -> Files.
         harness.press_key(KeyCode::F(6), KeyModifiers::NONE);
         let files_tab = harness.render_frame();
         assert!(files_tab.contains("Cargo.toml"));
 
-        // Select Cargo.toml (Alt+Down) and open preview (Alt+Enter) -> emits ViewerLoadPreview.
+        // Select Cargo.toml (Alt+Down) and open preview (Alt+Enter) -> elastically widens to 54% CodeReader!
         harness.press_key(KeyCode::Down, KeyModifiers::ALT);
         let open_actions = harness.press_key(KeyCode::Enter, KeyModifiers::ALT);
         let preview_req_id = open_actions
@@ -970,22 +968,25 @@ mod tests {
                     truncated: false,
                     show_line_numbers: true,
                     unsupported_reason: None,
+                    raw_text: None,
+                    raw_sha256: None,
                 },
             },
         )));
         let preview_frame = harness.render_frame();
-        assert!(preview_frame.contains("← Files"));
+        assert!(preview_frame.contains("‹ Files"));
         assert!(preview_frame.contains("[package]"));
 
-        // Horizontal pan via Alt+Right updates col indicator.
+        // Horizontal pan via Alt+Right updates col indicator; Alt+Left twice returns to Files tree.
         harness.press_key(KeyCode::Right, KeyModifiers::ALT);
         assert!(harness.render_frame().contains("col +6"));
         harness.press_key(KeyCode::Left, KeyModifiers::ALT);
         harness.press_key(KeyCode::Left, KeyModifiers::ALT);
         assert!(harness.render_frame().contains("Cargo.toml"));
 
-        // F6 switches to Diff tab and requests ViewerLoadDiff.
-        let diff_actions = harness.press_key(KeyCode::F(6), KeyModifiers::NONE);
+        // Switch back to Changes (Alt+1) and drill into src/lib.rs DiffReader (Alt+Enter).
+        harness.press_key(KeyCode::Char('1'), KeyModifiers::ALT);
+        let diff_actions = harness.press_key(KeyCode::Enter, KeyModifiers::ALT);
         let diff_req_id = diff_actions
             .iter()
             .find_map(|action| match action {
@@ -1021,14 +1022,15 @@ mod tests {
             },
         )));
         let diff_frame = harness.render_frame();
+        assert!(diff_frame.contains("‹ Changes"));
         assert!(diff_frame.contains("+pub fn ok() {}"));
 
-        // Ctrl+Left widens right pane, Ctrl+Right narrows it; Alt+1 returns to Overview.
+        // Ctrl+Left widens right pane, Ctrl+Right narrows it; Alt+1 returns to Changes rail.
         harness.press_key(KeyCode::Left, KeyModifiers::CONTROL);
         assert!(harness.model().right_pane_width.is_some());
         harness.press_key(KeyCode::Right, KeyModifiers::CONTROL);
         harness.press_key(KeyCode::Char('1'), KeyModifiers::ALT);
-        assert!(harness.render_frame().contains("CONTEXT"));
+        assert!(harness.render_frame().contains("+3 -1"));
 
         // Ctrl+O toggles inline tool details without leaving Composer.
         assert!(!harness.model().tools_expanded);

@@ -13,11 +13,17 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 use thiserror::Error;
 
 const DEFAULT_CAP: usize = 64 * 1024;
+const LEGACY_STREAM_HASH_CAP_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) struct WorkspaceManifestVersions {
+    pub(crate) exact: BTreeMap<String, String>,
+    pub(crate) legacy: BTreeMap<String, String>,
+}
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ToolDescriptor {
@@ -82,6 +88,30 @@ impl From<PathError> for ToolError {
     fn from(value: PathError) -> Self {
         Self::Path(value.to_string())
     }
+}
+
+fn hash_reader_cancellable(
+    reader: &mut impl std::io::Read,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> std::io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        if cancelled.is_some_and(|is_cancelled| is_cancelled()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "workspace manifest scan cancelled",
+            ));
+        }
+        let count = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 trait Tool: Send + Sync {
@@ -154,13 +184,22 @@ fn is_ignored_walk_dir(name: Option<&str>) -> bool {
                 | ".oh-my-code"
                 | ".opencode"
                 | ".worktree"
+                | ".worktrees"
                 | ".tmp"
+                | ".Trash"
                 | "target"
                 | "node_modules"
                 | ".venv"
                 | "__pycache__"
                 | ".pytest_cache"
         )
+    )
+}
+
+fn is_skippable_manifest_io_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
     )
 }
 
@@ -267,11 +306,20 @@ impl Tool for Builtin {
                         .mutation(p, false)
                         .is_err_and(|error| matches!(error, PathError::Missing(_))),
                 };
+                let file_body: String = raw_string(input, "content")?.into();
+                if u64::try_from(file_body.len()).unwrap_or(u64::MAX)
+                    > crate::workspace::MAX_READ_FILE_BYTES
+                {
+                    return Err(ToolError::Input(format!(
+                        "file size ({} bytes) exceeds 16 MiB write_file limit",
+                        file_body.len()
+                    )));
+                }
                 (
                     display,
                     Action::Write {
                         path: context.workspace.mutation(p, create)?,
-                        content: raw_string(input, "content")?.into(),
+                        content: file_body,
                         create,
                     },
                 )
@@ -386,12 +434,18 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     }
 }
 
+pub(crate) trait FileSnapshotStore: Send + Sync {
+    fn save(&self, scope: &str, path: &str, id: &FileIdentity);
+    fn load(&self, scope: &str, path: &str) -> Option<FileIdentity>;
+}
+
 pub(crate) struct ToolRegistry {
     workspace: WorkspacePath,
     database_path: Option<std::path::PathBuf>,
     policy: PermissionPolicy,
     tools: BTreeMap<String, Box<dyn Tool>>,
     snapshots: Mutex<BTreeMap<(String, String), FileIdentity>>,
+    snapshot_store: Option<Arc<dyn FileSnapshotStore>>,
     #[cfg(test)]
     approvals: Mutex<BTreeMap<String, PendingApproval>>,
 }
@@ -427,7 +481,73 @@ impl ToolRegistry {
         }
     }
     pub(crate) fn workspace_manifest(&self) -> Result<BTreeMap<String, String>, ToolError> {
-        const STREAM_HASH_CAP_BYTES: u64 = 16 * 1024 * 1024;
+        self.workspace_manifest_scan(None, true, None, None)?
+            .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))
+    }
+
+    pub(crate) fn workspace_manifest_lenient_cancellable(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<BTreeMap<String, String>, ToolError> {
+        self.workspace_manifest_scan(None, false, None, Some(cancelled))?
+            .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))
+    }
+
+    pub(crate) fn workspace_manifest_cancellable(
+        &self,
+        fail_on_unreadable: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<BTreeMap<String, String>, ToolError> {
+        self.workspace_manifest_scan(None, fail_on_unreadable, None, Some(cancelled))?
+            .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn workspace_manifest_bounded(
+        &self,
+        max_entries: Option<usize>,
+    ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
+        self.workspace_manifest_bounded_cancellable(max_entries, &|| false)
+    }
+
+    pub(crate) fn workspace_manifest_bounded_cancellable(
+        &self,
+        max_entries: Option<usize>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
+        self.workspace_manifest_scan(max_entries, false, None, Some(cancelled))
+    }
+
+    /// Returns current exact identities alongside the legacy mode-1 view.
+    /// Mode 1 was used both for the historical mixed-hash format and for the
+    /// first revision that hashed every file, so comparison needs both.
+    pub(crate) fn workspace_manifest_exact_and_legacy_cancellable(
+        &self,
+        fail_on_unreadable: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<WorkspaceManifestVersions, ToolError> {
+        let mut oversized = BTreeMap::new();
+        let exact = self
+            .workspace_manifest_scan(
+                None,
+                fail_on_unreadable,
+                Some(&mut oversized),
+                Some(cancelled),
+            )?
+            .ok_or_else(|| ToolError::Io(std::io::Error::other("incomplete workspace manifest")))?;
+        let mut legacy = exact.clone();
+        legacy.extend(oversized);
+        Ok(WorkspaceManifestVersions { exact, legacy })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn workspace_manifest_scan(
+        &self,
+        max_entries: Option<usize>,
+        fail_on_unreadable: bool,
+        mut legacy_oversized: Option<&mut BTreeMap<String, String>>,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<BTreeMap<String, String>>, ToolError> {
         let mut result = BTreeMap::new();
         for entry in WalkBuilder::new(self.workspace.root())
             .hidden(false)
@@ -438,15 +558,63 @@ impl ToolRegistry {
             .filter_entry(|entry| !is_ignored_walk_dir(entry.file_name().to_str()))
             .build()
         {
-            let entry = entry.map_err(|e| ToolError::Io(std::io::Error::other(e)))?;
+            if cancelled.is_some_and(|is_cancelled| is_cancelled()) {
+                return Err(ToolError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "workspace manifest scan cancelled",
+                )));
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err)
+                    if err
+                        .io_error()
+                        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    return Err(ToolError::WorkspaceUnstable(err.to_string()));
+                }
+                Err(err)
+                    if !fail_on_unreadable
+                        && err.io_error().is_some_and(|io_err| {
+                            io_err.kind() == std::io::ErrorKind::PermissionDenied
+                        }) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(ToolError::Io(std::io::Error::other(err))),
+            };
             if self.is_database_artifact(entry.path()) {
                 continue;
             }
             let relative = self.utf8_relative(entry.path())?;
             let file_type = entry.file_type();
             if file_type.is_some_and(|kind| kind.is_symlink()) {
-                let before = fs::symlink_metadata(entry.path())?;
-                let raw_target = fs::read_link(entry.path())?;
+                let before = match fs::symlink_metadata(entry.path()) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(ToolError::WorkspaceUnstable(relative));
+                    }
+                    Err(err)
+                        if !fail_on_unreadable
+                            && err.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        continue;
+                    }
+                    Err(err) => return Err(ToolError::Io(err)),
+                };
+                let raw_target = match fs::read_link(entry.path()) {
+                    Ok(target) => target,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(ToolError::WorkspaceUnstable(relative));
+                    }
+                    Err(err)
+                        if !fail_on_unreadable
+                            && err.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        continue;
+                    }
+                    Err(err) => return Err(ToolError::Io(err)),
+                };
                 let raw_target_components = Self::raw_target_components(&raw_target)?;
                 let normalized = self.safe_symlink_target(entry.path(), &raw_target).ok();
                 let target_identity = normalized.as_ref().and_then(|_| {
@@ -458,13 +626,28 @@ impl ToolRegistry {
                         .and_then(|canonical| WorkspacePath::identity(&canonical).ok())
                         .map(|identity| identity.hash)
                 });
-                let after_target = fs::read_link(entry.path())?;
-                let after = fs::symlink_metadata(entry.path())?;
+                let after_target = match fs::read_link(entry.path()) {
+                    Ok(target) => target,
+                    Err(err) if is_skippable_manifest_io_error(&err) => {
+                        return Err(ToolError::WorkspaceUnstable(relative));
+                    }
+                    Err(err) => return Err(ToolError::Io(err)),
+                };
+                let after = match fs::symlink_metadata(entry.path()) {
+                    Ok(meta) => meta,
+                    Err(err) if is_skippable_manifest_io_error(&err) => {
+                        return Err(ToolError::WorkspaceUnstable(relative));
+                    }
+                    Err(err) => return Err(ToolError::Io(err)),
+                };
                 if raw_target != after_target
                     || before.len() != after.len()
                     || before.modified()? != after.modified()?
                 {
                     return Err(ToolError::WorkspaceUnstable(relative));
+                }
+                if max_entries.is_some_and(|limit| result.len() >= limit) {
+                    return Ok(None);
                 }
                 let record = serde_json::json!({
                     "path": relative,
@@ -496,32 +679,84 @@ impl ToolRegistry {
             if !file_type.is_some_and(|kind| kind.is_file()) {
                 continue;
             }
-            let before = fs::metadata(entry.path())?;
+            let before = match fs::metadata(entry.path()) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ToolError::WorkspaceUnstable(relative));
+                }
+                Err(err)
+                    if !fail_on_unreadable
+                        && err.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(ToolError::Io(err)),
+            };
             let before_modified = before.modified()?;
-            let file_hash = if before.len() > STREAM_HASH_CAP_BYTES {
+            if max_entries.is_some_and(|limit| result.len() >= limit) {
+                return Ok(None);
+            }
+            // Hash bytes for every regular file. Size and mtime are only
+            // stability checks for new baselines: same-size rewrites can
+            // preserve timestamps, so metadata alone is not a content identity.
+            let mut file = match fs::File::open(entry.path()) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ToolError::WorkspaceUnstable(relative));
+                }
+                Err(err)
+                    if !fail_on_unreadable
+                        && err.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(ToolError::Io(err)),
+            };
+            let file_hash = match hash_reader_cancellable(&mut file, cancelled) {
+                Ok(hash) => hash,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ToolError::WorkspaceUnstable(relative));
+                }
+                Err(err)
+                    if !fail_on_unreadable
+                        && err.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(ToolError::Io(err)),
+            };
+            let after = match fs::metadata(entry.path()) {
+                Ok(meta) => meta,
+                Err(err) if is_skippable_manifest_io_error(&err) => {
+                    return Err(ToolError::WorkspaceUnstable(relative));
+                }
+                Err(err) => return Err(ToolError::Io(err)),
+            };
+            if before.len() != after.len() || before_modified != after.modified()? {
+                return Err(ToolError::WorkspaceUnstable(relative));
+            }
+            if let Some(legacy_oversized) = legacy_oversized.as_mut()
+                && before.len() > LEGACY_STREAM_HASH_CAP_BYTES
+            {
                 let modified_ns = before_modified
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_err(std::io::Error::other)?
                     .as_nanos();
-                format!(
-                    "{:x}",
-                    Sha256::digest(format!("oversized:{}:{modified_ns}", before.len()).as_bytes())
-                )
-            } else {
-                let mut file = fs::File::open(entry.path())?;
-                let mut hasher = Sha256::new();
-                std::io::copy(&mut file, &mut hasher)?;
-                format!("{:x}", hasher.finalize())
-            };
-            let after = fs::metadata(entry.path())?;
-            if before.len() != after.len() || before_modified != after.modified()? {
-                return Err(ToolError::WorkspaceUnstable(relative));
+                legacy_oversized.insert(
+                    relative.clone(),
+                    format!(
+                        "{:x}",
+                        Sha256::digest(
+                            format!("oversized:{}:{modified_ns}", before.len()).as_bytes()
+                        )
+                    ),
+                );
             }
             if result.insert(relative, file_hash).is_some() {
                 return Err(ToolError::WorkspaceUnsafe("duplicate manifest path".into()));
             }
         }
-        Ok(result)
+        Ok(Some(result))
     }
     fn safe_symlink_target(&self, link: &Path, target: &Path) -> Result<Vec<String>, ToolError> {
         if target.is_absolute() {
@@ -699,9 +934,35 @@ impl ToolRegistry {
             policy,
             tools,
             snapshots: Mutex::new(BTreeMap::new()),
+            snapshot_store: None,
             #[cfg(test)]
             approvals: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    pub(crate) fn with_snapshot_store(mut self, store: Arc<dyn FileSnapshotStore>) -> Self {
+        self.snapshot_store = Some(store);
+        self
+    }
+
+    fn record_snapshot(&self, scope: &str, path: &str, id: FileIdentity) {
+        if let Some(store) = &self.snapshot_store {
+            store.save(scope, path, &id);
+        }
+        self.snapshots
+            .lock()
+            .unwrap()
+            .insert((scope.to_owned(), path.to_owned()), id);
+    }
+
+    fn lookup_snapshot(&self, scope: &str, path: &str) -> Option<FileIdentity> {
+        let key = (scope.to_owned(), path.to_owned());
+        if let Some(found) = self.snapshots.lock().unwrap().get(&key).cloned() {
+            return Some(found);
+        }
+        let loaded = self.snapshot_store.as_ref()?.load(scope, path)?;
+        self.snapshots.lock().unwrap().insert(key, loaded.clone());
+        Some(loaded)
     }
     #[cfg(test)]
     pub(crate) fn new_with_safe_support(
@@ -744,11 +1005,7 @@ impl ToolRegistry {
         }
         if prepared.effect == EffectClass::Modify && !explicit_precondition {
             let snap = self
-                .snapshots
-                .lock()
-                .unwrap()
-                .get(&(snapshot_scope.to_owned(), prepared.target.clone()))
-                .cloned()
+                .lookup_snapshot(snapshot_scope, &prepared.target)
                 .ok_or(ToolError::ReadRequired(prepared.target))?;
             if let Some(obj) = authority.input.as_object_mut() {
                 obj.insert("precondition".into(), Value::String(snap.hash));
@@ -789,11 +1046,7 @@ impl ToolRegistry {
                 prepared.expected_hash = Some(hash.to_owned());
             } else {
                 let snap = self
-                    .snapshots
-                    .lock()
-                    .unwrap()
-                    .get(&(snapshot_scope.to_owned(), prepared.target.clone()))
-                    .cloned()
+                    .lookup_snapshot(snapshot_scope, &prepared.target)
                     .ok_or_else(|| ToolError::ReadRequired(prepared.target.clone()))?;
                 prepared.expected_hash = Some(snap.hash);
             }
@@ -835,12 +1088,8 @@ impl ToolRegistry {
         if prepared.effect == EffectClass::Modify {
             if let Some(hash) = invocation.precondition {
                 prepared.expected_hash = Some(hash.to_owned());
-            } else if let Some(snap) = self
-                .snapshots
-                .lock()
-                .unwrap()
-                .get(&(prepared.snapshot_scope.clone(), prepared.target.clone()))
-                .cloned()
+            } else if let Some(snap) =
+                self.lookup_snapshot(&prepared.snapshot_scope, &prepared.target)
             {
                 prepared.expected_hash = Some(snap.hash);
             }
@@ -898,10 +1147,7 @@ impl ToolRegistry {
                         prepared.target
                     )));
                 }
-                self.snapshots.lock().unwrap().insert(
-                    (prepared.snapshot_scope.clone(), prepared.target),
-                    id.clone(),
-                );
+                self.record_snapshot(&prepared.snapshot_scope, &prepared.target, id.clone());
                 let full_text = String::from_utf8_lossy(&bytes);
                 let total_lines = full_text.lines().count();
                 if offset.is_some() || limit.is_some() {
@@ -1172,13 +1418,18 @@ impl ToolRegistry {
                 Self::require_fresh(&prepared.target, &path, prepared.expected_hash.as_deref())?;
                 let content = fs::read_to_string(&path)?;
                 let next = apply_edit_span(&content, &before, &after, replace_all)?;
-                self.workspace
+                if u64::try_from(next.len()).unwrap_or(u64::MAX)
+                    > crate::workspace::MAX_READ_FILE_BYTES
+                {
+                    return Err(ToolError::Input(format!(
+                        "edited file size ({} bytes) exceeds 16 MiB edit_file limit",
+                        next.len()
+                    )));
+                }
+                let id = self
+                    .workspace
                     .atomic_replace(&prepared.target, next.as_bytes(), false)?;
-                let id = WorkspacePath::identity(&path)?;
-                self.snapshots.lock().unwrap().insert(
-                    (prepared.snapshot_scope.clone(), prepared.target),
-                    id.clone(),
-                );
+                self.record_snapshot(&prepared.snapshot_scope, &prepared.target, id.clone());
                 Ok(ToolOutput {
                     value: json!({"sha256":id.hash,"size":id.size}),
                     truncated: false,
@@ -1208,13 +1459,18 @@ impl ToolRegistry {
                         prepared.expected_hash.as_deref(),
                     )?;
                 }
-                self.workspace
-                    .atomic_replace(&prepared.target, content.as_bytes(), create)?;
-                let id = WorkspacePath::identity(&path)?;
-                self.snapshots.lock().unwrap().insert(
-                    (prepared.snapshot_scope.clone(), prepared.target),
-                    id.clone(),
-                );
+                if u64::try_from(content.len()).unwrap_or(u64::MAX)
+                    > crate::workspace::MAX_READ_FILE_BYTES
+                {
+                    return Err(ToolError::Input(format!(
+                        "file size ({} bytes) exceeds 16 MiB write_file limit",
+                        content.len()
+                    )));
+                }
+                let id =
+                    self.workspace
+                        .atomic_replace(&prepared.target, content.as_bytes(), create)?;
+                self.record_snapshot(&prepared.snapshot_scope, &prepared.target, id.clone());
                 Ok(ToolOutput {
                     value: json!({"sha256":id.hash,"size":id.size}),
                     truncated: false,
@@ -1363,11 +1619,49 @@ fn split_line_spans(text: &str) -> Vec<LineSpan<'_>> {
     spans
 }
 
-fn adapt_line_endings(after: &str, use_crlf: bool) -> String {
+fn max_edit_bytes_usize() -> usize {
+    usize::try_from(crate::workspace::MAX_READ_FILE_BYTES).unwrap_or(usize::MAX)
+}
+
+fn checked_edited_len(
+    base_len: usize,
+    removed_bytes: usize,
+    added_bytes: usize,
+) -> Result<usize, ToolError> {
+    let final_len = base_len
+        .checked_sub(removed_bytes)
+        .and_then(|rem| rem.checked_add(added_bytes))
+        .ok_or_else(|| {
+            ToolError::Input("edited file size exceeds 16 MiB edit_file limit".into())
+        })?;
+    if u64::try_from(final_len).unwrap_or(u64::MAX) > crate::workspace::MAX_READ_FILE_BYTES {
+        return Err(ToolError::Input(format!(
+            "edited file size ({final_len} bytes) exceeds 16 MiB edit_file limit"
+        )));
+    }
+    Ok(final_len)
+}
+
+fn adapt_line_endings(after: &str, use_crlf: bool) -> Result<String, ToolError> {
     if use_crlf && !after.contains("\r\n") && after.contains('\n') {
-        after.replace('\n', "\r\n")
+        let extra = after.bytes().filter(|b| *b == b'\n').count();
+        let target_len = after.len().checked_add(extra).ok_or_else(|| {
+            ToolError::Input("edited file size exceeds 16 MiB edit_file limit".into())
+        })?;
+        if target_len > max_edit_bytes_usize() {
+            return Err(ToolError::Input(format!(
+                "edited file size ({target_len} bytes) exceeds 16 MiB edit_file limit"
+            )));
+        }
+        Ok(after.replace('\n', "\r\n"))
     } else {
-        after.to_owned()
+        if after.len() > max_edit_bytes_usize() {
+            return Err(ToolError::Input(format!(
+                "edited file size ({} bytes) exceeds 16 MiB edit_file limit",
+                after.len()
+            )));
+        }
+        Ok(after.to_owned())
     }
 }
 
@@ -1407,7 +1701,7 @@ fn min_space_indent<'a>(lines: impl Iterator<Item = &'a str>) -> Option<(usize, 
     (non_empty > 0).then_some((min_indent, non_empty))
 }
 
-fn shift_space_indent(text: &str, delta: isize, use_crlf: bool) -> String {
+fn shift_space_indent(text: &str, delta: isize, use_crlf: bool) -> Result<String, ToolError> {
     let newline = if use_crlf { "\r\n" } else { "\n" };
     let trailing_newline = text.ends_with('\n');
     let raw_lines: Vec<&str> = text
@@ -1419,26 +1713,61 @@ fn shift_space_indent(text: &str, delta: isize, use_crlf: bool) -> String {
     } else {
         &raw_lines[..]
     };
-    let mut shifted = Vec::with_capacity(slice.len());
+    let cap = max_edit_bytes_usize();
+    let mut total_len = if trailing_newline { newline.len() } else { 0 };
+    if slice.len() > 1 {
+        total_len = total_len
+            .checked_add((slice.len() - 1).saturating_mul(newline.len()))
+            .ok_or_else(|| {
+                ToolError::Input("edited file size exceeds 16 MiB edit_file limit".into())
+            })?;
+    }
     for line in slice {
         if line.trim().is_empty() {
-            shifted.push(String::new());
+            continue;
+        }
+        let line_len = if delta >= 0 {
+            line.len()
+                .checked_add(delta.unsigned_abs())
+                .ok_or_else(|| {
+                    ToolError::Input("edited file size exceeds 16 MiB edit_file limit".into())
+                })?
+        } else {
+            let leading = line.bytes().take_while(|b| *b == b' ').count();
+            line.len() - leading.min(delta.unsigned_abs())
+        };
+        total_len = total_len.checked_add(line_len).ok_or_else(|| {
+            ToolError::Input("edited file size exceeds 16 MiB edit_file limit".into())
+        })?;
+        if total_len > cap {
+            return Err(ToolError::Input(format!(
+                "edited file size ({total_len} bytes) exceeds 16 MiB edit_file limit"
+            )));
+        }
+    }
+    let mut joined = String::with_capacity(total_len);
+    for (idx, line) in slice.iter().enumerate() {
+        if idx > 0 {
+            joined.push_str(newline);
+        }
+        if line.trim().is_empty() {
             continue;
         }
         if delta >= 0 {
-            let pad = " ".repeat(delta.unsigned_abs());
-            shifted.push(format!("{pad}{line}"));
+            for _ in 0..delta.unsigned_abs() {
+                joined.push(' ');
+            }
+            joined.push_str(line);
         } else {
             let drop_spaces = delta.unsigned_abs();
             let leading = line.bytes().take_while(|b| *b == b' ').count();
-            shifted.push(line[leading.min(drop_spaces)..].to_owned());
+            joined.push_str(&line[leading.min(drop_spaces)..]);
         }
     }
-    let mut joined = shifted.join(newline);
     if trailing_newline {
         joined.push_str(newline);
     }
-    joined
+    Ok(joined)
 }
 
 #[derive(Clone, Copy)]
@@ -1465,14 +1794,21 @@ fn apply_edit_span(
 ) -> Result<String, ToolError> {
     let exact_count = content.match_indices(before).count();
     if exact_count == 1 {
+        let _ = checked_edited_len(content.len(), before.len(), after.len())?;
         return Ok(content.replacen(before, after, 1));
     }
     if exact_count > 1 {
-        return if replace_all {
-            Ok(content.replace(before, after))
-        } else {
-            Err(ToolError::MatchCount(exact_count))
-        };
+        if !replace_all {
+            return Err(ToolError::MatchCount(exact_count));
+        }
+        let removed = exact_count.checked_mul(before.len()).ok_or_else(|| {
+            ToolError::Input("edited file size exceeds 16 MiB edit_file limit".into())
+        })?;
+        let added = exact_count.checked_mul(after.len()).ok_or_else(|| {
+            ToolError::Input("edited file size exceeds 16 MiB edit_file limit".into())
+        })?;
+        let _ = checked_edited_len(content.len(), removed, added)?;
+        return Ok(content.replace(before, after));
     }
 
     let use_crlf = content.contains("\r\n");
@@ -1608,15 +1944,18 @@ fn apply_edit_span(
             .expect("checked non-empty candidates");
         let replacement: std::borrow::Cow<'_, str> = match kind {
             FuzzyReplacement::AdaptedAfter => {
-                std::borrow::Cow::Owned(adapt_line_endings(after, use_crlf))
+                std::borrow::Cow::Owned(adapt_line_endings(after, use_crlf)?)
             }
             FuzzyReplacement::RawAfter => std::borrow::Cow::Borrowed(after),
             FuzzyReplacement::Shifted { delta } => {
-                std::borrow::Cow::Owned(shift_space_indent(after, delta, use_crlf))
+                std::borrow::Cow::Owned(shift_space_indent(after, delta, use_crlf)?)
             }
         };
-        let mut out = content.to_owned();
-        out.replace_range(start..end, &replacement);
+        let final_len = checked_edited_len(content.len(), end - start, replacement.len())?;
+        let mut out = String::with_capacity(final_len);
+        out.push_str(&content[..start]);
+        out.push_str(&replacement);
+        out.push_str(&content[end..]);
         return Ok(out);
     }
 
@@ -1632,18 +1971,41 @@ fn apply_edit_span(
     {
         return Err(ToolError::MatchCount(candidates.len()));
     }
-    let mut adapted_after: Option<String> = None;
-    let mut out = content.to_owned();
-    for ((start, end), kind) in candidates.into_iter().rev() {
+    let needs_adapted = candidates
+        .values()
+        .any(|kind| matches!(kind, FuzzyReplacement::AdaptedAfter));
+    let adapted_after = if needs_adapted {
+        Some(adapt_line_endings(after, use_crlf)?)
+    } else {
+        None
+    };
+    let mut removed_total = 0usize;
+    let mut added_total = 0usize;
+    for ((start, end), kind) in &candidates {
+        removed_total = removed_total.saturating_add(end - start);
+        let repl_len = match kind {
+            FuzzyReplacement::AdaptedAfter => adapted_after.as_ref().map_or(0, String::len),
+            FuzzyReplacement::RawAfter => after.len(),
+            FuzzyReplacement::Shifted { .. } => unreachable!("stage 3 runs only when !replace_all"),
+        };
+        added_total = added_total.checked_add(repl_len).ok_or_else(|| {
+            ToolError::Input("edited file size exceeds 16 MiB edit_file limit".into())
+        })?;
+    }
+    let final_len = checked_edited_len(content.len(), removed_total, added_total)?;
+    let mut out = String::with_capacity(final_len);
+    let mut cursor = 0usize;
+    for ((start, end), kind) in candidates {
+        out.push_str(&content[cursor..start]);
         let replacement = match kind {
-            FuzzyReplacement::AdaptedAfter => adapted_after
-                .get_or_insert_with(|| adapt_line_endings(after, use_crlf))
-                .as_str(),
+            FuzzyReplacement::AdaptedAfter => adapted_after.as_deref().unwrap_or(after),
             FuzzyReplacement::RawAfter => after,
             FuzzyReplacement::Shifted { .. } => unreachable!("stage 3 runs only when !replace_all"),
         };
-        out.replace_range(start..end, replacement);
+        out.push_str(replacement);
+        cursor = end;
     }
+    out.push_str(&content[cursor..]);
     Ok(out)
 }
 
@@ -1973,6 +2335,32 @@ mod tests {
             result,
             Err(ToolError::Git(message)) if message.contains("unsupported on this platform")
         ));
+    }
+
+    #[test]
+    fn cancellable_file_hash_stops_between_read_chunks() {
+        struct CancelAfterFirstRead<'a> {
+            inner: std::io::Cursor<Vec<u8>>,
+            token: &'a crate::process::CancellationToken,
+        }
+        impl std::io::Read for CancelAfterFirstRead<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let count = std::io::Read::read(&mut self.inner, buffer)?;
+                if count > 0 {
+                    self.token.cancel();
+                }
+                Ok(count)
+            }
+        }
+
+        let token = crate::process::CancellationToken::new();
+        let mut reader = CancelAfterFirstRead {
+            inner: std::io::Cursor::new(vec![0_u8; 128 * 1024]),
+            token: &token,
+        };
+        let error = hash_reader_cancellable(&mut reader, Some(&|| token.is_cancelled()))
+            .expect_err("cancellation must stop hashing before EOF");
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
     }
 
     #[cfg(unix)]
@@ -2705,5 +3093,125 @@ mod tests {
         assert!(!patch.contains("keys.env"), "{patch}");
         assert!(!patch.contains("TOP_SECRET"), "{patch}");
         assert!(!patch.contains("untracked.key"), "{patch}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_skips_unreadable_entries_and_enforces_bounded_entry_limit() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("ok.txt"), "readable\n").unwrap();
+        symlink("ok.txt", dir.path().join("link_ok")).unwrap();
+        fs::create_dir_all(dir.path().join(".worktrees/feat")).unwrap();
+        fs::write(dir.path().join(".worktrees/feat/skip.txt"), "skip\n").unwrap();
+        fs::create_dir_all(dir.path().join(".Trash")).unwrap();
+        fs::write(dir.path().join(".Trash/trash.txt"), "skip\n").unwrap();
+
+        let restricted_dir = dir.path().join("restricted_tcc");
+        fs::create_dir_all(&restricted_dir).unwrap();
+        fs::write(restricted_dir.join("inside.txt"), "hidden\n").unwrap();
+        let locked_file = dir.path().join("locked.txt");
+        fs::write(&locked_file, "secret\n").unwrap();
+        fs::set_permissions(&restricted_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let registry = ToolRegistry::new(dir.path(), None, &[], None).unwrap();
+        let strict_manifest = registry.workspace_manifest();
+        let bounded_incomplete = registry.workspace_manifest_bounded(Some(8));
+        let restricted_enforced =
+            fs::read_dir(&restricted_dir).is_err() || fs::File::open(&locked_file).is_err();
+
+        fs::set_permissions(&restricted_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        if restricted_enforced {
+            assert!(
+                matches!(strict_manifest, Err(ToolError::Io(_))),
+                "strict workspace_manifest must fail closed on unreadable entries so configured verification cannot be skipped: {strict_manifest:?}"
+            );
+            let bounded_map = bounded_incomplete
+                .unwrap()
+                .expect("unverified best-effort bounded manifest skips TCC entries while keeping readable files");
+            assert!(bounded_map.contains_key(r#"["ok.txt"]"#));
+            assert!(bounded_map.contains_key(r#"["link_ok"]"#));
+            assert!(!bounded_map.contains_key(r#"["locked.txt"]"#));
+        }
+        let clean_manifest = registry.workspace_manifest().unwrap();
+        assert!(clean_manifest.contains_key(r#"["ok.txt"]"#));
+        assert!(clean_manifest.contains_key(r#"["link_ok"]"#));
+        assert!(!clean_manifest.contains_key(r#"["worktrees","feat","skip.txt"]"#));
+        assert!(!clean_manifest.contains_key(r#"[".worktrees","feat","skip.txt"]"#));
+        assert!(!clean_manifest.contains_key(r#"[".Trash","trash.txt"]"#));
+        assert_eq!(registry.workspace_manifest_bounded(Some(1)).unwrap(), None);
+        assert!(
+            registry
+                .workspace_manifest_bounded(Some(8))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn apply_edit_span_rejects_oversized_expansions_before_allocating() {
+        // 1. Exact `replace_all` with 60,000 matches * 1 MiB = ~60 GiB virtual expansion:
+        //    must fail via checked arithmetic in O(1) without attempting a 60 GiB allocation!
+        let many_matches = "a\n".repeat(60_000);
+        let one_mib = "X".repeat(1024 * 1024);
+        let exact_err = apply_edit_span(&many_matches, "a", &one_mib, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            exact_err.contains("exceeds 16 MiB edit_file limit"),
+            "{exact_err}"
+        );
+
+        // 2. Single exact replacement crossing 16 MiB:
+        let eight_mib = "B".repeat(9 * 1024 * 1024);
+        let base_single = format!("needle\n{eight_mib}");
+        let single_err = apply_edit_span(&base_single, "needle", &eight_mib, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            single_err.contains("exceeds 16 MiB edit_file limit"),
+            "{single_err}"
+        );
+
+        // 3. Fuzzy Stage 1 (CRLF line-ending adaptation) `replace_all` crossing 16 MiB before allocation:
+        let crlf_content = "target_line   \r\n".repeat(2_000);
+        let ten_kb_lf = "line_a\nline_b\n".repeat(750);
+        let fuzzy1_err = apply_edit_span(&crlf_content, "target_line\n", &ten_kb_lf, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            fuzzy1_err.contains("exceeds 16 MiB edit_file limit"),
+            "{fuzzy1_err}"
+        );
+
+        // 4. Fuzzy Stage 2 (curly-quote normalization) `replace_all` crossing 16 MiB before allocation:
+        let curly_content = "say \u{201C}hi\u{201D}\n".repeat(20_000);
+        let fuzzy2_err = apply_edit_span(&curly_content, "say \"hi\"", &one_mib, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            fuzzy2_err.contains("exceeds 16 MiB edit_file limit"),
+            "{fuzzy2_err}"
+        );
+
+        // 5. Fuzzy Stage 3 (uniform space-indentation shift) crossing 16 MiB before allocation:
+        let indented = "    fn demo() {\n        body();\n    }\n";
+        let sixteen_mib_lines = "x = 1;\n".repeat(2_500_000);
+        let fuzzy3_err = apply_edit_span(
+            indented,
+            "fn demo() {\n    body();\n}\n",
+            &sixteen_mib_lines,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            fuzzy3_err.contains("exceeds 16 MiB edit_file limit"),
+            "{fuzzy3_err}"
+        );
     }
 }

@@ -972,7 +972,7 @@ fn final_binary_header_validation_git_staged_diff_and_failed_verification_stdout
         panic!("effect never entered started for {sid}");
     };
 
-    // (b) Cancel started `process` -> `reconciliation_required` -> `POST /reconcile` (`storage.rs:4548..4560`).
+    // (b) Cancel started supervised `process` -> certified reap lands directly in `interrupted`.
     let sid_pr = SessionId::from_uuid(SystemIdSource::default().next_uuid_v7()).to_string();
     let cid_pr = latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()).to_string();
     let (st_pr, _) = send_http(
@@ -981,14 +981,14 @@ fn final_binary_header_validation_git_staged_diff_and_failed_verification_stdout
         Some(serde_json::json!({
             "session_id": sid_pr,
             "command_id": cid_pr,
-            "prompt": "cancel process then reconcile",
+            "prompt": "cancel process directly to interrupted",
             "binding": binding_val,
             "permission_mode": "full_auto",
         })),
         Some(&cid_pr),
     );
     assert_eq!(st_pr, 202);
-    let (eid_pr, srev_pr, trev_pr) = wait_started_effect(&sid_pr);
+    let (_eid_pr, srev_pr, trev_pr) = wait_started_effect(&sid_pr);
     let _ = send_http(
         "POST",
         &format!("/v1/sessions/{sid_pr}/cancel"),
@@ -1001,17 +1001,10 @@ fn final_binary_header_validation_git_staged_diff_and_failed_verification_stdout
     assert!(super::support::wait_until(Duration::from_secs(5), || {
         send_http("GET", &format!("/v1/sessions/{sid_pr}"), None, None).1["snapshot"]["lifecycle"]
             .as_str()
-            == Some("reconciliation_required")
+            == Some("interrupted")
     }));
-    let (rec_eff_st, _) = send_http(
-        "POST",
-        &format!("/v1/sessions/{sid_pr}/effects/{eid_pr}/reconcile"),
-        Some(serde_json::json!({})),
-        None,
-    );
-    assert_eq!(rec_eff_st, 200);
 
-    // (c) Delete lease during started `process` -> `session.rs:4130..4140`.
+    // (c) Delete lease during started `process` -> `reconciliation_required` -> `POST /reconcile`.
     let sid_ll = SessionId::from_uuid(SystemIdSource::default().next_uuid_v7()).to_string();
     let cid_ll = latte_core::SessionCommandId::from_uuid(uuid::Uuid::now_v7()).to_string();
     let (st_ll, _) = send_http(
@@ -1027,7 +1020,7 @@ fn final_binary_header_validation_git_staged_diff_and_failed_verification_stdout
         Some(&cid_ll),
     );
     assert_eq!(st_ll, 202);
-    let _ = wait_started_effect(&sid_ll);
+    let (eid_ll, _, _) = wait_started_effect(&sid_ll);
     {
         let conn = Connection::open(&eff_db).unwrap();
         let _ = conn.busy_timeout(Duration::from_secs(5));
@@ -1040,8 +1033,15 @@ fn final_binary_header_validation_git_staged_diff_and_failed_verification_stdout
     assert!(super::support::wait_until(Duration::from_secs(5), || {
         send_http("GET", &format!("/v1/sessions/{sid_ll}"), None, None).1["snapshot"]["lifecycle"]
             .as_str()
-            != Some("running")
+            == Some("reconciliation_required")
     }));
+    let (rec_eff_st, _) = send_http(
+        "POST",
+        &format!("/v1/sessions/{sid_ll}/effects/{eid_ll}/reconcile"),
+        Some(serde_json::json!({})),
+        None,
+    );
+    assert_eq!(rec_eff_st, 200);
 
     // (d) Cancel started readonly `search` -> `session.rs:5336..5366`.
     let hay_chunk = "abcd12efgh34ijkl56mnop78q\n".repeat(60_000);
